@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/editor"]
+resolver = "3"
+
+# Every package must explicitly inherit this rule, including its test targets.
+[workspace.lints.rust]
+unsafe_code = "forbid"

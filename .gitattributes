@@ -1,0 +1,2 @@
+# Keep source checkouts identical on Windows and macOS.
+* text=auto eol=lf
