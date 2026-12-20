@@ -1,6 +1,6 @@
 //! Bind a journal to a workspace without deriving paths from project contents.
 use super::{FileError, RecoveryJournal};
-use crate::workspace::{Explorer, FileId, identity::Info, recovery, storage};
+use crate::workspace::{Anchor, Explorer, FileId, identity::Info, recovery, storage};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -38,15 +38,20 @@ pub(super) fn open(explorer: &Explorer, home: &Path) -> Result<RecoveryJournal, 
     if project_ids.contains(private) || home_ids.contains(&project) {
         return Err(FileError::InvalidRecoveryHome);
     }
+    let parent = Anchor::open(&home)?;
+    if parent.id != *private {
+        return Err(FileError::InvalidRecoveryHome);
+    }
     recovery::check_private(&fs::symlink_metadata(&home)?)
         .map_err(|_| FileError::InvalidRecoveryHome)?;
     let directory = home.join(format!(
         "workspace-{:032x}",
         u128::from_be_bytes(project.encoded())
     ));
-    match fs::symlink_metadata(&directory) {
+    let journal = match fs::symlink_metadata(&directory) {
         Ok(_) => RecoveryJournal::open(directory),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => RecoveryJournal::create(directory),
         Err(e) => Err(e.into()),
-    }
+    }?;
+    journal.bind_home(parent)
 }

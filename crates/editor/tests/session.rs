@@ -214,6 +214,54 @@ fn undo_cancels_pending_edits_and_stale_edits_do_not_reschedule() {
 
 #[cfg(unix)]
 #[test]
+fn a_changed_private_home_blocks_checkpoint_until_the_original_is_restored() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new();
+    let mut worker = dir.worker();
+    let id = run(&worker, |s| {
+        let id = s.open_tab("file").unwrap();
+        s.replace(id, 0..4, "private draft").unwrap();
+        id
+    });
+    let refused = || {
+        run(&worker, move |s| {
+            assert!(matches!(s.inspect(0), Err(FileError::InvalidJournal)));
+            assert!(matches!(
+                s.close(s.request_close(id).unwrap(), CloseChoice::KeepRecovery),
+                Err(FileError::InvalidJournal)
+            ));
+            assert_eq!(s.file(id).unwrap().document().text(), "private draft");
+        })
+    };
+    fs::set_permissions(&dir.home, fs::Permissions::from_mode(0o755)).unwrap();
+    refused();
+    fs::set_permissions(&dir.home, fs::Permissions::from_mode(0o700)).unwrap();
+    let name = fs::read_dir(&dir.home)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let old = dir.root.join("old");
+    fs::rename(&dir.home, &old).unwrap();
+    fs::create_dir(&dir.home).unwrap();
+    fs::set_permissions(&dir.home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(old.join(&name), dir.home.join(&name)).unwrap();
+    refused();
+    fs::rename(dir.home.join(&name), old.join(&name)).unwrap();
+    fs::remove_dir(&dir.home).unwrap();
+    fs::rename(&old, &dir.home).unwrap();
+    run(&worker, move |s| {
+        s.close(s.request_close(id).unwrap(), CloseChoice::KeepRecovery)
+            .unwrap();
+        assert_eq!(s.inspect(0).unwrap().unwrap().text(), "private draft");
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(dir.project.join("file")).unwrap(), b"base");
+}
+
+#[cfg(unix)]
+#[test]
 fn keep_recovery_rejects_a_valid_but_older_generation() {
     let dir = Fixture::new();
     let mut worker = dir.worker();

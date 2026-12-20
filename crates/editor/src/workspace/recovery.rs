@@ -63,6 +63,8 @@ impl Recovery {
 pub struct RecoveryJournal {
     root: PathBuf,
     directory: Anchor,
+    // Only the session service verifies and selects the private parent.
+    home: Option<Anchor>,
     slots: Vec<Slot>,
     // Drop the exclusive lock last, after closing all payload handles.
     lock: File,
@@ -128,6 +130,7 @@ impl RecoveryJournal {
         let mut journal = Self {
             root: root.to_owned(),
             directory,
+            home: None,
             slots,
             lock,
         };
@@ -137,6 +140,12 @@ impl RecoveryJournal {
         }
         journal.check_binding()?;
         Ok(journal)
+    }
+
+    pub(super) fn bind_home(mut self, home: Anchor) -> Result<Self, FileError> {
+        self.home = Some(home);
+        self.check_binding()?;
+        Ok(self)
     }
 
     // A held file can still be writable after its name has moved. Restart
@@ -156,6 +165,14 @@ impl RecoveryJournal {
 
     fn named_header(&self) -> Result<Vec<u8>, FileError> {
         storage::check_parents(&self.root)?;
+        if let Some(home) = &self.home {
+            let path = self.root.parent().ok_or(InvalidJournal)?;
+            let meta = fs::symlink_metadata(path)?;
+            check_private(&meta)?;
+            if !meta.is_dir() || Info::at(path, &meta)?.id != home.id {
+                return Err(InvalidJournal);
+            }
+        }
         let meta = fs::symlink_metadata(&self.root)?;
         check_private(&meta)?;
         if !meta.is_dir() || Info::at(&self.root, &meta)?.id != self.directory.id {

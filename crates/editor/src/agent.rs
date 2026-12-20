@@ -163,13 +163,13 @@ struct Completed {
 
 /// One scoped run. The last distinct call is the sole active candidate.
 /// Earlier calls are retained only for exact replay checks, bounded by MAX_TURNS.
-pub struct Run<P> {
+pub struct Run<P, C = Box<dyn Fn() -> Duration + Send>> {
     id: RunId,
     base: Snapshot,
     range: Range<usize>,
     goal: String,
     context: context::Context,
-    budget: meter::Budget,
+    budget: meter::Budget<C>,
     text_start: usize,
     provider: P,
     state: State,
@@ -191,12 +191,30 @@ impl<P: Provider> Run<P> {
         goal: &str,
         provider: P,
     ) -> Result<Self, Failure> {
-        let start = Instant::now();
-        Self::with_limits(base, range, goal, provider, Limits::default(), move || {
-            start.elapsed()
-        })
+        Self::start_limited(base, range, goal, provider, Limits::default())
     }
 
+    /// The standard monotonic clock can move with a session to its worker.
+    pub fn start_limited(
+        base: &Snapshot,
+        range: Range<usize>,
+        goal: &str,
+        provider: P,
+        limits: Limits,
+    ) -> Result<Self, Failure> {
+        let start = Instant::now();
+        Self::with_limits(
+            base,
+            range,
+            goal,
+            provider,
+            limits,
+            Box::new(move || start.elapsed()),
+        )
+    }
+}
+
+impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
     /// The host supplies a monotonic elapsed time measured from this run's start.
     pub fn with_limits(
         base: &Snapshot,
@@ -204,7 +222,7 @@ impl<P: Provider> Run<P> {
         goal: &str,
         provider: P,
         limits: Limits,
-        clock: impl Fn() -> Duration + 'static,
+        clock: C,
     ) -> Result<Self, Failure> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let budget = meter::Budget::new(limits, clock)?;
@@ -538,7 +556,7 @@ impl<P: Provider> Run<P> {
         })
     }
 
-    fn reviewed(&self, id: ProposalId) -> Result<Preview<'_>, Failure> {
+    pub(crate) fn reviewed(&self, id: ProposalId) -> Result<Preview<'_>, Failure> {
         let review = self.preview().ok_or(Failure::NotReviewing)?;
         if id != review.id {
             return Err(Failure::WrongProposal);
@@ -572,6 +590,13 @@ impl<P: Provider> Run<P> {
     pub fn cancel(&mut self) {
         if matches!(self.state, State::Running | State::Reviewing) {
             self.finish(State::Cancelled);
+        }
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(crate) fn invalidate(&mut self) {
+        if matches!(self.state, State::Running | State::Reviewing) {
+            self.finish(State::Failed(Failure::StaleDocument));
         }
     }
 

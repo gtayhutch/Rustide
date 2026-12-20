@@ -71,6 +71,20 @@ pub trait Provider {
     fn pull(&mut self) -> Option<Frame>;
 }
 
+impl<P: Provider + ?Sized> Provider for Box<P> {
+    fn price(&self, turn: TurnId) -> Price {
+        (**self).price(turn)
+    }
+
+    fn begin(&mut self, request: Request<'_>) {
+        (**self).begin(request);
+    }
+
+    fn pull(&mut self) -> Option<Frame> {
+        (**self).pull()
+    }
+}
+
 /// Consume a deterministic script lazily. The host assigns its run and turns.
 pub struct Scripted<I> {
     parts: I,

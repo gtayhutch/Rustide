@@ -13,6 +13,9 @@ use identity::Anchor;
 pub use identity::FileId;
 pub use recovery::{RECOVERY_SLOTS, Recovery, RecoveryJournal};
 pub use session::controls;
+pub use session::review::{
+    DiffKind, DiffLine, DiffRow, ReviewDiff, ReviewError, ReviewId, ReviewPanel,
+};
 pub use session::search::{
     MAX_SEARCH_BYTES, MAX_SEARCH_FILES, MAX_SEARCH_HITS, SearchHit, SearchLimit, SearchPage,
     SearchResults, SearchSource, SearchTicket,

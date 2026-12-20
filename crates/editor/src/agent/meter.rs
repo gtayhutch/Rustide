@@ -79,10 +79,10 @@ impl Meter {
     }
 }
 
-pub(super) struct Budget {
+pub(super) struct Budget<C> {
     pub limits: Limits,
     pub meter: Meter,
-    clock: Box<dyn Fn() -> Duration>,
+    clock: C,
     outstanding: Option<Price>,
 }
 
@@ -93,14 +93,14 @@ fn add(total: Option<u64>, increment: Option<u64>) -> Result<Option<u64>, Failur
     }
 }
 
-impl Budget {
-    pub fn new(limits: Limits, clock: impl Fn() -> Duration + 'static) -> Result<Self, Failure> {
+impl<C: Fn() -> Duration> Budget<C> {
+    pub fn new(limits: Limits, clock: C) -> Result<Self, Failure> {
         if limits.turns > MAX_TURNS || limits.context_bytes > MAX_CONTEXT_BYTES {
             return Err(Failure::InvalidLimits);
         }
         Ok(Self {
             limits,
-            clock: Box::new(clock),
+            clock,
             outstanding: None,
             meter: Meter {
                 elapsed: Duration::ZERO,

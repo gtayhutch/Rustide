@@ -4,6 +4,7 @@
 mod commands;
 pub mod controls;
 mod home;
+pub mod review;
 pub(super) mod search;
 mod tabs;
 mod worker;
@@ -101,6 +102,7 @@ pub enum CloseChoice {
 
 struct OpenFile {
     file: FileBuffer,
+    review: Option<review::TabRun>,
     view: ViewState,
     query: Option<crate::FindQuery>,
     state: State,
@@ -109,6 +111,15 @@ struct OpenFile {
 
 impl OpenFile {
     fn changed(&mut self) {
+        if let Some(run) = &mut self.review {
+            run.invalidate();
+        }
+        self.refresh_checkpoint();
+    }
+
+    // Retry and a verified clean save refresh command state without
+    // replacing the file binding or changing the reviewed revision.
+    fn refresh_checkpoint(&mut self) {
         self.generation = Arc::new(());
         self.state
             .edited(self.file.document().is_dirty(), Instant::now());
@@ -182,6 +193,7 @@ impl Session {
         let id = file.document().id();
         self.open.push(OpenFile {
             file,
+            review: None,
             view: ViewState::default(),
             query: None,
             state,
@@ -273,11 +285,16 @@ impl Session {
         let before = item.file.document().revision();
         let result = change(&mut item.file).map_err(FileError::Edit)?;
         if before != item.file.document().revision() {
-            item.view.remap(item.file.document(), direction);
-            item.changed();
-            self.invalidate_search();
+            self.record_edit(i, direction);
         }
         Ok(result)
+    }
+
+    fn record_edit(&mut self, i: usize, direction: Direction) {
+        let item = &mut self.open[i];
+        item.view.remap(item.file.document(), direction);
+        item.changed();
+        self.invalidate_search();
     }
 
     /// Apply a versioned edit group. Rejected and no-op edits leave the timer alone.
@@ -315,8 +332,14 @@ impl Session {
 
     pub fn save(&mut self, id: DocumentId) -> Result<(), FileError> {
         let i = self.index(id)?;
-        self.open[i].file.save()?;
-        self.open[i].changed();
+        let item = &mut self.open[i];
+        let original = item.file.file_id();
+        item.file.save()?;
+        if item.file.file_id() == original {
+            item.refresh_checkpoint();
+        } else {
+            item.changed();
+        }
         self.invalidate_search();
         Ok(())
     }
@@ -396,7 +419,7 @@ impl Session {
     pub fn retry(&mut self, id: DocumentId) -> Result<(), FileError> {
         let i = self.index(id)?;
         if matches!(self.open[i].state, State::Failed(_)) {
-            self.open[i].changed();
+            self.open[i].refresh_checkpoint();
         }
         Ok(())
     }
