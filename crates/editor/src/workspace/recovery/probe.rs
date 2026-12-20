@@ -58,20 +58,20 @@ pub(in crate::workspace) fn arm(pause_at: Phase, event: SyncSender<Instant>, res
 
 struct ProjectRead {
     path: PathBuf,
-    paused: SyncSender<()>,
+    edges: SyncSender<Instant>,
     resume: Receiver<()>,
 }
 
 pub(in crate::workspace) fn block_project_read(
     path: PathBuf,
-    paused: SyncSender<()>,
+    edges: SyncSender<Instant>,
     resume: Receiver<()>,
     decoded: SyncSender<()>,
 ) {
     ARMED.with_borrow_mut(|armed| armed.as_mut().unwrap().decoded = Some(decoded));
     let read = ProjectRead {
         path,
-        paused,
+        edges,
         resume,
     };
     assert!(PROJECT.replace(Some(read)).is_none());
@@ -89,8 +89,9 @@ pub(in crate::workspace) fn project_read(
         assert!(!replacing && path == read.path && bytes.is_empty());
         bytes.resize(4096, 0);
         reader.read_exact(bytes)?;
-        read.paused.try_send(()).unwrap();
+        read.edges.try_send(Instant::now()).unwrap();
         read.resume.recv_timeout(TIMEOUT).unwrap();
+        read.edges.try_send(Instant::now()).unwrap();
     }
     Ok(())
 }

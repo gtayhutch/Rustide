@@ -98,6 +98,7 @@ pub enum Failure {
     StaleDocument,
     StaleContext,
     PermissionRevoked,
+    CredentialExpired,
     OutOfScope,
     InvalidCall,
     Incomplete,
@@ -135,6 +136,7 @@ impl std::fmt::Display for Failure {
                 "Review the task and selected context again before starting a new run."
             }
             Self::PermissionRevoked => "Access was revoked. Review permissions before starting again.",
+            Self::CredentialExpired => "Host authorization expired. Review the account before starting again.",
             Self::OutOfScope => "The proposed change exceeds the approved selection.",
             Self::InvalidCall => "The edit request has invalid arguments.",
             Self::Incomplete => "The provider ended the response without completing it.",

@@ -4,19 +4,46 @@ use crate::workspace::ViewState;
 use crate::workspace::recovery::probe::block_project_read;
 use std::sync::{Arc, mpsc::TryRecvError};
 
+#[derive(Clone, Copy, Debug)]
+enum Hold {
+    ThroughDecode,
+    Immediate,
+    Delayed,
+}
+
 #[test]
 fn blocked_project_read_cancel_before_commit() {
-    exercise(true);
+    exercise(true, Hold::ThroughDecode);
 }
 
 #[test]
 fn blocked_project_read_stop_alone_preserves_navigation() {
-    exercise(false);
+    exercise(false, Hold::ThroughDecode);
 }
 
-fn exercise(cancel: bool) {
+#[test]
+fn project_wait_immediate() {
+    exercise(false, Hold::Immediate);
+}
+
+#[test]
+fn project_wait_delayed() {
+    exercise(false, Hold::Delayed);
+}
+
+#[test]
+fn project_wait_immediate_cancel() {
+    exercise(true, Hold::Immediate);
+}
+
+#[test]
+fn project_wait_delayed_cancel() {
+    exercise(true, Hold::Delayed);
+}
+
+fn exercise(cancel: bool, hold: Hold) {
     let _exclusive = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (root, project, home) = workspace_fixture(&format!("blocked-read-{cancel}"));
+    let (root, project, home) = workspace_fixture(&format!("blocked-read-{cancel}-{hold:?}"));
     for slot in 0..RECOVERY_SLOTS {
         fs::write(project.join(slot.to_string()), original(slot)).unwrap();
     }
@@ -24,7 +51,7 @@ fn exercise(cancel: bool) {
     let (ready, state) = sync_channel(1);
     let (event, events) = sync_channel(3);
     let (resume, wait) = sync_channel(1);
-    let (reading, blocked) = sync_channel(1);
+    let (reading, blocked) = sync_channel(2);
     let (release, wait_read) = sync_channel(1);
     let (decoded, banks) = sync_channel(1);
     let (port, inbox) = overlap::channel();
@@ -62,11 +89,13 @@ fn exercise(cancel: bool) {
     let host = Host::new(&mut worker);
     let paused = events.recv_timeout(TIMEOUT).unwrap();
     host.offer(port);
+    let submitted = Instant::now();
     let reply = host.navigate(id, results.clone()).unwrap();
-    blocked.recv_timeout(TIMEOUT).unwrap();
+    let prefix = blocked.recv_timeout(TIMEOUT).unwrap();
 
     // The navigation already owns the session. Stop joins the ordinary
     // queue while the helper is still paused in the first bank.
+    let requested = Instant::now();
     let stop = host.stop();
     let observer = host
         .submit(move |s| {
@@ -76,21 +105,30 @@ fn exercise(cancel: bool) {
             assert!(matches!(s.status(id).unwrap(), CheckpointState::Protected));
         })
         .unwrap();
+    let mut cancellation = Duration::ZERO;
     if cancel {
+        let start = Instant::now();
         ticket.cancel();
+        cancellation = start.elapsed();
         assert!(matches!(results.page(), Err(FileError::StaleSearch)));
     }
     resume.try_send(()).unwrap();
     let resumed = events.recv_timeout(TIMEOUT).unwrap();
-    banks.recv_timeout(TIMEOUT).unwrap();
-    // Neither cancellation nor finishing both bank reads interrupts an
-    // outstanding project read or lets the helper publish independently.
+    // Preserve the deterministic ordering cases. The timing pair lets the
+    // bank reads race the delay instead of always waiting for both banks.
+    match hold {
+        Hold::ThroughDecode => banks.recv_timeout(TIMEOUT).unwrap(),
+        Hold::Immediate => {}
+        Hold::Delayed => std::thread::sleep(Duration::from_millis(125)),
+    }
     assert!(matches!(reply.try_recv(), Err(TryRecvError::Empty)));
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     assert!(matches!(stop.try_recv(), Err(TryRecvError::Empty)));
     assert!(matches!(observer.try_recv(), Err(TryRecvError::Empty)));
     release.try_send(()).unwrap();
+    let released = blocked.recv_timeout(TIMEOUT).unwrap();
     let result = reply.recv_timeout(TIMEOUT).unwrap();
+    let observed = Instant::now();
     if cancel {
         assert!(matches!(result, Err(FileError::StaleSearch)));
     } else {
@@ -98,16 +136,43 @@ fn exercise(cancel: bool) {
         assert_eq!(hit.range, selected.anchor..selected.cursor);
         assert!(!hit.protected);
     }
-    let synced = events.recv_timeout(TIMEOUT).unwrap();
-    let finished = setup.recv_timeout(TIMEOUT).unwrap();
-    assert!([due, paused, resumed, finished, synced].is_sorted());
     assert!(matches!(
         stop.recv_timeout(TIMEOUT),
         Ok(Err(FileError::FilesOpen))
     ));
+    let refused = Instant::now();
+    let synced = events.recv_timeout(TIMEOUT).unwrap();
+    let finished = setup.recv_timeout(TIMEOUT).unwrap();
+    if !matches!(hold, Hold::ThroughDecode) {
+        banks.try_recv().unwrap();
+    }
+    assert!(
+        [
+            due, paused, submitted, prefix, requested, resumed, released, observed, refused
+        ]
+        .is_sorted()
+    );
+    assert!([resumed, finished, synced, refused].is_sorted());
+    assert!(released <= synced);
     observer.recv_timeout(TIMEOUT).unwrap();
-    settle(&host, ids, false, due);
+    let all = settle(&host, ids, false, due);
+    let closing = Instant::now();
     worker.shutdown().unwrap();
+    let joined = Instant::now();
+    assert!([refused, all, closing, joined].is_sorted());
     verify_restart(&project, &home, "3");
     fs::remove_dir_all(root).unwrap();
+    eprintln!(
+        "project_wait hold={hold:?} cancel={cancel} pause_us={} cancel_ns={} trip_us={} helper_us={} beyond_us={} sync_us={} stop_us={} all_us={} join_us={} total_us={}",
+        (released - prefix).as_micros(),
+        cancellation.as_nanos(),
+        (observed - submitted).as_micros(),
+        (finished - resumed).as_micros(),
+        released.saturating_duration_since(finished).as_micros(),
+        (synced - due).as_micros(),
+        (refused - requested).as_micros(),
+        (all - due).as_micros(),
+        (joined - closing).as_micros(),
+        (joined - requested).as_micros(),
+    );
 }

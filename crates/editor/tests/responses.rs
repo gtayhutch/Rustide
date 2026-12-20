@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "responses/credentials.rs"]
+mod credentials;
 #[path = "responses/envelope.rs"]
 mod envelope;
 #[path = "support/envelopes.rs"]

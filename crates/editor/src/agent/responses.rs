@@ -1,5 +1,6 @@
 //! One disclosed, stateless Responses edit. The host owns authentication and
 //! transport. This module includes neither a credential store nor a network client.
+pub mod credentials;
 mod envelope;
 pub mod framing;
 mod payload;
@@ -76,9 +77,26 @@ impl From<Failure> for Error {
     }
 }
 
+fn check_label(label: &str) -> Result<(), Error> {
+    if label.is_empty()
+        || label.len() > 64
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(Error::Account);
+    }
+    Ok(())
+}
+
 /// Trusted host operations, bound to the prompt before display. Each operation
 /// must be bounded and nonblocking. Only in-memory doubles are supplied here.
 pub trait Broker {
+    /// A host-bound account stays attached through the final edit decision.
+    fn credentials(&self) -> Option<&credentials::CredentialBroker> {
+        None
+    }
+
     /// Optional nonblocking signal for this attempt only. Obtain without
     /// authorizing or reading credentials. It can fire before dispatch or
     /// after delivery closes. Never join, log or send from this callback.
@@ -98,6 +116,7 @@ pub trait Broker {
 pub struct Dispatch<'a> {
     turn: TurnId,
     body: &'a str,
+    authority: &'a Revocation,
 }
 
 impl<'a> Dispatch<'a> {
@@ -188,14 +207,7 @@ impl<B: Broker> Disclosure<B> {
             return Err(Error::Paused(Pause::ContextLimit));
         }
         let account = broker.account();
-        if account.is_empty()
-            || account.len() > 64
-            || !account
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
-            return Err(Error::Account);
-        }
+        check_label(account)?;
         if [account, goal, &run.base.text()[run.range.clone()]]
             .into_iter()
             .chain(instructions.iter().copied())
@@ -205,7 +217,7 @@ impl<B: Broker> Disclosure<B> {
         }
         let body = payload::encode(&run)?;
         Ok(Self {
-            grant: Grant::new(broker.stop_signal()),
+            grant: Grant::new(&broker),
             run,
             decoder: None,
             account: account.to_owned(),
@@ -222,6 +234,10 @@ impl<B: Broker> Disclosure<B> {
     }
     pub fn account(&self) -> &str {
         &self.account
+    }
+    /// Show every recipient label with the body before asking for consent.
+    pub fn recipients(&self) -> Option<&credentials::Account> {
+        self.grant.recipients()
     }
     pub fn body(&self) -> &str {
         &self.body
@@ -288,6 +304,7 @@ impl<B: Broker> Disclosure<B> {
         if self.broker.account() != self.account {
             return Err(Error::Account);
         }
+        self.grant.authorize()?;
         self.broker.authorize().map_err(Error::Access)?;
         Ok(Authorized { prompt: self, turn })
     }
@@ -326,7 +343,7 @@ impl<B: Broker> Authorized<B> {
         if prompt.run.budget.expired()? {
             return Err(Error::Paused(Pause::TimeLimit));
         }
-        prompt.grant.check()?;
+        prompt.grant.check_before_send()?;
         // Clock and policy callbacks can change the selected account.
         // No more host calls between this check and the atomic send claim.
         if prompt.broker.account() != prompt.account {
@@ -338,6 +355,7 @@ impl<B: Broker> Authorized<B> {
             .start(Dispatch {
                 turn,
                 body: &prompt.body,
+                authority: &prompt.grant.handle(),
             })
             .map_err(Error::Access)?;
         Ok(Stream::new(

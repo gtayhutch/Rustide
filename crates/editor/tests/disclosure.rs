@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "disclosure/credentials.rs"]
+mod credentials;
 #[path = "support/envelopes.rs"]
 mod envelopes;
 #[path = "disclosure/scheduler.rs"]

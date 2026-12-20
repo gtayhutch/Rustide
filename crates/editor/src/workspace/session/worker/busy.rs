@@ -23,6 +23,7 @@ enum Case {
     Navigate,
     Idle,
     Edit,
+    DuringEdit,
     Close,
     Full,
     Late,
@@ -119,10 +120,16 @@ fn run(case: Case, parallel: bool) {
     if parallel {
         host.offer(port);
     }
+    let (editing, started) = sync_channel(1);
+    let (complete, finish) = sync_channel(1);
     match case {
-        Case::Edit => prior.push(
+        Case::Edit | Case::DuringEdit => prior.push(
             host.submit(move |s| {
                 assert!(matches!(s.status(id).unwrap(), CheckpointState::Protected));
+                if case == Case::DuringEdit {
+                    editing.try_send(s.tab(id).unwrap().view()).unwrap();
+                    finish.recv_timeout(TIMEOUT).unwrap();
+                }
                 s.replace(id, 0..1, "4").unwrap();
                 // Expire the replacement without waiting for another idle period.
                 let now = Instant::now();
@@ -153,7 +160,7 @@ fn run(case: Case, parallel: bool) {
         let reply = host.navigate(id, results.clone());
         (submitted, reply)
     };
-    let pending = (!matches!(case, Case::Idle | Case::Late)).then(send);
+    let pending = (!matches!(case, Case::Idle | Case::Late | Case::DuringEdit)).then(send);
     resume.try_send(()).unwrap();
     let mut times = [Duration::ZERO; 3];
     let mut interval = None;
@@ -164,7 +171,10 @@ fn run(case: Case, parallel: bool) {
         }
         let reply = result.unwrap().recv_timeout(TIMEOUT).unwrap();
         let elapsed = submitted.elapsed();
-        if matches!(case, Case::Edit | Case::Close | Case::Backlog) {
+        if matches!(
+            case,
+            Case::Edit | Case::DuringEdit | Case::Close | Case::Backlog
+        ) {
             assert!(matches!(reply, Err(FileError::StaleSearch)));
             return;
         }
@@ -200,6 +210,22 @@ fn run(case: Case, parallel: bool) {
     if case == Case::Late {
         observe(send());
     }
+    if case == Case::DuringEdit {
+        // The earlier command has left the queue, but it still owns the
+        // session. The hit is valid on submission and stale on execution.
+        let view = started.recv_timeout(TIMEOUT).unwrap();
+        assert!(results.page().is_ok());
+        let request = send();
+        assert!(matches!(
+            request.1.as_ref().unwrap().try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        complete.try_send(()).unwrap();
+        observe(request);
+        assert!(matches!(results.page(), Err(FileError::StaleSearch)));
+        let after = host.submit(move |s| s.tab(id).unwrap().view()).unwrap();
+        assert_eq!(after.recv_timeout(TIMEOUT).unwrap(), view);
+    }
     if let Some(reply) = stop {
         assert!(matches!(
             reply.recv_timeout(TIMEOUT),
@@ -230,7 +256,7 @@ fn run(case: Case, parallel: bool) {
     worker.shutdown().unwrap();
     let first_mark = match case {
         Case::Backlog => "6",
-        Case::Edit => "4",
+        Case::Edit | Case::DuringEdit => "4",
         _ => "3",
     };
     verify_restart(&project, &home, first_mark);
@@ -328,6 +354,11 @@ fn validation_respects_earlier_edits_and_closes_and_late_admission() {
 fn preexisting_producers_and_shutdown_precede_navigation() {
     run(Case::Backlog, true);
     run(Case::Stop, true);
+}
+
+#[test]
+fn navigation_arriving_during_an_earlier_callback_observes_its_edit() {
+    run(Case::DuringEdit, true);
 }
 
 #[test]
