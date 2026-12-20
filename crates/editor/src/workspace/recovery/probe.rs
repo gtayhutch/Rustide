@@ -32,6 +32,7 @@ pub(in crate::workspace) struct Probe {
     seen: usize,
     event: SyncSender<Instant>,
     resume: Receiver<()>,
+    delayed: Option<SyncSender<(Instant, Instant)>>,
 }
 
 // Hand the same timed observation to the validation thread and back.
@@ -45,8 +46,34 @@ pub(in crate::workspace) fn arm(pause_at: Phase, event: SyncSender<Instant>, res
         seen: 0,
         event,
         resume,
+        delayed: None,
     };
     assert!(ARMED.replace(Some(probe)).is_none());
+}
+
+pub(in crate::workspace) fn slow_second_read(delayed: SyncSender<(Instant, Instant)>) {
+    ARMED.with_borrow_mut(|armed| armed.as_mut().unwrap().delayed = Some(delayed));
+}
+
+pub(super) fn before_read() {
+    ARMED.with_borrow(|armed| {
+        if let Some(probe) = armed
+            && probe.seen == 1
+            && let Some(report) = &probe.delayed
+        {
+            let start = Instant::now();
+            std::thread::sleep(Duration::from_millis(50));
+            report.try_send((start, Instant::now())).unwrap();
+        }
+    });
+}
+
+pub(super) fn validated() {
+    ARMED.with_borrow(|armed| {
+        if armed.as_ref().is_some_and(|probe| probe.delayed.is_some()) {
+            eprintln!("validation_sample_end");
+        }
+    });
 }
 
 pub(super) fn reach(phase: Phase) {
@@ -79,6 +106,9 @@ impl Probe {
         assert_eq!(PHASES[self.seen], phase);
         self.seen += 1;
         if phase == self.pause_at {
+            if self.delayed.is_some() {
+                eprintln!("validation_sample_start");
+            }
             self.event.try_send(Instant::now()).unwrap();
             self.resume.recv_timeout(TIMEOUT).unwrap();
             self.event.try_send(Instant::now()).unwrap();

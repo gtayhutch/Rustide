@@ -1,6 +1,6 @@
 //! Incremental, single-output edit protocol. Nothing from an unfinished
 //! response becomes a proposal, including a complete-looking text delta.
-use super::{Close, Inbox, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, payload};
+use super::{Delivery, Inbox, JsonDecoder, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, payload};
 use crate::Document;
 mod wire;
 use crate::agent::{
@@ -34,7 +34,7 @@ pub struct Stream {
     wire: Option<Box<wire::Wire>>,
     run: Run<Inbox>,
     turn: TurnId,
-    close: Option<Close>,
+    delivery: Delivery,
     received: usize,
     remaining: usize,
     output: String,
@@ -57,14 +57,19 @@ impl Stream {
     pub(super) fn new(
         run: Run<Inbox>,
         turn: TurnId,
-        close: Close,
-        decoder: Option<Box<dyn Decoder>>,
+        mut delivery: Delivery,
+        mut decoder: Option<Box<dyn Decoder>>,
     ) -> Self {
+        if let Some(queue) = &mut delivery.queue {
+            queue.progress = run.meter().elapsed;
+            // Simulated byte input always passes the built-in event checks.
+            decoder = Some(Box::<JsonDecoder>::default());
+        }
         Self {
             wire: decoder.map(wire::Wire::new),
             run,
             turn,
-            close: Some(close),
+            delivery,
             received: 0,
             remaining: MAX_EVENTS,
             output: String::new(),
@@ -94,7 +99,8 @@ impl Stream {
     fn release(&mut self) {
         self.wire = None;
         self.output = String::new();
-        if let Some(close) = self.close.take() {
+        self.delivery.queue = None;
+        if let Some(close) = self.delivery.close.take() {
             close();
         }
     }
@@ -109,12 +115,30 @@ impl Stream {
         if !matches!(self.state(), State::Running | State::Reviewing) {
             return Ok(self.state());
         }
+        if self.delivery.queue.as_ref().is_some_and(|q| q.cancelled()) {
+            self.cancel();
+            return Ok(self.state());
+        }
         let check =
             if self.run.base.id() != live.id() || self.run.base.revision() != live.revision() {
                 Err(Failure::StaleDocument)
             } else {
-                self.run.budget.expired()
+                self.run.budget.expired().and_then(|expired| {
+                    if !expired && let Some(queue) = &mut self.delivery.queue {
+                        queue.check_idle(self.run.meter().elapsed)?;
+                    }
+                    Ok(expired)
+                })
             };
+        if let Some(queue) = &self.delivery.queue {
+            if check != Ok(false) {
+                queue.finish();
+            }
+            if queue.cancelled() {
+                self.cancel();
+                return Ok(self.state());
+            }
+        }
         match check {
             Ok(false) => {}
             Ok(true) => {
@@ -137,7 +161,7 @@ impl Stream {
         sequence: usize,
         packet: Packet<'_>,
     ) -> Result<Event, Failure> {
-        if self.state() != State::Running {
+        if self.state() != State::Running || self.delivery.queue.is_some() {
             return Err(Failure::NotRunning);
         }
         if let State::Paused(reason) = self.tick(live)? {

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::agent::{
     TurnId,
-    responses::{Access, Broker, Decoder, Disclosure, Error, Packet},
+    responses::{Access, Broker, Decoder, DeliveryStep, Disclosure, Error, Packet},
 };
 use crate::planning::{CardFocus, MAX_CHECKS};
 use std::path::{Path, PathBuf};
@@ -341,6 +341,29 @@ impl Session {
         self.record_event(i, id, result)
     }
 
+    /// Only the review ID travels through the host queue. Input and partial
+    /// records stay with the original stream if submission is refused.
+    pub fn poll_response(&mut self, id: ReviewId) -> Result<DeliveryStep, ReviewError> {
+        let i = self.index(id.document)?;
+        let base = self.open[i].file.document().snapshot();
+        let TabRun::Response(stream) = self.review_mut(id)? else {
+            return Err(ReviewError::Stale);
+        };
+        match stream.poll(&base) {
+            Ok(DeliveryStep::Waiting) => Ok(DeliveryStep::Waiting),
+            Ok(DeliveryStep::Cancelled) => {
+                self.retire(id.run);
+                Ok(DeliveryStep::Cancelled)
+            }
+            Ok(DeliveryStep::Event(event)) => {
+                self.record_event(i, id, Ok(event)).map(DeliveryStep::Event)
+            }
+            Err(reason) => self
+                .record_event(i, id, Err(reason))
+                .map(DeliveryStep::Event),
+        }
+    }
+
     /// Run from the host timer during silence, including while reviewing.
     pub fn tick_response(&mut self, id: ReviewId) -> Result<State, ReviewError> {
         let i = self.index(id.document)?;
@@ -352,7 +375,7 @@ impl Session {
             return Ok(stream.state());
         }
         let result = stream.tick(&base);
-        if self.open[i].active_review().is_none() {
+        if self.open[i].active_review().is_none() && result != Err(Failure::Interrupted) {
             self.retire(id.run);
         }
         Ok(result?)

@@ -4,10 +4,12 @@
 #[path = "support/envelopes.rs"]
 mod envelopes;
 mod support;
+#[path = "disclosure/transport.rs"]
+mod transport;
 use rustide_editor::agent::responses::{Decoder, framing};
 use rustide_editor::agent::{
     Event, Failure, Limits, State, TurnId,
-    responses::{Access, Broker, Close, Dispatch, Packet},
+    responses::{Access, Broker, Delivery, Dispatch, Packet},
 };
 use rustide_editor::planning::Outcome;
 use rustide_editor::workspace::{
@@ -45,7 +47,7 @@ impl Broker for Host {
         }
         self.denied.map_or(Ok(()), Err)
     }
-    fn start(self, d: Dispatch<'_>) -> Result<Close, Access> {
+    fn start(self, d: Dispatch<'_>) -> Result<Delivery, Access> {
         self.log
             .lock()
             .unwrap()
@@ -54,7 +56,9 @@ impl Broker for Host {
         if self.uncertain {
             return Err(Access::Uncertain);
         }
-        Ok(Box::new(move || self.log.lock().unwrap().closed += 1))
+        Ok(Delivery::direct(move || {
+            self.log.lock().unwrap().closed += 1
+        }))
     }
 }
 

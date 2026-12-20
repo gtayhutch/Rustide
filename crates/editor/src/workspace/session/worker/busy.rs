@@ -1,45 +1,18 @@
-//! A single test host serializes admission for one validation window.
+//! Exercise a bounded validation turn with four dirty tabs.
+mod admission;
 use super::{
     FileError, RECOVERY_SLOTS, RecoveryWorker, Session, State, overlap, workspace_fixture,
 };
 use crate::DocumentId;
-use crate::workspace::recovery::probe::{Phase, TIMEOUT, arm};
+use crate::workspace::recovery::probe::{Phase, TIMEOUT, arm, slow_second_read};
 use crate::workspace::{CheckpointState, CloseChoice, MAX_FILE_BYTES, SearchResults};
+use admission::Host;
 use std::fs;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 const NEEDLE: &str = "unique-tail";
 type Admission = Result<Receiver<Result<overlap::Selection, FileError>>, FileError>;
-
-struct Host<'a> {
-    worker: &'a mut RecoveryWorker,
-    early: Option<overlap::Sender>,
-}
-
-impl Host<'_> {
-    fn submit<T: Send + 'static>(
-        &mut self,
-        run: impl FnOnce(&mut Session) -> T + Send + 'static,
-    ) -> Result<Receiver<T>, FileError> {
-        let reply = self.worker.submit(run)?;
-        // Only the first accepted request during validation may go early.
-        // Retire the offer even for a callback on an unrelated tab.
-        self.early = None;
-        Ok(reply)
-    }
-
-    fn navigate(&mut self, id: DocumentId, results: SearchResults) -> Admission {
-        let mut nav = overlap::Navigation { results, row: 0 };
-        if let Some(port) = self.early.take() {
-            match port.admit(nav) {
-                Ok(reply) => return Ok(reply),
-                Err(late) => nav = late,
-            }
-        }
-        self.submit(move |s| nav.run(s, id))
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Case {
@@ -49,6 +22,10 @@ enum Case {
     Close,
     Full,
     Late,
+    Backlog,
+    Stop,
+    Slow,
+    SlowBacklog,
 }
 
 fn original(slot: usize) -> String {
@@ -108,23 +85,38 @@ fn run(case: Case, parallel: bool) {
     let (event, events) = sync_channel(3);
     let (resume, wait) = sync_channel(1);
     let (port, inbox) = overlap::channel();
+    let (begin, go) = sync_channel(1);
+    let (began, deadline) = sync_channel(1);
+    let slow = matches!(case, Case::Slow | Case::SlowBacklog);
+    let (delay, delayed) = sync_channel(1);
     let setup = worker
         .submit(move |s| {
             let (ids, results) = prime(s);
+            ready.try_send((ids, results)).unwrap();
+            go.recv_timeout(TIMEOUT).unwrap();
             arm(Phase::Validate(1), event, wait);
+            if slow {
+                slow_second_read(delay);
+            }
             let due = expire(s);
-            ready.try_send((ids, results, due)).unwrap();
+            began.try_send(due).unwrap();
             parallel.then(|| inbox.service(s).unwrap())
         })
         .unwrap();
-    let (ids, results, due) = state.recv_timeout(TIMEOUT).unwrap();
+    let (ids, results) = state.recv_timeout(TIMEOUT).unwrap();
     let id = ids[0];
-    let paused = events.recv_timeout(TIMEOUT).unwrap();
-    let mut host = Host {
-        worker: &mut worker,
-        early: parallel.then_some(port),
-    };
+    let host = Host::new(&mut worker);
     let mut prior = Vec::new();
+    if matches!(case, Case::Backlog | Case::SlowBacklog) {
+        prior = host.backlog(id, case == Case::Backlog);
+    }
+    let stop = (case == Case::Stop).then(|| host.stop());
+    begin.try_send(()).unwrap();
+    let due = deadline.recv_timeout(TIMEOUT).unwrap();
+    let paused = events.recv_timeout(TIMEOUT).unwrap();
+    if parallel {
+        host.offer(port);
+    }
     match case {
         Case::Edit => prior.push(
             host.submit(move |s| {
@@ -154,12 +146,12 @@ fn run(case: Case, parallel: bool) {
         }
         _ => {}
     }
-    let send = |host: &mut Host<'_>| {
+    let send = || {
         let submitted = Instant::now();
         let reply = host.navigate(id, results.clone());
         (submitted, reply)
     };
-    let pending = (!matches!(case, Case::Idle | Case::Late)).then(|| send(&mut host));
+    let pending = (!matches!(case, Case::Idle | Case::Late)).then(send);
     resume.try_send(()).unwrap();
     let mut times = [Duration::ZERO; 3];
     let mut interval = None;
@@ -170,7 +162,7 @@ fn run(case: Case, parallel: bool) {
         }
         let reply = result.unwrap().recv_timeout(TIMEOUT).unwrap();
         let elapsed = submitted.elapsed();
-        if matches!(case, Case::Edit | Case::Close) {
+        if matches!(case, Case::Edit | Case::Close | Case::Backlog) {
             assert!(matches!(reply, Err(FileError::StaleSearch)));
             return;
         }
@@ -179,7 +171,10 @@ fn run(case: Case, parallel: bool) {
             selection.range,
             MAX_FILE_BYTES - NEEDLE.len()..MAX_FILE_BYTES
         );
-        assert_eq!(selection.protected, !parallel || case == Case::Late);
+        assert_eq!(
+            selection.protected,
+            !parallel || !matches!(case, Case::Navigate | Case::Slow)
+        );
         times = [
             selection.received - submitted,
             selection.end - selection.start,
@@ -193,8 +188,21 @@ fn run(case: Case, parallel: bool) {
     let resumed = events.recv_timeout(TIMEOUT).unwrap();
     let synced = events.recv_timeout(TIMEOUT).unwrap();
     let finished = setup.recv_timeout(TIMEOUT).unwrap();
+    let stall = if slow {
+        let (start, end) = delayed.recv_timeout(TIMEOUT).unwrap();
+        assert!([resumed, start, end, synced].is_sorted());
+        end - start
+    } else {
+        Duration::ZERO
+    };
     if case == Case::Late {
-        observe(send(&mut host));
+        observe(send());
+    }
+    if let Some(reply) = stop {
+        assert!(matches!(
+            reply.recv_timeout(TIMEOUT),
+            Ok(Err(FileError::FilesOpen))
+        ));
     }
     for reply in prior {
         reply.recv_timeout(TIMEOUT).unwrap();
@@ -204,7 +212,7 @@ fn run(case: Case, parallel: bool) {
         assert!([resumed, finished, synced].is_sorted());
     }
     if let Some((start, end)) = interval {
-        if parallel && case == Case::Navigate {
+        if parallel && matches!(case, Case::Navigate | Case::Slow) {
             assert!([paused, start, end, synced].is_sorted());
         } else {
             assert!([synced, start, end].is_sorted());
@@ -247,7 +255,9 @@ fn run(case: Case, parallel: bool) {
     for slot in 0..RECOVERY_SLOTS {
         let preview = reopened.inspect(slot).unwrap().unwrap();
         let base = original(slot);
-        let mark = if case == Case::Edit && slot == 0 {
+        let mark = if case == Case::Backlog && slot == 0 {
+            "6"
+        } else if case == Case::Edit && slot == 0 {
             "4"
         } else {
             "3"
@@ -262,13 +272,14 @@ fn run(case: Case, parallel: bool) {
     drop(reopened);
     fs::remove_dir_all(root).unwrap();
     eprintln!(
-        "busy case={case:?} parallel={parallel} queue_us={} nav_us={} trip_us={} overlap_us={} sync_us={} all_us={}",
+        "busy case={case:?} parallel={parallel} queue_us={} nav_us={} trip_us={} overlap_us={} sync_us={} all_us={} stall_us={}",
         times[0].as_micros(),
         times[1].as_micros(),
         times[2].as_micros(),
         overlap.as_micros(),
         (synced - due).as_micros(),
-        (all - due).as_micros()
+        (all - due).as_micros(),
+        stall.as_micros()
     );
 }
 
@@ -297,4 +308,25 @@ fn validation_respects_earlier_edits_and_closes_and_late_admission() {
     for case in [Case::Edit, Case::Close, Case::Full, Case::Late] {
         run(case, true);
     }
+}
+
+#[test]
+fn preexisting_producers_and_shutdown_precede_navigation() {
+    run(Case::Backlog, true);
+    run(Case::Stop, true);
+}
+
+#[test]
+fn slow_bank_serial() {
+    run(Case::Slow, false);
+}
+
+#[test]
+fn slow_bank_parallel() {
+    run(Case::Slow, true);
+}
+
+#[test]
+fn slow_bank_backlog() {
+    run(Case::SlowBacklog, true);
 }

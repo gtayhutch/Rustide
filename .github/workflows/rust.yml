@@ -74,4 +74,5 @@ jobs:
           cargo test --locked --offline --release --lib navigation_during_active_checkpoint -- --nocapture --test-threads=1
           cargo test --locked --offline --release --lib navigation_during_parallel_validation -- --nocapture --test-threads=1
           cargo test --locked --offline --release --lib four_busy_tabs_ -- --nocapture --test-threads=1
+          cargo test --locked --offline --release --lib slow_bank_ -- --nocapture --test-threads=1
           cargo test --locked --offline --release --test workloads -- --nocapture --test-threads=1

@@ -4,12 +4,14 @@
 mod envelope;
 #[path = "support/envelopes.rs"]
 mod envelopes;
+#[path = "responses/transport.rs"]
+mod transport;
 
 use rustide_editor::agent::{
     Event, Failure, Limits, Pause, State,
     responses::{
-        Access, Broker, Close, Disclosure, Dispatch, ENDPOINT, Error, MAX_EVENTS, MAX_OUTPUT_BYTES,
-        MAX_OUTPUT_TOKENS, MODEL, Packet, Stream,
+        Access, Broker, Delivery, Disclosure, Dispatch, ENDPOINT, Error, MAX_EVENTS,
+        MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, MODEL, Packet, Stream,
     },
 };
 use rustide_editor::{Document, Snapshot};
@@ -52,7 +54,7 @@ impl Broker for Host {
         self.error.map_or(Ok(()), Err)
     }
 
-    fn start(self, dispatch: Dispatch<'_>) -> Result<Close, Access> {
+    fn start(self, dispatch: Dispatch<'_>) -> Result<Delivery, Access> {
         assert_eq!(dispatch.endpoint(), ENDPOINT);
         assert_eq!(dispatch.model(), MODEL);
         let mut record = self.log.lock().unwrap();
@@ -65,7 +67,9 @@ impl Broker for Host {
         }
         record.body = dispatch.body().to_owned();
         drop(record);
-        Ok(Box::new(move || self.log.lock().unwrap().closes += 1))
+        Ok(Delivery::direct(move || {
+            self.log.lock().unwrap().closes += 1
+        }))
     }
 }
 

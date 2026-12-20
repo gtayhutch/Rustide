@@ -441,6 +441,8 @@ impl Slot {
         let mut scratch = Vec::new();
         let a = read_bank_with(a, &mut scratch, &retain)?;
         let b = read_bank_with(b, &mut scratch, &retain)?;
+        #[cfg(test)]
+        probe::validated();
         match (a, b) {
             (Empty, Empty) => Ok(None),
             (Valid(a), Valid(b)) if a.generation > b.generation => Ok(Some((0, a, false))),
@@ -486,6 +488,8 @@ fn read_bank_with<T>(
     }
     file.rewind()?;
     prepare_read(data, len as usize);
+    #[cfg(test)]
+    probe::before_read();
     file.read_exact(data)?;
     if file.metadata()?.len() != len {
         return Err(InvalidJournal);

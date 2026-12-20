@@ -4,8 +4,10 @@ mod envelope;
 pub mod framing;
 mod payload;
 mod stream;
+pub mod transport;
 pub use envelope::JsonDecoder;
 pub use stream::{Decoder, MAX_EVENTS, MAX_OUTPUT_BYTES, Packet, Stream};
+pub use transport::{Delivery, DeliveryStep};
 
 use super::{Event, Failure, Frame, Limits, Pause, Provider, Request, Run, TurnId};
 use crate::{DocumentId, Snapshot};
@@ -71,10 +73,6 @@ impl From<Failure> for Error {
     }
 }
 
-/// Signal local cancellation or normal release without waiting for a reply.
-/// Closing a stream gives no guarantee about remote execution or charges.
-pub type Close = Box<dyn FnOnce() + Send>;
-
 /// Trusted host operations, bound to the prompt before display. Each operation
 /// must be bounded and nonblocking. Only in-memory doubles are supplied here.
 pub trait Broker {
@@ -83,7 +81,7 @@ pub trait Broker {
     /// Check a host-owned authorization without disclosing any request content.
     fn authorize(&mut self) -> Result<(), Access>;
     /// Consume that authority once. No redirects, fallbacks or retries.
-    fn start(self, dispatch: Dispatch<'_>) -> Result<Close, Access>;
+    fn start(self, dispatch: Dispatch<'_>) -> Result<Delivery, Access>;
 }
 
 /// An immutable approved POST. Only the bounded body goes into the request.
@@ -307,13 +305,13 @@ impl<B: Broker> Authorized<B> {
         if prompt.run.budget.expired()? {
             return Err(Error::Paused(Pause::TimeLimit));
         }
-        let close = prompt
+        let delivery = prompt
             .broker
             .start(Dispatch {
                 turn,
                 body: &prompt.body,
             })
             .map_err(Error::Access)?;
-        Ok(Stream::new(prompt.run, turn, close, prompt.decoder))
+        Ok(Stream::new(prompt.run, turn, delivery, prompt.decoder))
     }
 }
