@@ -1,7 +1,10 @@
 //! One explicit offline attempt per open document. All decisions go through
 //! the session worker. Display snapshots carry no executable actions.
+mod attempt;
 mod diff;
+mod disclosure;
 pub use diff::{DiffKind, DiffLine, DiffRow, ReviewDiff};
+pub use disclosure::{ResponseOptions, ResponsePrompt};
 
 use super::{OpenFile, Session, Tab, card_run::Binding};
 use crate::agent::{
@@ -12,7 +15,8 @@ use crate::workspace::{FileError, InterruptedPhase, InterruptedReview};
 use crate::{Direction, DocumentId};
 use std::fmt;
 
-pub(super) type TabRun = Run<Box<dyn Provider + Send>>;
+use crate::agent::responses;
+pub(super) use attempt::TabRun;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReviewId {
@@ -37,6 +41,8 @@ pub struct ReviewPanel {
 
 #[derive(Debug)]
 pub enum ReviewError {
+    Response(responses::Error),
+    Ineligible,
     Plan(PlanError),
     SaveCardFirst,
     FixedScope,
@@ -45,6 +51,12 @@ pub enum ReviewError {
     Agent(Failure),
     Active,
     Stale,
+}
+
+impl From<responses::Error> for ReviewError {
+    fn from(value: responses::Error) -> Self {
+        Self::Response(value)
+    }
 }
 
 impl From<PlanError> for ReviewError {
@@ -68,9 +80,11 @@ impl From<Failure> for ReviewError {
 impl fmt::Display for ReviewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Response(error) => error.fmt(f),
+            Self::Ineligible => f.write_str("The active file is not eligible for disclosure."),
             Self::Plan(error) => error.fmt(f),
             Self::SaveCardFirst => f.write_str("Save the selected card before requesting a run."),
-            Self::FixedScope => f.write_str("Start a new card run to change the approved context."),
+            Self::FixedScope => f.write_str("Start a new review to change the approved context."),
             Self::InvalidDestination => f.write_str("Choose a named offline provider."),
             Self::File(error) => error.fmt(f),
             Self::Agent(error) => error.fmt(f),
@@ -95,18 +109,6 @@ impl OpenFile {
             .as_ref()
             .filter(|r| r.id() == id.run)
             .ok_or(ReviewError::Stale)
-    }
-
-    // A conflict carries the original, live and external bytes back to the
-    // host. An unreadable binding also retires this attempt without saving.
-    fn check_review_disk(&mut self) -> Result<(), ReviewError> {
-        if let Err(error) = self.file.check_disk() {
-            if let Some(run) = &mut self.review {
-                run.invalidate();
-            }
-            return Err(error.into());
-        }
-        Ok(())
     }
 }
 
@@ -199,7 +201,7 @@ impl Session {
         }
         let view = tab.view();
         let range = view.anchor.min(view.cursor)..view.anchor.max(view.cursor);
-        let run = TabRun::start_limited(
+        let run = Run::start_limited(
             &item.file.document().snapshot(),
             range,
             goal,
@@ -218,18 +220,22 @@ impl Session {
                         .is_none_or(|(plan, _)| plan.fresh_attempt(log, number))
                 })?;
         let run = run.bind_attempt(store.encoded(), number);
+        Ok(self.attach_review(i, TabRun::Script(Box::new(run)), card.map(|(_, task)| task)))
+    }
+
+    fn attach_review(&mut self, i: usize, run: TabRun, task: Option<Task>) -> ReviewId {
         let id = ReviewId {
-            document: tab.id(),
+            document: self.open[i].file.document().id(),
             run: run.id(),
         };
         self.detach_card_review(i);
         self.open[i].comparison = None;
         self.open[i].review = Some(run);
-        self.open[i].card = card.map(|(_, task)| Binding {
+        self.open[i].card = task.map(|task| Binding {
             task,
             published: false,
         });
-        Ok(id)
+        id
     }
 
     /// Recover the current panel identity after returning to a tab.
@@ -275,7 +281,7 @@ impl Session {
         if item.card.is_some() {
             return Err(ReviewError::FixedScope);
         }
-        Ok(self.review_mut(id)?.instruct(text)?)
+        Ok(self.review_mut(id)?.scripted()?.instruct(text)?)
     }
 
     // A card run may use the original tab APIs. Enforce its scope on those
@@ -283,12 +289,16 @@ impl Session {
     fn verify_inputs(&mut self, i: usize, id: ReviewId) -> Result<(), ReviewError> {
         let result = if self.open[i].card.is_some() {
             self.check_card_scope(i)
+        } else if matches!(self.open[i].review, Some(TabRun::Response(_))) {
+            self.open[i].check_context_file()
         } else {
-            self.open[i].check_review_disk()
+            self.open[i].file.check_disk().map_err(ReviewError::from)
         };
         if let Err(error) = result {
             if self.open[i].card.is_some() {
                 self.review_mut(id)?.invalidate_context();
+            } else {
+                self.review_mut(id)?.invalidate();
             }
             self.retire(id.run);
             return Err(error);
@@ -318,7 +328,7 @@ impl Session {
     pub fn advance_review(&mut self, id: ReviewId) -> Result<Event, ReviewError> {
         let i = self.index(id.document)?;
         // Recheck once per outbound turn, never for individual text fragments.
-        if self.open[i].run(id)?.needs_request() {
+        if self.review_mut(id)?.scripted()?.needs_request() {
             if let Err(error) = self.verify_attempt(i, id, InterruptedPhase::Running) {
                 self.review_mut(id)?.interrupt();
                 self.open[i].comparison = None;
@@ -329,7 +339,17 @@ impl Session {
             }
         }
         let base = self.open[i].file.document().snapshot();
-        let event = match self.review_mut(id)?.advance(&base) {
+        let result = self.review_mut(id)?.scripted()?.advance(&base);
+        self.record_event(i, id, result)
+    }
+
+    fn record_event(
+        &mut self,
+        i: usize,
+        id: ReviewId,
+        result: Result<Event, Failure>,
+    ) -> Result<Event, ReviewError> {
+        let event = match result {
             Ok(event) => event,
             Err(reason) => {
                 if !matches!(reason, Failure::Interrupted | Failure::NotRunning) {
@@ -340,6 +360,10 @@ impl Session {
         };
         if matches!(event, Event::Reviewing(_)) {
             self.open[i].comparison = None;
+            if let Err(error) = self.verify_attempt(i, id, InterruptedPhase::Running) {
+                self.review_mut(id)?.interrupt();
+                return Err(error);
+            }
             self.verify_inputs(i, id)?;
             let number = id.run.attempt_number().ok_or(ReviewError::Stale)?;
             if let Err(error) = self.journal.mark_reviewing(number) {

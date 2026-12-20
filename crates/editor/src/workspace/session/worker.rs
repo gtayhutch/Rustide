@@ -8,6 +8,8 @@ use std::time::Instant;
 
 #[cfg(test)]
 mod latency;
+#[cfg(test)]
+mod overlap;
 
 enum Command {
     Run(Box<dyn FnOnce(&mut Session) + Send>),

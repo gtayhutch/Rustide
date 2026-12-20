@@ -5,6 +5,8 @@ pub(super) mod plans;
 #[cfg(test)]
 pub(super) mod probe;
 mod record;
+#[cfg(test)]
+mod validation;
 
 use super::identity::{Anchor, Info};
 use super::{FileBuffer, FileError, MAX_FILE_BYTES, Staged, storage, validate};
@@ -253,22 +255,23 @@ impl RecoveryJournal {
                 vacant.ok_or(FileError::JournalFull)?
             }
         };
-        let slot = &mut self.slots[index];
-        // Validate both records as for inspection. Only the generation and
-        // bank number are needed here, so retain no copies of either text.
-        let (target, generation) = match slot.latest_with(|_| ())? {
-            Some((i, previous, _)) => (
-                1 - i,
-                previous.generation.checked_add(1).ok_or(InvalidJournal)?,
-            ),
-            None => (0, 1),
-        };
+        let (target, generation) = self.slots[index].next_write()?;
+        self.publish_checkpoint(file, index, target, generation)
+    }
+
+    fn publish_checkpoint(
+        &mut self,
+        file: &FileBuffer,
+        index: usize,
+        target: usize,
+        generation: u64,
+    ) -> Result<usize, FileError> {
         let bytes = record::encode(file, generation)?;
         self.check_binding()?;
         let slot = &mut self.slots[index];
         // Even an I/O failure may have changed the inactive bank.
         slot.token = Arc::new(());
-        slot.owner = Some(owner);
+        slot.owner = Some(file.document.id());
         write_synced(&mut slot.banks[target], &bytes)?;
         self.check_binding()?;
         Ok(index)
@@ -404,6 +407,18 @@ struct Slot {
 }
 
 impl Slot {
+    // Validate both records as for inspection. Only the generation and
+    // bank number are needed here, so retain no copies of either text.
+    fn next_write(&mut self) -> Result<(usize, u64), FileError> {
+        Ok(match self.latest_with(|_| ())? {
+            Some((i, previous, _)) => (
+                1 - i,
+                previous.generation.checked_add(1).ok_or(InvalidJournal)?,
+            ),
+            None => (0, 1),
+        })
+    }
+
     fn vacant(&mut self) -> Result<bool, FileError> {
         for f in &mut self.banks {
             if f.metadata()?.len() != EMPTY.len() as u64 || !matches!(read_bank(f)?, Bank::Empty) {

@@ -27,11 +27,16 @@ pub(in crate::workspace) const PHASES: [Phase; 4] = [
     Phase::Write,
 ];
 
-pub(super) struct Probe {
+pub(in crate::workspace) struct Probe {
     pause_at: Phase,
     seen: usize,
     event: SyncSender<Instant>,
     resume: Receiver<()>,
+}
+
+// Hand the same timed observation to the validation thread and back.
+pub(in crate::workspace) fn transfer(probe: Option<Probe>) -> Option<Probe> {
+    ARMED.replace(probe)
 }
 
 pub(in crate::workspace) fn arm(pause_at: Phase, event: SyncSender<Instant>, resume: Receiver<()>) {

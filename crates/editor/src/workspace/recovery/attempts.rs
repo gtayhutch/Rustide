@@ -393,6 +393,35 @@ mod tests {
     }
 
     #[test]
+    fn a_short_overwrite_can_leave_a_complete_new_record() {
+        let id = identity();
+        let entry = |number, revision| Entry {
+            number,
+            file: [0; 16],
+            revision,
+            phase: InterruptedPhase::Running,
+        };
+        // These two fixtures have different checksums with an identical
+        // last byte, independent of the common project and log header.
+        let before = Record {
+            sequence: 1,
+            entries: vec![entry(1, 17)],
+        }
+        .encode(id, id);
+        let next = Record {
+            sequence: 2,
+            entries: vec![entry(1, 17), entry(2, 176)],
+        };
+        let after = next.encode(id, id);
+        let mut image = before.repeat(2);
+        image[..SIZE - 1].copy_from_slice(&after[..SIZE - 1]);
+        assert_eq!(&image[..SIZE], after);
+        let (record, repair) = read(&mut io::Cursor::new(image), id, id).unwrap();
+        assert!(record == next);
+        assert_eq!(repair, 1);
+    }
+
+    #[test]
     fn a_failed_write_never_returns_a_live_attempt_even_if_one_copy_survives() {
         use crate::workspace::Anchor;
         let temp = std::env::temp_dir();
@@ -417,6 +446,9 @@ mod tests {
                 let store = parent.join(format!("{failed}-{written}"));
                 let mut journal = bind(RecoveryJournal::create(&store).unwrap());
                 let (_, other) = journal.start_attempt(project, 17, |_, _| true).unwrap();
+                let (prior, _, id) = journal.attempts(false).unwrap().unwrap();
+                let before = prior.encode(project, id);
+                let mut published = false;
                 let mut writes = 0;
                 let result = journal.update_with(
                     true,
@@ -433,6 +465,9 @@ mod tests {
                         writes += 1;
                         if writes == failed {
                             file.write_all(&bytes[..written])?;
+                            // The untouched suffix may already match, even
+                            // when the write stopped one checksum byte early.
+                            published = failed == 2 || before[written..] == bytes[written..];
                             return Err(io::Error::other("injected write or sync failure"));
                         }
                         file.write_all(bytes)?;
@@ -441,7 +476,6 @@ mod tests {
                 );
                 assert!(matches!(result, Err(FileError::Io(_))));
                 assert_eq!(writes, failed);
-                let published = failed == 2 || written == SIZE;
                 if published {
                     // The live worker cannot silently adopt an uncertain result.
                     assert!(matches!(journal.notices(), Err(InvalidJournal)));

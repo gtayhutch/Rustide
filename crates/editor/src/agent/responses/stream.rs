@@ -2,10 +2,12 @@
 //! response becomes a proposal, including a complete-looking text delta.
 use super::{Close, Inbox, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, payload};
 use crate::Document;
+mod wire;
 use crate::agent::{
     Call, Event, Failure, Frame, Meter, Part, Pause, Preview, ProposalId, Run, Snapshot, Source,
     State, TurnId, Usage,
 };
+pub use wire::Decoder;
 
 pub const MAX_EVENTS: usize = 1024;
 pub const MAX_OUTPUT_BYTES: usize = 128 * 1024;
@@ -29,6 +31,7 @@ pub enum Packet<'a> {
 
 #[must_use]
 pub struct Stream {
+    wire: Option<Box<wire::Wire>>,
     run: Run<Inbox>,
     turn: TurnId,
     close: Option<Close>,
@@ -39,8 +42,26 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub(super) fn new(run: Run<Inbox>, turn: TurnId, close: Close) -> Self {
+    #[cfg(feature = "local-files")]
+    pub(crate) fn run(&self) -> &Run<Inbox> {
+        &self.run
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(crate) fn fail(&mut self, reason: Failure) {
+        if matches!(self.state(), State::Running | State::Reviewing) {
+            self.run.finish(State::Failed(reason));
+            self.release();
+        }
+    }
+    pub(super) fn new(
+        run: Run<Inbox>,
+        turn: TurnId,
+        close: Close,
+        decoder: Option<Box<dyn Decoder>>,
+    ) -> Self {
         Self {
+            wire: decoder.map(wire::Wire::new),
             run,
             turn,
             close: Some(close),
@@ -71,6 +92,7 @@ impl Stream {
     }
 
     fn release(&mut self) {
+        self.wire = None;
         self.output = String::new();
         if let Some(close) = self.close.take() {
             close();
@@ -121,15 +143,21 @@ impl Stream {
         if let State::Paused(reason) = self.tick(live)? {
             return Ok(Event::Paused(reason));
         }
-        let result = if self.remaining == 0 {
+        let result = if self.wire.is_some() {
+            Err(Failure::UnexpectedFrame)
+        } else if self.remaining == 0 {
             Err(Failure::FrameLimit)
         } else {
             self.remaining -= 1;
             if turn != self.turn {
                 return Ok(Event::Ignored);
             }
-            self.consume(live, sequence, packet)
+            self.consume(live, sequence, packet, false)
         };
+        self.settle(result)
+    }
+
+    fn settle(&mut self, result: Result<Event, Failure>) -> Result<Event, Failure> {
         if let Err(reason) = result {
             self.run.finish(State::Failed(reason));
         }
@@ -144,6 +172,7 @@ impl Stream {
         live: &Snapshot,
         sequence: usize,
         packet: Packet<'_>,
+        wait_for_eof: bool,
     ) -> Result<Event, Failure> {
         if sequence != self.received {
             return Err(Failure::UnexpectedFrame);
@@ -181,7 +210,12 @@ impl Stream {
                     cost_micros: None,
                     source: Source::Reported,
                 };
-                self.complete(live, usage)
+                match self.forward(live, 0, Part::Usage(usage))? {
+                    Event::Usage if wait_for_eof => Ok(Event::Receiving),
+                    Event::Usage => self.complete(live),
+                    paused @ Event::Paused(_) => Ok(paused),
+                    _ => Err(Failure::UnexpectedFrame),
+                }
             }
             Packet::Failed => Err(Failure::Interrupted),
             Packet::Refused => Err(Failure::Refused),
@@ -199,13 +233,7 @@ impl Stream {
         self.run.advance(live)
     }
 
-    fn complete(&mut self, live: &Snapshot, usage: Usage) -> Result<Event, Failure> {
-        // Reported usage survives even when the edit itself is rejected.
-        match self.forward(live, 0, Part::Usage(usage))? {
-            Event::Usage => {}
-            paused @ Event::Paused(_) => return Ok(paused),
-            _ => return Err(Failure::UnexpectedFrame),
-        }
+    fn complete(&mut self, live: &Snapshot) -> Result<Event, Failure> {
         // An edit is a terminal structured output. No follow-up call, tool
         // receipt, provider-side history or synthetic second turn is needed.
         let replacement = payload::replacement(&self.output)?;

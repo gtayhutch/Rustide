@@ -1,8 +1,9 @@
 //! One disclosed, stateless Responses edit. The host owns authentication and
 //! transport. This module includes neither a credential store nor a network client.
+pub mod framing;
 mod payload;
 mod stream;
-pub use stream::{MAX_EVENTS, MAX_OUTPUT_BYTES, Packet, Stream};
+pub use stream::{Decoder, MAX_EVENTS, MAX_OUTPUT_BYTES, Packet, Stream};
 
 use super::{Event, Failure, Frame, Limits, Pause, Provider, Request, Run, TurnId};
 use crate::{DocumentId, Snapshot};
@@ -107,7 +108,7 @@ impl<'a> Dispatch<'a> {
 // The only input slot is populated synchronously by the validated stream.
 // Use the harness default unknown price, including for the first request.
 #[derive(Default)]
-struct Inbox(Option<Frame>);
+pub(crate) struct Inbox(Option<Frame>);
 
 impl Provider for Inbox {
     fn begin(&mut self, _: Request<'_>) {}
@@ -121,6 +122,7 @@ impl Provider for Inbox {
 #[must_use]
 pub struct Disclosure<B> {
     run: Run<Inbox>,
+    decoder: Option<Box<dyn Decoder>>,
     account: String,
     broker: B,
     body: String,
@@ -193,6 +195,7 @@ impl<B: Broker> Disclosure<B> {
         let body = payload::encode(&run)?;
         Ok(Self {
             run,
+            decoder: None,
             account: account.to_owned(),
             broker,
             body,
@@ -233,9 +236,28 @@ impl<B: Broker> Disclosure<B> {
         self.run.budget.limits
     }
 
+    /// Select a trusted event decoder before approval. A framed stream
+    /// cannot also accept directly supplied normalized packets.
+    pub fn with_decoder(mut self, decoder: Box<dyn Decoder>) -> Self {
+        self.decoder = Some(decoder);
+        self
+    }
+
     /// Single-use host decision. Recheck identity and budget before asking
     /// for authorization, then check for expiry or an account switch again.
-    pub fn confirm(mut self, live: &Snapshot, range: Range<usize>) -> Result<Stream, Error> {
+    pub fn confirm(self, live: &Snapshot, range: Range<usize>) -> Result<Stream, Error> {
+        let mut stream = self.authorize(live, range)?.start(live)?;
+        if let super::State::Paused(reason) = stream.tick(live)? {
+            return Err(Error::Paused(reason));
+        }
+        Ok(stream)
+    }
+
+    pub(crate) fn authorize(
+        mut self,
+        live: &Snapshot,
+        range: Range<usize>,
+    ) -> Result<Authorized<B>, Error> {
         if self.range() != range {
             return Err(Failure::StaleContext.into());
         }
@@ -248,23 +270,48 @@ impl<B: Broker> Disclosure<B> {
             _ => return Err(Failure::UnexpectedFrame.into()),
         };
         self.broker.authorize().map_err(Error::Access)?;
-        if self.broker.account() != self.account {
+        Ok(Authorized { prompt: self, turn })
+    }
+}
+
+/// The host can recheck local inputs and sync a durable attempt here,
+/// before handing any bytes to the broker.
+pub(crate) struct Authorized<B> {
+    prompt: Disclosure<B>,
+    turn: TurnId,
+}
+
+impl<B: Broker> Authorized<B> {
+    #[cfg(feature = "local-files")]
+    pub(crate) fn turn(&self) -> TurnId {
+        self.turn
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(crate) fn bind_attempt(mut self, store: [u8; 16], number: u64) -> Self {
+        self.prompt.run = self.prompt.run.bind_attempt(store, number);
+        self.turn.run = self.prompt.run.id();
+        self
+    }
+
+    pub(crate) fn start(self, live: &Snapshot) -> Result<Stream, Error> {
+        let Self { mut prompt, turn } = self;
+        if prompt.document() != live.id() || prompt.revision() != live.revision() {
+            return Err(Failure::StaleDocument.into());
+        }
+        if prompt.broker.account() != prompt.account {
             return Err(Error::Account);
         }
-        if self.run.budget.expired()? {
+        if prompt.run.budget.expired()? {
             return Err(Error::Paused(Pause::TimeLimit));
         }
-        let close = self
+        let close = prompt
             .broker
             .start(Dispatch {
                 turn,
-                body: &self.body,
+                body: &prompt.body,
             })
             .map_err(Error::Access)?;
-        let mut stream = Stream::new(self.run, turn, close);
-        if let super::State::Paused(reason) = stream.tick(live)? {
-            return Err(Error::Paused(reason));
-        }
-        Ok(stream)
+        Ok(Stream::new(prompt.run, turn, close, prompt.decoder))
     }
 }

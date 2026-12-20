@@ -60,19 +60,26 @@ impl CardRunOptions {
     }
 
     fn goal(&self, task: &Task) -> Result<String, ReviewError> {
-        let mut goal = task.goal().to_owned();
-        for (index, include) in self.checks.iter().enumerate() {
-            if *include {
-                let check = task.checks().get(index).ok_or(PlanError::InvalidCheck)?;
-                goal.push_str("\n\nAcceptance check\n");
-                goal.push_str(check.text());
-                if goal.len() > MAX_GOAL_BYTES {
-                    return Err(Failure::SizeLimit.into());
-                }
+        selected_goal(task, &self.checks)
+    }
+}
+
+pub(super) fn selected_goal(
+    task: &Task,
+    checks: &[bool; MAX_CHECKS],
+) -> Result<String, ReviewError> {
+    let mut goal = task.goal().to_owned();
+    for (index, include) in checks.iter().enumerate() {
+        if *include {
+            let check = task.checks().get(index).ok_or(PlanError::InvalidCheck)?;
+            goal.push_str("\n\nAcceptance check\n");
+            goal.push_str(check.text());
+            if goal.len() > MAX_GOAL_BYTES {
+                return Err(Failure::SizeLimit.into());
             }
         }
-        Ok(goal)
     }
+    Ok(goal)
 }
 
 /// Private display data. The host must show the destination, outgoing goal,
@@ -161,7 +168,12 @@ impl OpenFile {
 }
 
 impl Session {
-    fn launch_task(&mut self, plan: &Plan, id: TaskId, i: usize) -> Result<Task, ReviewError> {
+    pub(super) fn launch_task(
+        &mut self,
+        plan: &Plan,
+        id: TaskId,
+        i: usize,
+    ) -> Result<Task, ReviewError> {
         if self.open[i].active_review().is_some()
             || self.open.iter().any(|tab| {
                 tab.card.as_ref().is_some_and(|b| b.task.id() == id)
