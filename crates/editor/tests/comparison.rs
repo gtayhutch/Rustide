@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "comparison/exit.rs"]
+mod exit;
 mod support;
 
 use rustide_editor::agent::{Call, Event, Limits, Part, ProposalId, Scripted};

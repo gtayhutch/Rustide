@@ -133,6 +133,49 @@ impl Changes {
         self.services.is_empty() && self.dependencies.is_empty()
     }
 
+    /// Explain only what this candidate adds to the editor. An optional
+    /// dependency or missing local evidence cannot establish a startup gate.
+    pub(super) fn explain_startup(&self, text: &mut String) {
+        for edge in &self.dependencies {
+            let Some(after) = edge.after else { continue };
+            if edge.before.is_some_and(|old| {
+                old.condition == after.condition
+                    && old.required == after.required
+                    && old.issue == after.issue
+            }) {
+                continue;
+            }
+            let dependent = edge.dependent.name();
+            let target = edge.target.name();
+            if let Some(issue) = after.issue {
+                let _ = writeln!(
+                    text,
+                    "Proposed dependency from {dependent} to {target} · {issue}"
+                );
+                continue;
+            }
+            if !after.required {
+                let _ = writeln!(
+                    text,
+                    "With this change, {target} would be optional for {dependent}."
+                );
+                continue;
+            }
+            let _ = write!(text, "With this change, {dependent} would wait for ");
+            match after.condition {
+                Condition::ServiceStarted => {
+                    let _ = writeln!(text, "{target} to start.");
+                }
+                Condition::ServiceHealthy => {
+                    let _ = writeln!(text, "the health check on {target} to pass.");
+                }
+                Condition::ServiceCompletedSuccessfully => {
+                    let _ = writeln!(text, "{target} to finish successfully.");
+                }
+            }
+        }
+    }
+
     pub(super) fn render(&self, text: &mut String) {
         if self.is_empty() {
             text.push_str("  No changes to tracked services, health tests or dependencies\n");

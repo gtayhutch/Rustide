@@ -158,6 +158,9 @@ impl Comparison {
                 None => out.push_str("Proposed · no active proposal\n"),
             }
         }
+        if let Some(changes) = self.proposed_changes() {
+            changes.explain_startup(&mut out);
+        }
         for (label, changes) in [
             ("Saved → Unsaved", self.unsaved_changes()),
             ("Unsaved → Proposed", self.proposed_changes()),

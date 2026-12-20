@@ -6,6 +6,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+#[cfg(test)]
+mod latency;
+
 enum Command {
     Run(Box<dyn FnOnce(&mut Session) + Send>),
     Stop(SyncSender<Result<(), FileError>>),

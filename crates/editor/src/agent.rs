@@ -126,7 +126,9 @@ impl std::fmt::Display for Failure {
             Self::InvalidUsage => "The adapter supplied invalid or duplicate usage.",
             Self::InvalidClock => "The run clock moved backwards.",
             Self::InvalidRange => "Select a valid UTF-8 range without NUL bytes.",
-            Self::StaleDocument => "The document or revision changed. Start a new review.",
+            Self::StaleDocument => {
+                "The review no longer matches this document or revision. Compare the current revision before starting a new review."
+            }
             Self::StaleContext => {
                 "Review the task and selected context again before starting a new run."
             }

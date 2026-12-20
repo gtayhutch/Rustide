@@ -390,8 +390,14 @@ impl Session {
         if tab.id() != id.document {
             return Err(ReviewError::Stale);
         }
+        // A pending prompt also has an obsolete tab after a manual edit.
+        // Preserve the more specific refusal for this exact retired run.
+        let run = self.open[self.index(id.document)?].run(id)?;
+        if run.state() == State::Failed(Failure::StaleDocument) {
+            return Err(Failure::StaleDocument.into());
+        }
         let i = self.command_target(tab)?;
-        self.open[i].run(id)?.reviewed(proposal)?;
+        run.reviewed(proposal)?;
         if !self.review_is_focused(id, Some(proposal)) {
             return Err(ReviewError::Stale);
         }

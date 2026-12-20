@@ -2,6 +2,8 @@
 //! Each slot owns two files. Only the older generation is reused on checkpoint.
 pub(super) mod attempts;
 pub(super) mod plans;
+#[cfg(test)]
+pub(super) mod probe;
 mod record;
 
 use super::identity::{Anchor, Info};
@@ -486,9 +488,16 @@ fn write_synced(file: &mut File, bytes: &[u8]) -> Result<(), FileError> {
         return Err(InvalidJournal);
     }
     file.rewind()?;
+    let length = bytes.len() as u64;
+    #[cfg(test)]
+    let (bytes, probe) = probe::after_prefix(file, bytes)?;
     file.write_all(bytes)?;
-    file.set_len(bytes.len() as u64)?;
+    file.set_len(length)?;
     file.sync_all()?;
+    #[cfg(test)]
+    if let Some(probe) = probe {
+        probe.synced();
+    }
     Ok(())
 }
 
