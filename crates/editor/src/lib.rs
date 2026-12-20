@@ -7,6 +7,8 @@
 
 pub mod agent;
 mod find;
+#[cfg(feature = "local-files")]
+pub mod planning;
 #[cfg(test)]
 mod tests;
 mod transaction;

@@ -1,6 +1,7 @@
 //! Explicit checkpoints for a private, host-selected directory outside the project.
 //! Each slot owns two files. Only the older generation is reused on checkpoint.
 pub(super) mod attempts;
+pub(super) mod plans;
 mod record;
 
 use super::identity::{Anchor, Info};
@@ -67,6 +68,9 @@ pub struct RecoveryJournal {
     // Only the session service verifies and selects the private parent.
     home: Option<(Anchor, super::FileId)>,
     attempts: Option<attempts::Log>,
+    // Detached planning snapshots expire on worker restart.
+    plan_session: Arc<()>,
+    last_plan_generation: u64,
     slots: Vec<Slot>,
     // Drop the exclusive lock last, after closing all payload handles.
     lock: File,
@@ -134,6 +138,8 @@ impl RecoveryJournal {
             directory,
             home: None,
             attempts: None,
+            plan_session: Arc::new(()),
+            last_plan_generation: 0,
             slots,
             lock,
         };

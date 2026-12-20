@@ -635,6 +635,57 @@ fn windows_staging_excludes_readers_and_writers_and_releases_the_name_on_cancel(
 
 #[cfg(windows)]
 #[test]
+fn windows_does_not_open_a_different_name_after_trimming_a_suffix() {
+    let dir = Fixture::new();
+    let path = dir.file(b"original");
+    for suffix in [" ", ".", ". "] {
+        let mut name = path.clone().into_os_string();
+        name.push(suffix);
+        assert!(matches!(FileBuffer::open(name), Err(FileError::NotRegular)));
+    }
+    assert_eq!(fs::read(path).unwrap(), b"original");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cannot_select_a_workspace_by_a_trimmed_directory_alias() {
+    let dir = Fixture::new();
+    let root = dir.0.join(".work tree");
+    fs::create_dir(&root).unwrap();
+    for name in [".work tree ", ".work tree.", ".work tree. "] {
+        assert!(matches!(
+            Explorer::open(dir.0.join(name)),
+            Err(FileError::NotRegular)
+        ));
+    }
+    assert_eq!(Explorer::open(&root).unwrap().root(), root);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_save_as_cannot_rebind_to_a_trimmed_destination() {
+    let dir = Fixture::new();
+    let path = dir.file(b"original");
+    let mut file = FileBuffer::open(&path).unwrap();
+    file.replace(0..8, "local").unwrap();
+    let id = file.file_id();
+    for name in ["copy ", "copy.", "copy. "] {
+        assert!(matches!(
+            file.save_as(dir.0.join(name)),
+            Err(FileError::NotRegular)
+        ));
+    }
+    assert_eq!(file.path(), path);
+    assert_eq!(file.file_id(), id);
+    assert!(file.document().is_dirty());
+    assert_eq!(fs::read(path).unwrap(), b"original");
+    dir.assert_only(1);
+    file.save_as(dir.0.join("copy")).unwrap();
+    assert_eq!(fs::read(dir.0.join("copy")).unwrap(), b"local");
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_alternate_data_streams_are_never_treated_as_files() {
     let dir = Fixture::new();
     let path = dir.file(b"unchanged");

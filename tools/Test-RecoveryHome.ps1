@@ -1,5 +1,5 @@
 #Requires -Version 7.4
-# Disposable Windows preflight regression. Rust checks the journal contents.
+# Disposable Windows preflight regression. Rust checks the stored contents.
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'This check requires Windows.' }
 $preflight = Join-Path $PSScriptRoot 'Initialize-RecoveryHome.ps1'
@@ -30,23 +30,40 @@ try {
     foreach ($name in 'journal','0a','0b','1a','1b','2a','2b','3a','3b') {
         Add-FixtureFile $name
     }
-    Assert-Preflight
-    Add-FixtureFile 'attempts.bak'
-    Assert-Preflight 'Unexpected recovery file.'
-    [IO.File]::Delete((Join-Path $store 'attempts.bak'))
-    Add-FixtureFile 'attempts'
-    Assert-Preflight
+    # Check private names and ACLs for every subset. Rust separately rejects
+    # impossible generations, including a lone second planning bank.
+    foreach ($withReviews in $false, $true) {
+        if ($withReviews) { Add-FixtureFile 'attempts' }
+        Assert-Preflight
+        Add-FixtureFile 'plan-a'
+        Assert-Preflight
+        Add-FixtureFile 'plan-b'
+        Assert-Preflight
+        [IO.File]::Delete((Join-Path $store 'plan-a'))
+        Assert-Preflight
+        [IO.File]::Delete((Join-Path $store 'plan-b'))
+    }
+    [IO.File]::Delete((Join-Path $store 'attempts'))
+    foreach ($name in 'attempts.bak', 'plan-c', 'plan-a.bak', 'Plan-b') {
+        Add-FixtureFile $name
+        Assert-Preflight 'Unexpected recovery file.'
+        [IO.File]::Delete((Join-Path $store $name))
+    }
 
     # An additional explicit rule for the current account violates the
     # single-rule policy without granting another account access.
-    $log = [IO.FileInfo]::new((Join-Path $store 'attempts'))
-    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($log)
-    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        $owner, [Security.AccessControl.FileSystemRights]::Read, 'Allow'))
-    [IO.FileSystemAclExtensions]::SetAccessControl($log, $acl)
-    Assert-Preflight 'Recovery access must be limited'
-    'Windows recovery preflight passed with and without review metadata. Unknown files and unexpected permissions were refused.'
+    foreach ($name in 'attempts', 'plan-a', 'plan-b') {
+        Add-FixtureFile $name
+        $file = [IO.FileInfo]::new((Join-Path $store $name))
+        $acl = [IO.FileSystemAclExtensions]::GetAccessControl($file)
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $owner, [Security.AccessControl.FileSystemRights]::Read, 'Allow'))
+        [IO.FileSystemAclExtensions]::SetAccessControl($file, $acl)
+        Assert-Preflight 'Recovery access must be limited'
+        $file.Delete()
+    }
+    'Windows recovery preflight passed for all review and planning layouts. Unknown files and unexpected permissions were refused.'
 } finally {
     foreach ($path in $created) { [IO.File]::Delete($path) }
     foreach ($directory in $store, $homePath, $parent.FullName) {

@@ -12,6 +12,7 @@ pub use explorer::{Entry, EntryKind, Explorer, Location, MAX_DIRECTORY_ENTRIES, 
 use identity::Anchor;
 pub use identity::FileId;
 pub use recovery::attempts::{InterruptedPhase, InterruptedReview};
+pub(crate) use recovery::plans::PlanOrigin;
 pub use recovery::{RECOVERY_SLOTS, Recovery, RecoveryJournal};
 pub use session::controls;
 pub use session::review::{

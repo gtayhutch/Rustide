@@ -65,7 +65,21 @@ pub(super) fn check_name(name: &std::ffi::OsStr) -> Result<(), FileError> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn check_names(path: &Path) -> Result<(), FileError> {
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            check_name(name)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn directory_path(path: &Path) -> Result<PathBuf, FileError> {
+    // On Windows absolute() can discard a trailing dot or space. Validate
+    // the requested spelling before it can resolve to a different name.
+    #[cfg(windows)]
+    check_names(path)?;
     let path = std::path::absolute(path)?;
     #[cfg(windows)]
     {
@@ -74,11 +88,7 @@ pub(super) fn directory_path(path: &Path) -> Result<PathBuf, FileError> {
         {
             return Err(FileError::NotRegular);
         }
-        for component in path.components() {
-            if let Component::Normal(name) = component {
-                check_name(name)?;
-            }
-        }
+        check_names(&path)?;
     }
     check_parents(&path)?;
     Ok(path)
@@ -378,13 +388,24 @@ impl Staged {
         if let Some(workspace) = workspace {
             workspace.validate_path(target)?;
         }
-        self.link_copy(target, text, anchor)
+        self.link_copy(target, text, anchor, workspace)
     }
 
-    fn link_copy(self, target: &Path, text: &str, anchor: Anchor) -> Result<Anchor, FileError> {
+    fn link_copy(
+        self,
+        target: &Path,
+        text: &str,
+        anchor: Anchor,
+        workspace: Option<&Explorer>,
+    ) -> Result<Anchor, FileError> {
         // A same-inode rewrite can pass the identity and link-count checks
         // while we establish the anchor and validate the destination.
         self.verify(text)?;
+        // The final byte comparison can outlast a workspace root swap.
+        // Pinning the immediate parent alone cannot detect that move.
+        if let Some(workspace) = workspace {
+            workspace.validate_path(target)?;
+        }
         let file = self.handle.as_ref().expect("staged file");
         check_copy_permissions(file)?;
         let named = Info::named_file(&self.path)?;
@@ -535,6 +556,33 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn save_as_rechecks_the_root_after_the_copy_directory_moves_intact() {
+        let dir = fixture("copy-root");
+        let root = dir.join("project");
+        let old = dir.join("old");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let workspace = Explorer::open(&root).unwrap();
+        let target = root.join("sub/copy");
+        let staged = Staged::write(&target, "draft").unwrap();
+        let anchor = Anchor::checked(&staged.path, staged.handle.as_ref().unwrap()).unwrap();
+        workspace.validate_path(&target).unwrap();
+
+        // Simulate a root swap after destination validation. The staged
+        // name, contents and immediate parent still pass all their checks.
+        fs::rename(&root, &old).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::rename(old.join("sub"), root.join("sub")).unwrap();
+        staged.verify("draft").unwrap();
+        let result = staged.link_copy(&target, "draft", anchor, Some(&workspace));
+        let published = target.exists();
+        drop(workspace);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!published);
+        assert!(matches!(result, Err(FileError::OutsideWorkspace)));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn save_as_refuses_a_same_size_rewrite_after_anchor_validation() {
         let dir = fixture("copy-rewrite");
         let target = dir.join("copy");
@@ -543,7 +591,7 @@ mod tests {
         let anchor = Anchor::checked(&staged.path, staged.handle.as_ref().unwrap()).unwrap();
         let path = staged.path.clone();
         fs::write(&path, "other").unwrap();
-        let result = staged.link_copy(&target, "draft", anchor);
+        let result = staged.link_copy(&target, "draft", anchor, None);
         let published = target.exists();
         if published {
             fs::remove_file(&target).unwrap();

@@ -65,8 +65,8 @@ foreach ($store in $root.EnumerateFileSystemInfos()) {
     $files = 0
     foreach ($entry in $store.EnumerateFileSystemInfos()) {
         $files++
-        # The first review adds one optional metadata file to the nine draft files.
-        if ($files -gt 10 -or $entry -isnot [IO.FileInfo] -or $entry.Name -cnotmatch '^(journal|[0-3][ab]|attempts)$') {
+        # Nine draft files, an optional review log and up to two planning banks.
+        if ($files -gt 12 -or $entry -isnot [IO.FileInfo] -or $entry.Name -cnotmatch '^(journal|[0-3][ab]|attempts|plan-[ab])\z') {
             throw 'Unexpected recovery file.'
         }
         Assert-PrivateEntry $entry $false

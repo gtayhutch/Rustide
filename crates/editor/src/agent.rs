@@ -42,6 +42,10 @@ impl RunId {
     pub fn attempt_number(self) -> Option<u64> {
         self.attempt.map(|(_, number)| number)
     }
+
+    pub(crate) fn attempt_key(self) -> Option<([u8; 16], u64)> {
+        self.attempt
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -294,6 +298,11 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
 
     pub fn id(&self) -> RunId {
         self.id
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(crate) fn base_revision(&self) -> u64 {
+        self.base.revision()
     }
 
     #[cfg(feature = "local-files")]

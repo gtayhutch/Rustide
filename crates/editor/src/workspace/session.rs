@@ -4,6 +4,7 @@
 mod commands;
 pub mod controls;
 mod home;
+mod planning;
 pub mod review;
 pub(super) mod search;
 mod tabs;
