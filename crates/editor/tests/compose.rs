@@ -347,3 +347,34 @@ fn every_prefix_of_a_multibyte_snapshot_returns_only_resolvable_spans() {
         }
     }
 }
+
+#[test]
+fn a_service_id_is_scoped_to_its_file_and_name_across_revisions() {
+    use rustide_editor::compose::ServiceId;
+    let original = input(SAMPLE).analyze().unwrap();
+    let id = original.service("worker").unwrap().id();
+    assert_eq!(id, ServiceId::new(FILE, "worker").unwrap());
+    let changed = input("services:\n  db: {}\n  worker: {}")
+        .analyze()
+        .unwrap();
+    assert_eq!(changed.service_by_id(&id).unwrap().id(), id);
+    assert!(
+        changed
+            .service_by_id(&ServiceId::new("compose.yaml", "worker").unwrap())
+            .is_none()
+    );
+    assert!(
+        changed
+            .service_by_id(&ServiceId::new(FILE, "Worker").unwrap())
+            .is_none()
+    );
+    for (path, name) in [
+        ("../compose.yaml", "worker"),
+        (FILE, ""),
+        (FILE, "bad name"),
+        ("", "db"),
+    ] {
+        assert!(ServiceId::new(path, name).is_err());
+    }
+    assert!(!format!("{id:?}").contains("worker"));
+}

@@ -212,8 +212,8 @@ mod tests {
     fn every_v4_prefix_and_incorrect_board_length_is_refused() {
         let (tasks, map) = fixture();
         let order = [tasks[0].id()];
-        let v5 = codec::encode(&tasks, &order, &map, &[], STORE).unwrap();
-        let mut bytes = codec::split_section(&v5).unwrap().0.to_vec();
+        let current = codec::encode(&tasks, &order, &map, &[], &[], STORE).unwrap();
+        let mut bytes = codec::split_section(&current).unwrap().0.to_vec();
         let read = |bytes: &[u8]| codec::decode(bytes, 4, STORE);
         assert!(read(&bytes).unwrap().map == map);
         for end in 0..bytes.len() {

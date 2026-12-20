@@ -33,11 +33,10 @@ pub(super) fn encode(entries: &[ServiceAnnotation]) -> Result<Vec<u8>, PlanError
     Ok(out.0)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<Vec<ServiceAnnotation>, PlanError> {
-    if bytes.len() > LIMIT {
-        return Err(Damaged);
-    }
-    let mut input = Reader(bytes);
+pub(super) fn read_annotations(
+    input: &mut Reader<'_>,
+) -> Result<Vec<ServiceAnnotation>, PlanError> {
+    let start = input.0.len();
     let count = input.count(MAX_SERVICE_ANNOTATIONS)?;
     let mut entries = Vec::with_capacity(count);
     let mut keys = BTreeSet::new();
@@ -61,7 +60,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Vec<ServiceAnnotation>, PlanError> 
             .ok_or(Damaged)?;
         entries.push(entry);
     }
-    if !input.0.is_empty() {
+    if start - input.0.len() > LIMIT {
         return Err(Damaged);
     }
     Ok(entries)
@@ -72,13 +71,22 @@ mod tests {
     use super::*;
     use crate::planning::{MAX_COORDINATE, MindMap, codec};
 
+    fn decode(bytes: &[u8]) -> Result<Vec<ServiceAnnotation>, PlanError> {
+        let mut input = Reader(bytes);
+        let entries = read_annotations(&mut input)?;
+        input.0.is_empty().then_some(entries).ok_or(Damaged)
+    }
+
     #[test]
     fn a_v5_snapshot_requires_both_sections_and_exact_lengths() {
         let entry = ServiceAnnotation::checked(Path::new("compose.yaml"), "db", None, "🧭")
             .unwrap()
             .unwrap();
         let annotations = [entry];
-        let bytes = codec::encode(&[], &[], &MindMap::default(), &annotations, [3; 16]).unwrap();
+        let mut bytes =
+            codec::encode(&[], &[], &MindMap::default(), &annotations, &[], [3; 16]).unwrap();
+        // V5 ends before the v6 link count.
+        bytes.truncate(bytes.len() - 2);
         let read = |data: &[u8]| codec::decode(data, 5, [3; 16]);
         assert!(read(&bytes).unwrap().annotations == annotations);
         for end in 0..bytes.len() {

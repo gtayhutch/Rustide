@@ -144,6 +144,13 @@ impl Session {
     }
 
     fn retire(&mut self, id: RunId) {
+        if let Some(item) = self
+            .open
+            .iter_mut()
+            .find(|item| item.review.as_ref().is_some_and(|run| run.id() == id))
+        {
+            item.comparison = None;
+        }
         if let Some(number) = id.attempt_number()
             && let Err(error) = self.journal.retire_attempt(number, None)
         {
@@ -216,6 +223,7 @@ impl Session {
             run: run.id(),
         };
         self.detach_card_review(i);
+        self.open[i].comparison = None;
         self.open[i].review = Some(run);
         self.open[i].card = card.map(|(_, task)| Binding {
             task,
@@ -313,6 +321,7 @@ impl Session {
         if self.open[i].run(id)?.needs_request() {
             if let Err(error) = self.verify_attempt(i, id, InterruptedPhase::Running) {
                 self.review_mut(id)?.interrupt();
+                self.open[i].comparison = None;
                 return Err(error);
             }
             if self.open[i].card.is_some() {
@@ -330,6 +339,7 @@ impl Session {
             }
         };
         if matches!(event, Event::Reviewing(_)) {
+            self.open[i].comparison = None;
             self.verify_inputs(i, id)?;
             let number = id.run.attempt_number().ok_or(ReviewError::Stale)?;
             if let Err(error) = self.journal.mark_reviewing(number) {
@@ -349,6 +359,8 @@ impl Session {
             return Err(ReviewError::Stale);
         }
         run.interrupt();
+        let i = self.index(id.document)?;
+        self.open[i].comparison = None;
         Ok(())
     }
 

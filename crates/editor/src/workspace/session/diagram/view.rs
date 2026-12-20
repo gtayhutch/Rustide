@@ -4,11 +4,13 @@ use super::{
     Analysis, Arc, Diagram, DiagramItem, DiagramStatus, Error, Focus, MapPosition, Phase, Plan,
     Tab, layout,
 };
-use crate::compose::{Condition, Evidence, HealthCheck, Issue};
-use crate::planning::ServiceAnnotation;
+use crate::compose::{Condition, Evidence, HealthCheck, Issue, ServiceId};
+use crate::planning::{ServiceAnnotation, ServiceLink, ServiceOwner};
 use std::fmt::Write;
 
 pub struct DiagramNode {
+    pub id: ServiceId,
+    pub linked_owners: Vec<ServiceOwner>,
     pub name: String,
     pub position: MapPosition,
     pub manual: bool,
@@ -55,6 +57,7 @@ pub struct DiagramView {
     edges: Vec<DiagramEdge>,
     outline: Vec<DiagramRow>,
     unresolved: Vec<ServiceAnnotation>,
+    unresolved_links: Vec<ServiceLink>,
 }
 
 impl DiagramView {
@@ -75,6 +78,7 @@ impl DiagramView {
             edges: Vec::new(),
             outline: Vec::new(),
             unresolved: Vec::new(),
+            unresolved_links: Vec::new(),
         };
         let Some(facts) = diagram.facts.as_deref() else {
             return view;
@@ -83,6 +87,8 @@ impl DiagramView {
             .services()
             .iter()
             .map(|s| DiagramNode {
+                id: s.id(),
+                linked_owners: Vec::new(),
                 name: s.name().into(),
                 position: MapPosition::default(),
                 manual: false,
@@ -106,6 +112,21 @@ impl DiagramView {
                 }
             } else {
                 view.unresolved.push(annotation.clone());
+            }
+        }
+        for link in plan
+            .service_links()
+            .iter()
+            .filter(|l| l.service().path() == facts.source().path())
+        {
+            if let Some(node) = view
+                .nodes
+                .iter_mut()
+                .find(|n| n.name == link.service().name())
+            {
+                node.linked_owners.push(link.owner());
+            } else {
+                view.unresolved_links.push(link.clone());
             }
         }
         view.edges = layout::connect(facts, &mut view.nodes);
@@ -136,6 +157,10 @@ impl DiagramView {
     }
     pub fn unresolved_annotations(&self) -> &[ServiceAnnotation] {
         &self.unresolved
+    }
+    /// Links in this file whose services are absent from the displayed graph.
+    pub fn unresolved_links(&self) -> &[ServiceLink] {
+        &self.unresolved_links
     }
     pub fn selected(&self) -> Option<DiagramItem> {
         self.focus.selected
@@ -184,9 +209,14 @@ impl DiagramView {
             };
             let item = DiagramItem::Service(i);
             let expanded = self.focus.expanded == Some(i);
+            let count = self.nodes[i].linked_owners.len();
+            let mut label = format!("{} ({health})", service.name());
+            if count > 0 {
+                let _ = write!(label, " · planning links {count}");
+            }
             self.outline.push(DiagramRow {
                 item,
-                label: format!("{} ({health})", service.name()),
+                label,
                 depth: 0,
                 selected: self.selected() == Some(item),
                 expandable: self.edges.iter().any(|e| e.from == i),
@@ -234,6 +264,13 @@ impl DiagramView {
         }
         for entry in &self.unresolved {
             let _ = writeln!(out, "Unresolved annotation for {}", entry.service());
+        }
+        for link in &self.unresolved_links {
+            let _ = writeln!(
+                out,
+                "Unresolved planning link for {}",
+                link.service().name()
+            );
         }
         out
     }

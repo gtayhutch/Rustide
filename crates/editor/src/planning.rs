@@ -5,6 +5,7 @@ mod annotations;
 mod board;
 pub(crate) mod codec;
 pub(crate) mod map;
+mod service_links;
 pub use annotations::{MAX_SERVICE_ANNOTATIONS, ServiceAnnotation};
 pub use board::{CardFocus, CardMove, CardStatus, Completion, MoveKey, MoveResult, Position};
 pub(crate) use map::MindMap;
@@ -12,6 +13,7 @@ pub use map::{
     MAX_COORDINATE, MAX_LABEL, MAX_MAP_LINKS, MAX_NODES, MapLink, MapPosition, NodeDrag, NodeId,
     NodeView, Outline, OutlineKey, OutlineRow,
 };
+pub use service_links::{MAX_SERVICE_LINKS, ServiceLink, ServiceOwner};
 
 use crate::workspace::{FileError, MAX_FILE_BYTES, PlanOrigin};
 use std::fmt;
@@ -38,6 +40,7 @@ pub enum PlanError {
     InvalidDrop,
     InvalidPosition,
     InvalidService,
+    InvalidServiceLink,
     InvalidMapLink,
     UnknownNode,
     NotNote,
@@ -64,6 +67,9 @@ impl fmt::Display for PlanError {
             Self::InvalidDrop => "Choose a gap between cards or either end of the column.",
             Self::InvalidPosition => "Choose a position within the map bounds.",
             Self::InvalidService => "Choose a workspace-relative Compose path and service name.",
+            Self::InvalidServiceLink => {
+                "Choose a new service link to add or an existing one to remove."
+            }
             Self::InvalidMapLink => "Choose a distinct node and a unique labeled connection.",
             Self::UnknownNode => "Select an existing map node.",
             Self::NotNote => "Select a note. Edit a task through its card.",
@@ -455,6 +461,7 @@ pub struct Plan {
     pub(crate) order: Vec<TaskId>,
     pub(crate) map: MindMap,
     pub(crate) annotations: Vec<ServiceAnnotation>,
+    pub(crate) service_links: Vec<ServiceLink>,
     pub(crate) board_epoch: Arc<()>,
 }
 

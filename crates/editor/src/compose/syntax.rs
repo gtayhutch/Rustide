@@ -161,7 +161,7 @@ pub(super) fn origin(input: &Input) -> Token<'_> {
 }
 
 pub(super) fn lines(input: &Input) -> Result<Vec<Line<'_>>, Error> {
-    let mut text = input.snapshot.text();
+    let mut text = input.text.as_str();
     if text.len() > MAX_BYTES {
         return Err(origin(input).error(Limit));
     }

@@ -2,6 +2,9 @@ use super::*;
 use rustide_editor::planning::{MAX_CHECKS, MAX_PAYLOAD, MAX_TEXT};
 use std::path::Path;
 
+#[path = "service_links.rs"]
+mod service_links;
+
 #[test]
 fn service_annotations_are_exact_and_survive_concurrent_edits_and_restart() {
     use rustide_editor::planning::{MAX_COORDINATE, MapPosition};

@@ -1,13 +1,15 @@
 //! Configuration evidence from a bounded, single-file Compose subset.
 //! Only the caller holds the original snapshot. Results contain service names
 //! and locations, never health test commands or environment values.
+#[cfg(feature = "local-files")]
+pub mod comparison;
 mod parse;
 mod syntax;
 
 use crate::{DocumentId, Snapshot};
 use std::fmt;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 pub const EXTRACTOR_VERSION: u32 = 1;
@@ -22,13 +24,21 @@ pub const MAX_LIST_ITEMS: usize = 256;
 /// One host-selected file in the current workspace. No filesystem authority.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Source {
-    path: PathBuf,
+    path: Arc<Path>,
     document: DocumentId,
     revision: u64,
     extractor_version: u32,
+    proposal: Option<crate::agent::ProposalId>,
 }
 
 impl Source {
+    fn service_id(&self, name: &str) -> ServiceId {
+        ServiceId {
+            path: self.path.clone(),
+            name: name.to_owned(),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -41,12 +51,17 @@ impl Source {
     pub fn extractor_version(&self) -> u32 {
         self.extractor_version
     }
+    /// Projected evidence belongs only to this candidate, never to its base
+    /// revision in the editable document.
+    pub fn proposal(&self) -> Option<crate::agent::ProposalId> {
+        self.proposal
+    }
 }
 
 #[derive(Clone)]
 pub struct Input {
     source: Arc<Source>,
-    snapshot: Snapshot,
+    text: Arc<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -93,12 +108,13 @@ impl Input {
         }
         Ok(Self {
             source: Arc::new(Source {
-                path: path.to_owned(),
+                path: path.into(),
                 document: snapshot.id(),
                 revision: snapshot.revision(),
                 extractor_version: EXTRACTOR_VERSION,
+                proposal: None,
             }),
-            snapshot: snapshot.clone(),
+            text: snapshot.text.clone(),
         })
     }
 
@@ -141,7 +157,7 @@ impl Evidence {
         if self.source != input.source {
             return None;
         }
-        input.snapshot.text().get(self.range())
+        input.text.get(self.range())
     }
 }
 
@@ -202,6 +218,51 @@ impl fmt::Debug for Error {
 }
 impl std::error::Error for Error {}
 
+/// Stable within one workspace, independent of source order and revision.
+/// This is a reference, never authority to open a file or start a service.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ServiceId {
+    path: Arc<Path>,
+    name: String,
+}
+
+impl fmt::Debug for ServiceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ServiceId(..)")
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct InvalidServiceId;
+
+impl fmt::Display for InvalidServiceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Supply a relative Compose path and a valid service name.")
+    }
+}
+impl std::error::Error for InvalidServiceId {}
+
+impl ServiceId {
+    pub fn new(path: impl AsRef<Path>, name: &str) -> Result<Self, InvalidServiceId> {
+        let path = path.as_ref();
+        if !valid_source_path(path) || !valid_service_name(name) {
+            return Err(InvalidServiceId);
+        }
+        Ok(Self {
+            path: path.into(),
+            name: name.into(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 pub struct Service {
     name: String,
     declaration: Evidence,
@@ -209,6 +270,10 @@ pub struct Service {
 }
 
 impl Service {
+    pub fn id(&self) -> ServiceId {
+        self.declaration.source.service_id(&self.name)
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -356,6 +421,12 @@ impl Analysis {
     }
     pub fn service(&self, name: &str) -> Option<&Service> {
         self.services.iter().find(|s| s.name == name)
+    }
+    pub fn service_by_id(&self, id: &ServiceId) -> Option<&Service> {
+        if self.source.path() != id.path() {
+            return None;
+        }
+        self.service(id.name())
     }
     pub fn dependencies(&self) -> &[Dependency] {
         &self.dependencies

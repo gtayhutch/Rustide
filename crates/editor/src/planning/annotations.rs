@@ -1,26 +1,29 @@
 //! Developer annotations are independent of extracted facts. Neither a refresh
 //! nor the disappearance of a service changes its note or placement.
 use super::{MAX_TEXT, MapPosition, Plan, PlanError, validate_text};
-use crate::compose::{valid_service_name, valid_source_path};
-use std::path::{Path, PathBuf};
+use crate::compose::ServiceId;
+use std::path::Path;
 
 pub const MAX_SERVICE_ANNOTATIONS: usize = 256;
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct ServiceAnnotation {
-    path: PathBuf,
-    service: String,
+    id: ServiceId,
     position: Option<MapPosition>,
     note: String,
 }
 
 impl ServiceAnnotation {
+    pub fn id(&self) -> &ServiceId {
+        &self.id
+    }
+
     pub fn path(&self) -> &Path {
-        &self.path
+        self.id.path()
     }
 
     pub fn service(&self) -> &str {
-        &self.service
+        self.id.name()
     }
 
     pub fn position(&self) -> Option<MapPosition> {
@@ -37,9 +40,7 @@ impl ServiceAnnotation {
         position: Option<MapPosition>,
         note: &str,
     ) -> Result<Option<Self>, PlanError> {
-        if !valid_source_path(path) || !valid_service_name(service) {
-            return Err(PlanError::InvalidService);
-        }
+        let id = ServiceId::new(path, service).map_err(|_| PlanError::InvalidService)?;
         if position.is_none() && note.is_empty() {
             return Ok(None);
         }
@@ -50,8 +51,7 @@ impl ServiceAnnotation {
             validate_text(note, MAX_TEXT)?;
         }
         Ok(Some(Self {
-            path: path.to_owned(),
-            service: service.to_owned(),
+            id,
             position,
             note: note.to_owned(),
         }))
@@ -78,7 +78,7 @@ impl Plan {
         let index = self
             .annotations
             .iter()
-            .position(|a| a.path == path && a.service == service);
+            .position(|a| a.path() == path && a.service() == service);
         match (index, value) {
             (Some(i), Some(value)) => self.annotations[i] = value,
             (Some(i), None) => {

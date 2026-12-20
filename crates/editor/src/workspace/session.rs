@@ -4,6 +4,7 @@
 mod card_history;
 mod card_run;
 mod commands;
+mod comparison;
 pub mod controls;
 pub mod diagram;
 mod home;
@@ -20,6 +21,7 @@ use crate::{Direction, DocumentId, Edit, EditError, Snapshot};
 pub use card_history::CardReview;
 pub use card_run::{CardContext, CardRunOptions, CardRunPrompt};
 pub use commands::{Command, CommandResult, FindAction, FindCompletion, FindTask};
+pub use comparison::{ComparisonRequest, ComparisonResult};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,6 +111,7 @@ pub enum CloseChoice {
 struct OpenFile {
     file: FileBuffer,
     diagram: Option<diagram::Diagram>,
+    comparison: Option<comparison::Slot>,
     review: Option<review::TabRun>,
     card: Option<card_run::Binding>,
     view: ViewState,
@@ -121,6 +124,7 @@ impl OpenFile {
     // Retry and a verified clean save refresh command state without
     // replacing the file binding or changing the reviewed revision.
     fn refresh_checkpoint(&mut self) {
+        self.comparison = None;
         self.generation = Arc::new(());
         self.state
             .edited(self.file.document().is_dirty(), Instant::now());
@@ -201,6 +205,7 @@ impl Session {
         self.open.push(OpenFile {
             file,
             diagram: None,
+            comparison: None,
             review: None,
             card: None,
             view: ViewState::default(),
@@ -437,20 +442,25 @@ impl Session {
         Ok(())
     }
 
+    fn next_checkpoint(&self) -> Option<(Instant, usize)> {
+        self.open
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| item.state.due().map(|due| (due, i)))
+            .min()
+    }
+
     fn due(&self) -> Option<Instant> {
-        self.open.iter().filter_map(|f| f.state.due()).min()
+        self.next_checkpoint().map(|(due, _)| due)
     }
 
     fn service(&mut self, now: Instant) {
         // Give one queued host operation a chance between complete writes.
         // Re-evaluate live deadlines and text each time, in deadline order.
-        if let Some((due, item)) = self
-            .open
-            .iter_mut()
-            .filter_map(|item| item.state.due().map(|due| (due, item)))
-            .min_by_key(|(due, _)| *due)
+        if let Some((due, i)) = self.next_checkpoint()
             && due <= now
         {
+            let item = &mut self.open[i];
             item.state = match self.journal.checkpoint(&item.file) {
                 Ok(_) => State::Protected,
                 Err(error) => State::Failed(error),

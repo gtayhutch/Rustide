@@ -305,7 +305,12 @@ impl Outline {
     /// Remove an unlinked note or its map placement. A card always survives.
     pub fn remove_node(&mut self, plan: &mut Plan) -> Result<(), PlanError> {
         let id = self.current_node(plan)?;
-        if plan.map.links.iter().any(|l| l.touches(id)) {
+        if plan.map.links.iter().any(|l| l.touches(id))
+            || plan
+                .service_links()
+                .iter()
+                .any(|link| link.owner() == super::ServiceOwner::Node(id))
+        {
             return Err(PlanError::LinkedNode);
         }
         let i = plan.map.index(id)?;

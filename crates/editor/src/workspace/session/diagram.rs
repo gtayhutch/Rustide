@@ -6,7 +6,7 @@ mod view;
 
 use super::{Session, Tab, ViewState};
 use crate::compose::{Analysis, Error, Input, Source};
-use crate::planning::{MapPosition, OutlineKey, Plan, PlanError};
+use crate::planning::{MapPosition, OutlineKey, Plan, PlanError, ServiceLink, ServiceOwner};
 use crate::workspace::FileError;
 use navigation::Focus;
 use std::sync::Arc;
@@ -218,6 +218,53 @@ impl Session {
         Ok(())
     }
 
+    fn check_diagram_plan(&self, view: &DiagramView, plan: &Plan) -> Result<(), PlanError> {
+        self.diagram_target(view)?;
+        self.journal.check_plan_session(plan)?;
+        if !Arc::ptr_eq(&view.plan_epoch, &plan.board_epoch) {
+            return Err(PlanError::Stale);
+        }
+        Ok(())
+    }
+
+    /// Save an explicit planning reference to the currently selected service.
+    /// An edge or a candidate alone cannot create a link.
+    pub fn link_diagram_service(
+        &mut self,
+        view: &DiagramView,
+        plan: &mut Plan,
+        owner: ServiceOwner,
+    ) -> Result<(), PlanError> {
+        self.check_diagram_plan(view, plan)?;
+        let Some(DiagramItem::Service(index)) = view.selected() else {
+            return Err(PlanError::InvalidService);
+        };
+        plan.link_service(owner, &view.nodes()[index].id)?;
+        self.invalidate_commands();
+        Ok(())
+    }
+
+    /// Select an existing link's destination only within the current diagram.
+    /// Missing, renamed and other-file references never open or redirect a tab.
+    pub fn follow_service_link(
+        &mut self,
+        view: &DiagramView,
+        plan: &Plan,
+        link: &ServiceLink,
+    ) -> Result<(), PlanError> {
+        self.check_diagram_plan(view, plan)?;
+        if !plan.service_links().contains(link) {
+            return Err(PlanError::InvalidServiceLink);
+        }
+        let index = view
+            .nodes()
+            .iter()
+            .position(|n| &n.id == link.service())
+            .ok_or(PlanError::InvalidServiceLink)?;
+        self.focus_diagram(view, DiagramItem::Service(index))?;
+        Ok(())
+    }
+
     /// Update the developer's working copy. Publish separately via [Session::save_plan].
     pub fn edit_diagram_node(
         &mut self,
@@ -225,22 +272,17 @@ impl Session {
         plan: &mut Plan,
         edit: DiagramEdit<'_>,
     ) -> Result<(), PlanError> {
-        self.diagram_target(view)?;
-        self.journal.check_plan_session(plan)?;
-        if !Arc::ptr_eq(&view.plan_epoch, &plan.board_epoch) {
-            return Err(PlanError::Stale);
-        }
+        self.check_diagram_plan(view, plan)?;
         let Some(DiagramItem::Service(index)) = view.selected() else {
             return Err(PlanError::InvalidService);
         };
         let node = &view.nodes()[index];
-        let path = view.analysis().ok_or(PlanError::Stale)?.source().path();
         let (position, note) = match edit {
             DiagramEdit::Move(pos) => (Some(pos), node.note.as_str()),
             DiagramEdit::ResetPosition => (None, node.note.as_str()),
             DiagramEdit::Note(note) => (node.manual.then_some(node.position), note),
         };
-        plan.set_service_annotation(path, &node.name, position, note)?;
+        plan.set_service_annotation(node.id.path(), node.id.name(), position, note)?;
         self.invalidate_commands();
         Ok(())
     }

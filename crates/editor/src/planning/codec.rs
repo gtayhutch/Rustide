@@ -1,21 +1,24 @@
 //! Versioned planning payload. The workspace owns the outer record and checksum.
+mod links;
 mod map;
 mod services;
 use super::*;
 use PlanError::{Damaged, Limit};
 use std::collections::BTreeSet;
 
-pub(crate) const CURRENT: u8 = 5;
+pub(crate) const CURRENT: u8 = 6;
 const MAX_ORDERED_PAYLOAD: usize = MAX_PAYLOAD + MAX_TASKS;
 const MAX_MAP_PAYLOAD: usize = 2 * 1024 * 1024;
 const MAX_V4_PAYLOAD: usize = 4 + MAX_ORDERED_PAYLOAD + MAX_MAP_PAYLOAD;
-pub(crate) const MAX_PLAN_PAYLOAD: usize = 4 + MAX_V4_PAYLOAD + services::LIMIT;
+const MAX_V5_PAYLOAD: usize = 4 + MAX_V4_PAYLOAD + services::LIMIT;
+pub(crate) const MAX_PLAN_PAYLOAD: usize = MAX_V5_PAYLOAD + links::LIMIT;
 
 pub(crate) fn payload_limit(version: u8) -> Result<usize, PlanError> {
     match version {
         1 | 2 => Ok(MAX_PAYLOAD),
         3 => Ok(MAX_ORDERED_PAYLOAD),
         4 => Ok(MAX_V4_PAYLOAD),
+        5 => Ok(MAX_V5_PAYLOAD),
         CURRENT => Ok(MAX_PLAN_PAYLOAD),
         _ => Err(PlanError::UnsupportedVersion),
     }
@@ -64,27 +67,31 @@ pub(crate) struct Payload {
     pub(crate) order: Vec<TaskId>,
     pub(crate) map: MindMap,
     pub(crate) annotations: Vec<ServiceAnnotation>,
+    pub(crate) service_links: Vec<ServiceLink>,
 }
 
 /// V5 prefixes the unchanged v4 board and map with their combined byte
-/// length. The following annotations have their own independent budget.
+/// length. V6 adds a separate link table after the counted annotations.
 pub(crate) fn encode(
     tasks: &[Task],
     order: &[TaskId],
     map: &MindMap,
     annotations: &[ServiceAnnotation],
+    service_links: &[ServiceLink],
     store: [u8; 16],
 ) -> Result<Vec<u8>, PlanError> {
     let board = encode_board(tasks, order)?;
     let layout = map::encode(map, store, tasks)?;
     let annotations = services::encode(annotations)?;
+    let links = links::encode(service_links)?;
     let v4_len = 4 + board.len() + layout.len();
-    let mut payload = Vec::with_capacity(4 + v4_len + annotations.len());
+    let mut payload = Vec::with_capacity(4 + v4_len + annotations.len() + links.len());
     payload.extend(u32::try_from(v4_len).map_err(|_| Limit)?.to_le_bytes());
     payload.extend(u32::try_from(board.len()).map_err(|_| Limit)?.to_le_bytes());
     payload.extend_from_slice(&board);
     payload.extend_from_slice(&layout);
     payload.extend_from_slice(&annotations);
+    payload.extend_from_slice(&links);
     Ok(payload)
 }
 
@@ -106,24 +113,33 @@ pub(crate) fn decode(bytes: &[u8], version: u8, store: [u8; 16]) -> Result<Paylo
             ..Payload::default()
         });
     }
-    let (v4, annotations) = if version == 4 {
-        (bytes, Vec::new())
+    let (v4, tail) = if version == 4 {
+        (bytes, &[][..])
     } else {
-        let (v4, annotations) = split_section(bytes)?;
-        if v4.len() > MAX_V4_PAYLOAD {
-            return Err(Damaged);
-        }
-        (v4, services::decode(annotations)?)
+        split_section(bytes)?
     };
+    if v4.len() > MAX_V4_PAYLOAD {
+        return Err(Damaged);
+    }
     let (board, layout) = split_section(v4)?;
     let (tasks, order) = decode_board(board, 3, store)?;
     let map = map::decode(layout, store, &tasks)?;
-    Ok(Payload {
+    let mut payload = Payload {
         tasks,
         order,
         map,
-        annotations,
-    })
+        ..Payload::default()
+    };
+    let mut input = Reader(tail);
+    if version >= 5 {
+        payload.annotations = services::read_annotations(&mut input)?;
+    }
+    if version >= 6 {
+        payload.service_links = links::decode(input.0, store, &payload.tasks, &payload.map)?;
+    } else if !input.0.is_empty() {
+        return Err(Damaged);
+    }
+    Ok(payload)
 }
 
 /// V3 keeps the entire v2 task payload followed by one insertion index per

@@ -644,6 +644,11 @@ fn four_dirty_tabs_at_idle() {
                 (received, state, start, end)
             })
             .unwrap();
+        // Queue a second observation before releasing the gate. If navigation
+        // goes first it must be followed by the due write before this probe.
+        let probe = gate
+            .as_ref()
+            .map(|_| worker.submit(move |s| protected(s)).unwrap());
         let gate = gate.map(|(resume, state)| {
             resume.send(()).unwrap();
             state.recv_timeout(TIMEOUT).unwrap()
@@ -651,13 +656,22 @@ fn four_dirty_tabs_at_idle() {
         let (received, state, start, end) = reply.recv_timeout(TIMEOUT).unwrap();
         let elapsed = submitted.elapsed();
         let ready = state.iter().filter(|&&done| done).count();
+        let next = probe.map(|reply| reply.recv_timeout(TIMEOUT).unwrap());
         // A ready count alone cannot prove the write occurred during the
         // queue wait. Observe pending -> protected around the same request.
         let (waited_for, service_us) = match gate {
             Some(([false, false, false, false], released)) if released >= after + IDLE => {
-                assert_eq!(ready, 1, "one due write before the queued command");
-                let size = if state[3] { "large" } else { "small" };
-                (size, (received - released).as_micros())
+                let next = next.unwrap();
+                assert_eq!(next.iter().filter(|&&done| done).count(), ready + 1);
+                if ready == 0 {
+                    assert_eq!(phase, "queued_large");
+                    assert_eq!(next, [false, false, false, true]);
+                    ("deferred_large", 0)
+                } else {
+                    assert_eq!(ready, 1, "one due write before the queued command");
+                    let size = if state[3] { "large" } else { "small" };
+                    (size, (received - released).as_micros())
+                }
             }
             _ => ("unconfirmed", 0),
         };

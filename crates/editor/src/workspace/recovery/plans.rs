@@ -218,6 +218,7 @@ impl RecoveryJournal {
             order: latest.payload.order,
             map: latest.payload.map,
             annotations: latest.payload.annotations,
+            service_links: latest.payload.service_links,
             board_epoch: Arc::new(()),
         })
     }
@@ -246,6 +247,7 @@ impl RecoveryJournal {
             &plan.order,
             &plan.map,
             &plan.annotations,
+            &plan.service_links,
             binding.store,
         )?;
         // Recheck stable IDs and all bounds before touching either file.
@@ -254,6 +256,7 @@ impl RecoveryJournal {
             || decoded.order != plan.order
             || decoded.map != plan.map
             || decoded.annotations != plan.annotations
+            || decoded.service_links != plan.service_links
         {
             return Err(Damaged);
         }

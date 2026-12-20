@@ -1,6 +1,6 @@
-//! A bounded host queue and a single writer. Check timers before each command,
-//! including when the producer never lets the queue go idle.
-use super::{FileError, RECOVERY_SLOTS, Session};
+//! A bounded host queue and a single writer. A large idle checkpoint can
+//! give one queued operation a turn before committing the latest draft.
+use super::{FileError, MAX_DELAY, RECOVERY_SLOTS, Session, State};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
@@ -70,23 +70,96 @@ impl RecoveryWorker {
     }
 }
 
+// Count both texts in the record. No copying or scanning is needed.
+const LARGE_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024;
+
+struct DueDraft {
+    id: crate::DocumentId,
+    first: Instant,
+    due: Instant,
+}
+
+fn large_due(session: &Session, now: Instant) -> Option<DueDraft> {
+    let (due, index) = session.next_checkpoint()?;
+    let item = &session.open[index];
+    let document = item.file.document();
+    if due > now || document.saved.text().len() + document.text().len() < LARGE_CHECKPOINT_BYTES {
+        return None;
+    }
+    let State::Pending { first, .. } = item.state else {
+        return None;
+    };
+    Some(DueDraft {
+        id: document.id(),
+        first,
+        due,
+    })
+}
+
+// Apply this to both priority requests and the ordinary operation between
+// writes, which can also arrive after a large draft's deadline.
+fn run_command(session: &mut Session, run: impl FnOnce(&mut Session), draft: Option<DueDraft>) {
+    run(session);
+    // The operation can edit, close or save. Honor a cancelled timer. If the
+    // original draft is still pending, an edit cannot buy a second delay.
+    if let Some(DueDraft { id, first, due }) = draft
+        && let Some(item) = session
+            .open
+            .iter_mut()
+            .find(|item| item.file.document().id() == id)
+        && let State::Pending {
+            first: start,
+            due: next,
+        } = &mut item.state
+        && *start == first
+    {
+        *next = due;
+    }
+}
+
 fn serve(mut session: Session, commands: Receiver<Command>) {
+    let mut may_yield = true;
     loop {
+        let now = Instant::now();
+        let mut held = None;
+        if may_yield
+            && let Some(draft) = large_due(&session, now)
+            && !session.open.iter().any(
+                |item| matches!(item.state, State::Pending { first, .. } if first + MAX_DELAY <= now),
+            )
+            && let Ok(command) = commands.try_recv()
+        {
+            match command {
+                Command::Run(run) => run_command(&mut session, run, Some(draft)),
+                // Shutdown stays behind the scheduled write.
+                stop => held = Some(stop),
+            }
+        }
         session.service(Instant::now());
-        let command = match session.due() {
-            Some(due) => match commands.recv_timeout(due.saturating_duration_since(Instant::now()))
-            {
-                Ok(command) => command,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
-            },
-            None => match commands.recv() {
+        let deadline = session.due();
+        let command = match (held, deadline) {
+            (Some(stop), _) => stop,
+            (None, Some(due)) => {
+                match commands.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(command) => command,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            (None, None) => match commands.recv() {
                 Ok(command) => command,
                 Err(_) => break,
             },
         };
+        // A request already admitted after a deadline counts as its turn,
+        // including one received just as recv_timeout was expiring.
+        let now = Instant::now();
+        may_yield = deadline.is_none_or(|due| due > now);
         match command {
-            Command::Run(run) => run(&mut session),
+            Command::Run(run) => {
+                let draft = large_due(&session, now);
+                run_command(&mut session, run, draft);
+            }
             Command::Stop(reply) => {
                 if !session.open.is_empty() {
                     let _ = reply.send(Err(FileError::FilesOpen));
@@ -105,14 +178,14 @@ fn serve(mut session: Session, commands: Receiver<Command>) {
     }
 }
 
-#[test]
-fn queued_request_gets_a_turn_between_due_writes_and_disconnect_drains_all() {
-    use super::{CheckpointState, State};
+#[cfg(test)]
+fn workspace_fixture(label: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     use std::fs;
+
     let root = std::env::temp_dir();
     #[cfg(unix)]
     let root = root.canonicalize().unwrap();
-    let root = root.join(format!("rustide-due-{}", std::process::id()));
+    let root = root.join(format!("rustide-{label}-{}", std::process::id()));
     let project = root.join("project");
     let home = root.join("home");
     fs::create_dir(&root).unwrap();
@@ -123,6 +196,130 @@ fn queued_request_gets_a_turn_between_due_writes_and_disconnect_drains_all() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    (root, project, home)
+}
+
+#[test]
+fn a_large_idle_checkpoint_yields_once_and_writes_the_latest_pending_text() {
+    use super::{CheckpointState, IDLE};
+    use std::fs;
+
+    let (root, project, home) = workspace_fixture("large-due");
+    let base = "a".repeat(8 * 1024 * 1024);
+    fs::write(project.join("file"), &base).unwrap();
+    // Edit again, undo to clean, or leave the draft at its five-second cap.
+    for (age, change) in [(IDLE, "c"), (IDLE, "a"), (MAX_DELAY, "b")] {
+        let mut session = Session::new(&project, &home).unwrap();
+        let id = session.open_tab("file").unwrap();
+        session.replace(id, 0..1, "b").unwrap();
+        let due = Instant::now();
+        session.open[0].state = State::Pending {
+            first: due - age,
+            due,
+        };
+        let (tx, queue) = mpsc::sync_channel(2);
+        let (report, replies) = mpsc::sync_channel(2);
+        let first = report.clone();
+        tx.send(Command::Run(Box::new(move |s| {
+            first
+                .send(matches!(s.status(id).unwrap(), CheckpointState::Protected))
+                .unwrap();
+            if change != "b" {
+                s.replace(id, 0..1, change).unwrap();
+            }
+        })))
+        .unwrap();
+        tx.send(Command::Run(Box::new(move |s| {
+            let protected = match s.status(id).unwrap() {
+                CheckpointState::Protected => true,
+                CheckpointState::Clean => false,
+                _ => panic!("the second request bypassed a due checkpoint"),
+            };
+            report.send(protected).unwrap();
+        })))
+        .unwrap();
+        drop(tx);
+        serve(session, queue);
+        let observed = [replies.recv().unwrap(), replies.recv().unwrap()];
+        let mut session = Session::new(&project, &home).unwrap();
+        let preview = session.inspect(0).unwrap();
+        if change == "a" {
+            assert!(preview.is_none());
+        } else {
+            let preview = preview.unwrap();
+            assert!(preview.text().strip_prefix(change) == Some(&base[1..]));
+            assert!(preview.saved_text() == base);
+            session.discard(&preview).unwrap();
+        }
+        assert_eq!(observed, [age == MAX_DELAY, change != "a"]);
+    }
+    assert!(fs::read_to_string(project.join("file")).unwrap() == base);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn editing_a_due_large_draft_between_writes_does_not_restart_its_idle_timer() {
+    use super::{CheckpointState, IDLE};
+    use std::fs;
+    use std::time::Duration;
+
+    let (root, project, home) = workspace_fixture("between-writes");
+    fs::write(project.join("small"), "base").unwrap();
+    fs::write(project.join("large"), "x".repeat(8 * 1024 * 1024)).unwrap();
+    let mut session = Session::new(&project, &home).unwrap();
+    let small = session.open_tab("small").unwrap();
+    let large = session.open_tab("large").unwrap();
+    session.replace(small, 0..1, "a").unwrap();
+    session.replace(large, 0..1, "b").unwrap();
+    let now = Instant::now();
+    for (item, due) in session
+        .open
+        .iter_mut()
+        .zip([now - Duration::from_millis(1), now])
+    {
+        item.state = State::Pending {
+            first: due - IDLE,
+            due,
+        };
+    }
+    let (tx, queue) = mpsc::sync_channel(2);
+    tx.send(Command::Run(Box::new(move |s| {
+        assert!(matches!(
+            s.status(small).unwrap(),
+            CheckpointState::Protected
+        ));
+        assert!(matches!(s.status(large).unwrap(), CheckpointState::Pending));
+        s.replace(large, 0..1, "c").unwrap();
+    })))
+    .unwrap();
+    let (report, reply) = mpsc::sync_channel(1);
+    tx.send(Command::Run(Box::new(move |s| {
+        report
+            .send(matches!(
+                s.status(large).unwrap(),
+                CheckpointState::Protected
+            ))
+            .unwrap();
+    })))
+    .unwrap();
+    drop(tx);
+    serve(session, queue);
+    let mut session = Session::new(&project, &home).unwrap();
+    let draft = session.inspect(1).unwrap().unwrap();
+    drop(session);
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        reply.recv().unwrap(),
+        "the second operation beat the large write"
+    );
+    assert!(draft.text().starts_with('c'));
+}
+
+#[test]
+fn queued_request_gets_a_turn_between_due_writes_and_disconnect_drains_all() {
+    use super::CheckpointState;
+    use std::fs;
+    let (root, project, home) = workspace_fixture("due");
     let mut session = Session::new(&project, &home).unwrap();
     let names = ["one", "two", "three", "four"];
     let ids = names.map(|name| {

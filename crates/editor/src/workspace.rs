@@ -25,8 +25,8 @@ pub use session::search::{
 };
 pub use session::{
     CardContext, CardReview, CardRunOptions, CardRunPrompt, CheckpointState, CloseChoice,
-    CloseRequest, Command, CommandResult, FindAction, FindCompletion, FindTask, RecoveryWorker,
-    Session, Tab, TabClose, ViewState,
+    CloseRequest, Command, CommandResult, ComparisonRequest, ComparisonResult, FindAction,
+    FindCompletion, FindTask, RecoveryWorker, Session, Tab, TabClose, ViewState,
 };
 
 use crate::{Document, Edit, EditError, Snapshot};
