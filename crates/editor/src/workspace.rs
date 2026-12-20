@@ -224,8 +224,15 @@ pub struct FileBuffer {
 impl FileBuffer {
     /// Open existing UTF-8 text exactly as stored, including all line endings.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FileError> {
-        let path = storage::file_path(path.as_ref())?;
-        let disk = DiskFile::read(&path)?;
+        Self::open_with(path.as_ref(), DiskFile::read)
+    }
+
+    fn open_with(
+        path: &Path,
+        read: impl FnOnce(&Path) -> Result<DiskFile, FileError>,
+    ) -> Result<Self, FileError> {
+        let path = storage::file_path(path)?;
+        let disk = read(&path)?;
         let text = std::str::from_utf8(&disk.bytes).map_err(|_| FileError::UnsupportedText)?;
         validate(text)?;
         Ok(Self {
@@ -301,8 +308,15 @@ impl FileBuffer {
 
     /// Check for external changes, even if the editor has no pending edits.
     pub fn check_disk(&self) -> Result<(), FileError> {
+        self.check_disk_with(DiskFile::read)
+    }
+
+    fn check_disk_with(
+        &self,
+        read: impl FnOnce(&Path) -> Result<DiskFile, FileError>,
+    ) -> Result<(), FileError> {
         self.check_workspace(&self.path)?;
-        self.compare(DiskFile::read(&self.path)).map(drop)
+        self.compare(read(&self.path)).map(drop)
     }
 
     /// Write and sync the current snapshot to an exclusively created sibling.

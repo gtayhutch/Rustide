@@ -159,22 +159,61 @@ pub(super) struct DiskFile {
     pub(super) bytes: Vec<u8>,
 }
 
+enum Access<'a> {
+    Read,
+    Replace,
+    Navigate(&'a dyn Fn() -> Result<(), FileError>),
+}
+
 impl DiskFile {
     pub(super) fn read(path: &Path) -> Result<Self, FileError> {
-        Self::open(path, false)
+        Self::open(path, Access::Read)
+    }
+
+    pub(super) fn for_navigation(
+        path: &Path,
+        check: &dyn Fn() -> Result<(), FileError>,
+    ) -> Result<Self, FileError> {
+        Self::open(path, Access::Navigate(check))
     }
 
     pub(super) fn for_replacement(path: &Path) -> Result<Self, FileError> {
-        Self::open(path, true)
+        Self::open(path, Access::Replace)
     }
 
-    fn open(path: &Path, replacing: bool) -> Result<Self, FileError> {
+    fn open(path: &Path, access: Access<'_>) -> Result<Self, FileError> {
+        if let Access::Navigate(check) = access {
+            check()?;
+        }
+        let replacing = matches!(access, Access::Replace);
+        #[cfg(test)]
+        super::recovery::probe::progress(0);
         let (handle, info) = Self::open_handle(path, replacing)?;
+        if let Access::Navigate(check) = access {
+            check()?;
+        }
         let mut bytes = Vec::with_capacity(info.len() as usize);
         let mut reader = (&handle).take(MAX_FILE_BYTES as u64 + 1);
         #[cfg(test)]
         super::recovery::probe::project_read(path, replacing, &mut reader, &mut bytes)?;
-        reader.read_to_end(&mut bytes)?;
+        if let Access::Navigate(check) = access {
+            // Cooperate between chunks without holding a search lock over
+            // filesystem I/O. The outer reader owns the single size limit.
+            const CHUNK: u64 = 64 * 1024;
+            loop {
+                #[cfg(test)]
+                super::recovery::probe::progress(bytes.len());
+                check()?;
+                if reader.by_ref().take(CHUNK).read_to_end(&mut bytes)? < CHUNK as usize {
+                    break;
+                }
+            }
+            check()?;
+        } else {
+            reader.read_to_end(&mut bytes)?;
+        }
+        #[cfg(test)]
+        super::recovery::probe::progress(bytes.len());
         if bytes.len() > MAX_FILE_BYTES {
             return Err(FileError::TooLarge);
         }

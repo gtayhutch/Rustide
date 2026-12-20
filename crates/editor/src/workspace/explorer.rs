@@ -153,7 +153,15 @@ impl Explorer {
 
     /// Read one explicitly selected regular file under this root.
     pub fn open_file(&self, relative: impl AsRef<Path>) -> Result<FileBuffer, FileError> {
-        let mut file = FileBuffer::open(self.resolve(relative.as_ref(), false)?)?;
+        self.open_file_with(relative.as_ref(), storage::DiskFile::read)
+    }
+
+    pub(super) fn open_file_with(
+        &self,
+        relative: &Path,
+        read: impl FnOnce(&Path) -> Result<storage::DiskFile, FileError>,
+    ) -> Result<FileBuffer, FileError> {
+        let mut file = FileBuffer::open_with(&self.resolve(relative, false)?, read)?;
         file.workspace = Some(self.clone());
         Ok(file)
     }

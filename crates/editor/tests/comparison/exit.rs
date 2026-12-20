@@ -1,9 +1,12 @@
 //! An offline change across the board, map, diagram and editor.
+#[path = "exit/http.rs"]
+mod http;
+
 use super::support::{Fixture, run};
 use super::{FILE, SOURCE, compare, fixture, propose, tab};
 use rustide_editor::agent::{
-    Call, Event, Failure, Frame, History, Limits, Part, Price, Provider, Request, Scripted, State,
-    TurnId,
+    Call, Event, Failure, Frame, History, Limits, Part, Price, ProposalId, Provider, Request,
+    Scripted, State, TurnId,
 };
 use rustide_editor::compose::{Analysis, Condition, HealthCheck, ServiceId};
 use rustide_editor::planning::{
@@ -273,13 +276,21 @@ impl Provider for Witness {
     }
 }
 
-fn review(s: &mut Session, p: &mut Plan, work: Work, calls: &Arc<AtomicUsize>) -> ReviewId {
-    let prior = calls.load(Ordering::Relaxed);
+fn select_condition(s: &mut Session, p: &Plan) {
     s.follow_service_link(&graph(s, p), p, &p.service_links()[0])
         .unwrap();
     s.focus_diagram(&graph(s, p), DiagramItem::Dependency(0))
         .unwrap();
     s.jump_diagram(&graph(s, p), SourcePart::Condition).unwrap();
+}
+
+fn script(
+    s: &mut Session,
+    p: &mut Plan,
+    task: TaskId,
+    calls: &Arc<AtomicUsize>,
+) -> (ReviewId, ProposalId) {
+    let prior = calls.load(Ordering::Relaxed);
     let current = tab(s);
     let view = current.view();
     let call = Call {
@@ -306,7 +317,7 @@ fn review(s: &mut Session, p: &mut Plan, work: Work, calls: &Arc<AtomicUsize>) -
     )
     .unwrap();
     opts.include_check(0).unwrap();
-    let focus = p.focus_card(work.task).unwrap();
+    let focus = p.focus_card(task).unwrap();
     let prompt = s.prepare_card_run(p, focus, &current, opts).unwrap();
     assert_eq!(prompt.selection(), BEFORE);
     assert_eq!(prompt.title(), TITLE);
@@ -323,6 +334,18 @@ fn review(s: &mut Session, p: &mut Plan, work: Work, calls: &Arc<AtomicUsize>) -
         panic!()
     };
     assert_eq!(calls.load(Ordering::Relaxed), prior + 2);
+    (review, proposal)
+}
+
+fn review(
+    s: &mut Session,
+    p: &mut Plan,
+    work: Work,
+    launch: &mut impl FnMut(&mut Session, &mut Plan, TaskId) -> (ReviewId, ProposalId),
+) -> ReviewId {
+    select_condition(s, p);
+    let view = tab(s).view();
+    let (review, proposal) = launch(s, p, work.task);
     let panel = s.review_panel(review).unwrap();
     assert_eq!(panel.task, Some(work.task));
     let diff = panel.diff.unwrap();
@@ -351,7 +374,11 @@ fn review(s: &mut Session, p: &mut Plan, work: Work, calls: &Arc<AtomicUsize>) -
     review
 }
 
-fn decide(s: &mut Session, work: Work) {
+fn decide(
+    s: &mut Session,
+    work: Work,
+    mut launch: impl FnMut(&mut Session, &mut Plan, TaskId) -> (ReviewId, ProposalId),
+) {
     let mut plan = s.plan().unwrap();
     check_links(&plan, work);
     open(s);
@@ -361,9 +388,8 @@ fn decide(s: &mut Session, work: Work) {
         s.task_link_status(&plan, work.task, 0).unwrap(),
         LinkStatus::MatchesIdentity
     );
-    let calls = Arc::new(AtomicUsize::new(0));
     let initial = graph(s, &plan);
-    let first = review(s, &mut plan, work, &calls);
+    let first = review(s, &mut plan, work, &mut launch);
     let proposal = s.review_panel(first).unwrap().diff.unwrap().id();
     s.reject_review(first, proposal).unwrap();
     s.save_plan(&mut plan).unwrap();
@@ -380,7 +406,7 @@ fn decide(s: &mut Session, work: Work) {
     verify_facts(rejected.saved().unwrap(), Condition::ServiceStarted);
     println!("Rejected · original disk bytes, editor and graph preserved");
 
-    let second = review(s, &mut plan, work, &calls);
+    let second = review(s, &mut plan, work, &mut launch);
     let approval_waiting = approval(s, second);
     let delayed = s.request_comparison(&tab(s)).unwrap();
     // Keep the developer's change in the file through the retry and save.
@@ -402,12 +428,11 @@ fn decide(s: &mut Session, work: Work) {
     assert!(refreshed.unsaved_changes().unwrap().is_empty());
     assert_eq!(s.file(id).unwrap().document().text(), edited);
     assert!(tab(s).is_dirty());
-    assert_eq!(calls.load(Ordering::Relaxed), 4);
     s.save_plan(&mut plan).unwrap();
     println!("Superseded · old approval and late result refused, manual edit retained");
 
     analyze(s);
-    let third = review(s, &mut plan, work, &calls);
+    let third = review(s, &mut plan, work, &mut launch);
     let preview = s.comparison(&tab(s)).unwrap();
     println!("{}", preview.render_text());
     let confirm = approval(s, third);
@@ -439,7 +464,6 @@ fn decide(s: &mut Session, work: Work) {
     let saved = compare(s);
     verify_facts(saved.saved().unwrap(), Condition::ServiceHealthy);
     assert!(saved.unsaved_changes().unwrap().is_empty());
-    assert_eq!(calls.load(Ordering::Relaxed), 6);
     s.save_plan(&mut plan).unwrap();
     let card = plan.task(work.task).unwrap();
     assert_eq!(card.stage(), Stage::InProgress);
@@ -533,13 +557,21 @@ fn finish(s: &mut Session, work: Work) {
 
 #[test]
 fn offline_exit() {
+    walkthrough(|s, work| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        decide(s, work, |s, p, task| script(s, p, task, &calls));
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+    });
+}
+
+fn walkthrough(exercise: impl FnOnce(&mut Session, Work) + Send + 'static) {
     let dir = Fixture::new();
     fs::write(dir.project.join(FILE), SOURCE).unwrap();
     let mut worker = dir.worker();
     let work = run(&worker, seed);
     worker.shutdown().unwrap();
     let mut worker = dir.worker();
-    run(&worker, move |s| decide(s, work));
+    run(&worker, move |s| exercise(s, work));
     worker.shutdown().unwrap();
     let mut worker = dir.worker();
     run(&worker, move |s| finish(s, work));

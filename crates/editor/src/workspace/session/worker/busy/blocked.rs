@@ -1,7 +1,7 @@
 //! A project read can hold the session after its helper has read both banks.
 use super::*;
 use crate::workspace::ViewState;
-use crate::workspace::recovery::probe::{CHUNK, ChunkChecks, PREFIX, block_project_read};
+use crate::workspace::recovery::probe::{CHUNK, PREFIX, Point, block_project_read, consumed};
 use std::sync::{Arc, mpsc::TryRecvError};
 
 #[derive(Clone, Copy, Debug)]
@@ -16,13 +16,14 @@ enum Policy {
     Serial,
     Early,
     Deferred,
-    Chunked(usize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     Select,
     Cancel,
+    CancelAfterTwo,
+    CancelBeforeCommit,
     ChangeTail,
     ReplaceFile,
 }
@@ -38,19 +39,21 @@ fn read_policy_deferred() {
 }
 
 #[test]
-fn read_policy_chunked() {
-    compare(Policy::Chunked(0));
+fn serial_cancellation_before_committing_the_view() {
+    exercise(Action::CancelBeforeCommit, Hold::Immediate, Policy::Serial);
 }
 
 #[test]
 fn cancellation_after_two_more_chunks_skips_the_remaining_bytes() {
-    exercise(Action::Cancel, Hold::Immediate, Policy::Chunked(2));
+    exercise(Action::CancelAfterTwo, Hold::Immediate, Policy::Serial);
+    exercise(Action::CancelAfterTwo, Hold::Immediate, Policy::Early);
 }
 
 #[test]
 fn chunked_reads_reject_a_changed_tail_or_identical_replacement() {
     for action in [Action::ChangeTail, Action::ReplaceFile] {
-        exercise(action, Hold::Immediate, Policy::Chunked(0));
+        exercise(action, Hold::Immediate, Policy::Serial);
+        exercise(action, Hold::Immediate, Policy::Early);
     }
 }
 
@@ -95,7 +98,15 @@ fn project_wait_delayed_cancel() {
 
 fn exercise(action: Action, hold: Hold, policy: Policy) {
     let _exclusive = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let cancel = action == Action::Cancel;
+    let cancel = matches!(
+        action,
+        Action::Cancel | Action::CancelAfterTwo | Action::CancelBeforeCommit
+    );
+    let point = match action {
+        Action::CancelAfterTwo => Point::Read(PREFIX + 2 * CHUNK),
+        Action::CancelBeforeCommit => Point::BeforeCommit,
+        _ => Point::Read(PREFIX),
+    };
     let stale = action != Action::Select;
     let label = format!("blocked-read-{action:?}-{hold:?}-{policy:?}");
     let (root, project, home) = workspace_fixture(&label);
@@ -109,9 +120,8 @@ fn exercise(action: Action, hold: Hold, policy: Policy) {
     let (reading, blocked) = sync_channel(2);
     let (release, wait_read) = sync_channel(1);
     let (decoded, banks) = sync_channel(1);
-    let (consumed, count) = sync_channel(1);
     let (port, inbox) = overlap::channel();
-    let early = matches!(policy, Policy::Early | Policy::Chunked(_));
+    let early = policy == Policy::Early;
     let before = ViewState {
         anchor: 81,
         cursor: 32,
@@ -133,16 +143,13 @@ fn exercise(action: Action, hold: Hold, policy: Policy) {
             arm(Phase::Validate(1), event, wait);
             let file = s.file(id).unwrap();
             let identity = (file.file_id(), file.document().revision());
-            let checks = if let Policy::Chunked(pause_after) = policy {
-                Some(ChunkChecks {
-                    results: results.clone(),
-                    pause_after,
-                    consumed,
-                })
-            } else {
-                None
-            };
-            block_project_read(file.path().to_owned(), reading, wait_read, decoded, checks);
+            block_project_read(
+                file.path().to_owned(),
+                reading,
+                wait_read,
+                Some(decoded),
+                point,
+            );
             let due = expire(s);
             ready
                 .try_send((ids, results, ticket, due, epoch, identity))
@@ -190,7 +197,7 @@ fn exercise(action: Action, hold: Hold, policy: Policy) {
     });
     let prefix = blocked.recv_timeout(TIMEOUT).unwrap();
 
-    // Stop and cancellation always arrive at the same project read offset.
+    // Stop and cancellation arrive at the selected read or commit boundary.
     let requested = Instant::now();
     let stop = host.stop();
     let observer = host
@@ -202,6 +209,7 @@ fn exercise(action: Action, hold: Hold, policy: Policy) {
             let file = s.file(id).unwrap();
             assert_eq!((file.file_id(), file.document().revision()), identity);
             assert!(matches!(s.status(id).unwrap(), CheckpointState::Protected));
+            consumed()
         })
         .unwrap();
     let mut cancellation = Duration::ZERO;
@@ -239,16 +247,6 @@ fn exercise(action: Action, hold: Hold, policy: Policy) {
         assert_eq!(hit.range, selected.anchor..selected.cursor);
         assert_eq!(hit.protected, !early);
     }
-    if let Policy::Chunked(chunks) = policy {
-        assert_eq!(
-            count.try_recv().unwrap(),
-            if cancel {
-                PREFIX + chunks * CHUNK
-            } else {
-                MAX_FILE_BYTES
-            }
-        );
-    }
     assert!(matches!(
         stop.recv_timeout(TIMEOUT),
         Ok(Err(FileError::FilesOpen))
@@ -276,7 +274,7 @@ fn exercise(action: Action, hold: Hold, policy: Policy) {
     } else {
         assert!(synced <= prefix);
     }
-    observer.recv_timeout(TIMEOUT).unwrap();
+    let read = observer.recv_timeout(TIMEOUT).unwrap();
     let all = settle(&host, ids, false, due);
     let closing = Instant::now();
     worker.shutdown().unwrap();
@@ -284,6 +282,11 @@ fn exercise(action: Action, hold: Hold, policy: Policy) {
     assert!([refused, all, closing, joined].is_sorted());
     verify_restart(&project, &home, "3", changed.as_deref());
     fs::remove_dir_all(root).unwrap();
+    let expected_read = match point {
+        Point::Read(offset) if cancel => offset,
+        _ => MAX_FILE_BYTES,
+    };
+    assert_eq!(read, Some(expected_read));
     eprintln!(
         "project_wait policy={policy:?} hold={hold:?} action={action:?} pause_us={} cancel_ns={} trip_us={} helper_us={} beyond_us={} sync_us={} stop_us={} all_us={} join_us={} due_join_us={} total_us={}",
         (released - prefix).as_micros(),

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "support/envelopes.rs"]
+mod envelopes;
 #[path = "comparison/exit.rs"]
 mod exit;
 mod support;

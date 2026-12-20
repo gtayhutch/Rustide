@@ -1,8 +1,9 @@
 //! Resolve one immutable result before changing tabs, selection or the cursor.
-use super::{Matches, SearchHit, SearchResults, SearchSource};
+use super::{Matches, Request, SearchHit, SearchResults, SearchSource};
 use crate::workspace::{
-    CommandResult, FileBuffer, FileError, Session, identity::Info, session::State,
+    CommandResult, DiskFile, FileBuffer, FileError, Session, identity::Info, session::State,
 };
+use std::path::Path;
 use std::sync::Arc;
 
 pub(in crate::workspace::session) enum Destination<'a> {
@@ -50,7 +51,7 @@ impl Session {
             }
         };
         let hit = matches.page.hits.get(index).ok_or(FileError::StaleSearch)?;
-        let target = match self.resolve_hit(&matches, hit) {
+        let target = match self.resolve_hit(&request, &matches, hit) {
             Ok(target) => target,
             Err(FileError::SessionFull) => return Err(FileError::SessionFull),
             Err(_) => {
@@ -61,6 +62,10 @@ impl Session {
 
         // Cancellation can race the disk read. Serialize only this in-memory
         // commit with cancel, never the read itself. No fallible work remains.
+        #[cfg(test)]
+        crate::workspace::recovery::probe::pause_at(
+            crate::workspace::recovery::probe::Point::BeforeCommit,
+        );
         let _guard = request
             .delivery
             .lock()
@@ -86,7 +91,14 @@ impl Session {
         Ok(CommandResult::SearchHit { id, index })
     }
 
-    fn resolve_hit(&self, matches: &Matches, hit: &SearchHit) -> Result<Target, FileError> {
+    fn resolve_hit(
+        &self,
+        request: &Request,
+        matches: &Matches,
+        hit: &SearchHit,
+    ) -> Result<Target, FileError> {
+        request.check()?;
+        let read = |path: &Path| DiskFile::for_navigation(path, &|| request.check());
         let path = self.explorer.resolve(&hit.path, false)?;
         let (target, expected) = match hit.source {
             SearchSource::Open(id, rev) => {
@@ -96,7 +108,7 @@ impl Session {
                     return Err(FileError::StaleSearch);
                 }
                 // Compare disk with the saved baseline, never with dirty text.
-                file.check_disk()?;
+                file.check_disk_with(read)?;
                 (Target::Existing(i), file.file_id())
             }
             SearchSource::Disk(id) => {
@@ -108,14 +120,14 @@ impl Session {
                 let target =
                     if let Some(i) = self.open.iter().position(|item| item.file.path() == path) {
                         // An earlier result already opened this exact document.
-                        self.open[i].file.check_disk()?;
+                        self.open[i].file.check_disk_with(read)?;
                         Target::Existing(i)
                     } else {
                         self.check_room(&path)?;
                         if self.open.iter().any(|f| f.file.file_id() == id) {
                             return Err(FileError::AlreadyOpen);
                         }
-                        Target::New(Box::new(self.explorer.open_file(&hit.path)?))
+                        Target::New(Box::new(self.explorer.open_file_with(&hit.path, read)?))
                     };
                 let file = match &target {
                     Target::Existing(i) => &self.open[*i].file,

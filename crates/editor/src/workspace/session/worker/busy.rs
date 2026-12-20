@@ -1,6 +1,7 @@
 //! Exercise a bounded validation turn with four dirty tabs.
 mod admission;
 mod blocked;
+mod ordinary;
 use super::{
     FileError, RECOVERY_SLOTS, RecoveryWorker, Session, State, overlap, workspace_fixture,
 };
