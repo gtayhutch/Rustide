@@ -1,11 +1,24 @@
 use super::*;
-use crate::planning::{CheckState, Stage};
+use crate::planning::{CheckState, MoveKey, MoveResult, Stage};
 use crate::workspace::{Anchor, RecoveryWorker};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // Independent v1 payload with one in-progress task and two boolean checks.
 const V1: &[u8] = b"\x01\0\x01\0T\x01\0G\x02\0\x02\0\x01\0A\0\x01\0B\x01\0\0\0\0";
+
+// Independent v2 fixture. A and C are in progress, B is in Backlog and D is Done.
+fn v2() -> Vec<u8> {
+    let mut payload = 4u16.to_le_bytes().to_vec();
+    for (i, stage) in [2, 0, 2, 4].into_iter().enumerate() {
+        payload.extend((11 + i as u64).to_le_bytes());
+        let mut task = V1[2..].to_vec();
+        task[2] = b'A' + i as u8;
+        task[6] = stage;
+        payload.extend(task);
+    }
+    payload
+}
 
 struct Store {
     parent: PathBuf,
@@ -81,8 +94,8 @@ fn every_unpublished_migration_prefix_is_inert() {
         project: [1; 16],
         store: [2; 16],
     };
-    let tasks = codec::decode(V1, 1, binding.store).unwrap();
-    let payload = codec::encode(&tasks).unwrap();
+    let (tasks, order) = codec::decode(V1, 1, binding.store).unwrap();
+    let payload = codec::encode(&tasks, &order).unwrap();
     let complete = binding.prepare([3; 16], 1, 2, CURRENT, &payload);
     for len in 0..=complete.bytes.len() {
         let partial = Image {
@@ -153,6 +166,99 @@ fn an_interrupted_migration_keeps_the_original_and_requires_an_explicit_retry() 
     assert_eq!(card.stage(), Stage::InProgress);
     assert_eq!(card.checks()[0].state(), &CheckState::Pending);
     assert_eq!(card.checks()[1].state(), &CheckState::Verified);
+}
+
+#[test]
+fn v2_migration_retries_after_a_torn_order_and_preserves_ids_across_reordering() {
+    let dir = Store::new();
+    let original = dir.install(2, &v2());
+    let source = dir.root.join(NAMES[0]);
+    let target = dir.root.join(NAMES[1]);
+    let mut journal = dir.journal();
+    let mut preview = journal.read_plan().unwrap();
+    let ids = preview.tasks().iter().map(Task::id).collect::<Vec<_>>();
+    let initial = [ids[1], ids[0], ids[2], ids[3]];
+    assert_eq!(preview.order, initial);
+    assert!(preview.needs_migration());
+    assert!(matches!(
+        preview.focus_card(ids[0]),
+        Err(PlanError::MigrationRequired)
+    ));
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert!(!target.exists());
+
+    // Stop after two of the four order bytes, before the CRC or commit.
+    let epoch = preview.board_epoch.clone();
+    let result = journal.publish_with(&mut preview, |file, bytes| {
+        write_synced(file, &bytes[..bytes.len() - 6])?;
+        Err(io::Error::other("interrupted order write").into())
+    });
+    assert!(matches!(result, Err(PlanError::Storage(FileError::Io(_)))));
+    assert!(Arc::ptr_eq(&preview.board_epoch, &epoch));
+    assert_eq!(preview.generation(), 1);
+    drop(journal);
+    let partial = fs::read(&target).unwrap();
+    let mut worker = RecoveryWorker::start(&dir.project, &dir.home).unwrap();
+    worker
+        .submit(move |s| {
+            let mut plan = s.plan().unwrap();
+            assert_eq!(plan.order, initial);
+            assert!(plan.needs_migration() && plan.has_interrupted_write());
+            assert!(matches!(
+                s.save_plan(&mut plan),
+                Err(PlanError::MigrationRequired)
+            ));
+            assert!(matches!(
+                s.recover_plan(&mut plan),
+                Err(PlanError::MigrationRequired)
+            ));
+            assert_eq!(fs::read(&target).unwrap(), partial);
+            let epoch = plan.board_epoch.clone();
+            s.migrate_plan(&mut plan).unwrap();
+            assert!(!Arc::ptr_eq(&plan.board_epoch, &epoch));
+            assert_eq!(plan.generation(), 2);
+            assert!(!plan.needs_migration() && !plan.has_interrupted_write());
+        })
+        .unwrap()
+        .recv()
+        .unwrap();
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(&source).unwrap(), original);
+
+    let mut journal = dir.journal();
+    let mut current = journal.read_plan().unwrap();
+    assert_eq!(current.order, initial);
+    // Change only the two positions within InProgress.
+    let down = current.focus_card(ids[0]).unwrap().key(MoveKey::Down);
+    assert!(matches!(current.move_card(down), Ok(MoveResult::Moved(_))));
+    let epoch = current.board_epoch.clone();
+    journal.publish_plan(&mut current).unwrap();
+    assert!(!Arc::ptr_eq(&current.board_epoch, &epoch));
+    drop(journal);
+    let restored = dir.journal().read_plan().unwrap();
+    assert_eq!(restored.generation(), 3);
+    assert_eq!(restored.order, [ids[1], ids[2], ids[0], ids[3]]);
+    assert!(restored.tasks() == preview.tasks());
+}
+
+#[test]
+fn reject_checksummed_invalid_order_and_oversized_legacy_staging() {
+    let dir = Store::new();
+    let mut payload = v2();
+    payload.extend([1, 2, 2, 3]);
+    let original = dir.install(CURRENT, &payload);
+    assert!(matches!(dir.journal().read_plan(), Err(Damaged)));
+    assert_eq!(fs::read(dir.root.join(NAMES[0])).unwrap(), original);
+    assert!(!dir.root.join(NAMES[1]).exists());
+
+    let binding = dir.journal().plan_binding().unwrap();
+    for version in [1, 2] {
+        let mut image = binding.prepare([3; 16], 1, 2, version, &[]);
+        image
+            .bytes
+            .resize(OVERHEAD + crate::planning::MAX_PAYLOAD + 1, 0);
+        assert!(matches!(binding.inspect(1, &image), Err(Damaged)));
+    }
 }
 
 #[test]

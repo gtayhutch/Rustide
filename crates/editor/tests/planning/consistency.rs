@@ -138,7 +138,7 @@ fn oversized_check_lists_can_be_trimmed_and_saved_without_losing_other_work() {
             } else {
                 plan.create("T", "G").unwrap()
             };
-            let card = plan.task_mut(id).unwrap();
+            let mut card = plan.task_mut(id).unwrap();
             for _ in 0..MAX_CHECKS {
                 card.add_check(&text).unwrap();
             }
@@ -149,7 +149,7 @@ fn oversized_check_lists_can_be_trimmed_and_saved_without_losing_other_work() {
             .unwrap();
         assert!(matches!(s.save_plan(&mut plan), Err(PlanError::Limit)));
         assert!(s.plan().unwrap().task(task).unwrap().checks().is_empty());
-        let card = plan.task_mut(task).unwrap();
+        let mut card = plan.task_mut(task).unwrap();
         assert!(card.edit_check(0, " ").is_err());
         card.edit_check(0, &text).unwrap();
         assert!(card.edit_check(MAX_CHECKS, "Invalid").is_err());

@@ -54,7 +54,7 @@ impl Recovery {
     /// Explicitly rescue the preview to an unused name, even if the source is gone.
     /// This leaves the checkpoint intact.
     pub fn save_as(&self, destination: impl AsRef<Path>) -> Result<(), FileError> {
-        let path = storage::local_path(destination.as_ref())?;
+        let path = storage::file_path(destination.as_ref())?;
         Staged::write(&path, self.text())?.publish_new(&path, self.text(), None)?;
         Ok(())
     }
@@ -278,7 +278,7 @@ impl RecoveryJournal {
         selected: impl AsRef<Path>,
     ) -> Result<FileBuffer, FileError> {
         self.reviewed(preview)?;
-        let path = storage::local_path(selected.as_ref())?;
+        let path = storage::file_path(selected.as_ref())?;
         if path.as_os_str() != preview.original_path().as_os_str() {
             return Err(FileError::RecoveryMismatch);
         }

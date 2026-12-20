@@ -47,6 +47,29 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn restore_and_rescue_require_an_explicit_file_name() {
+    let dir = Fixture::new();
+    let mut journal = RecoveryJournal::create(dir.journal()).unwrap();
+    let slot = journal.checkpoint(&dir.edited()).unwrap();
+    drop(journal);
+    let mut journal = RecoveryJournal::open(dir.journal()).unwrap();
+    let preview = journal.inspect(slot).unwrap().unwrap();
+    let copy = dir.0.join("rescue");
+    assert!(matches!(
+        preview.save_as(copy.join(".")),
+        Err(FileError::NotRegular)
+    ));
+    assert!(!copy.exists());
+    assert!(matches!(
+        journal.restore(&preview, dir.path().join(".")),
+        Err(FileError::NotRegular)
+    ));
+    let restored = journal.restore(&preview, dir.path()).unwrap();
+    assert_eq!(restored.document().text(), "local");
+    assert_eq!(fs::read(dir.path()).unwrap(), b"base");
+}
+
+#[test]
 fn restart_requires_review_and_keeps_external_edits() {
     let dir = Fixture::new();
     let slot = {

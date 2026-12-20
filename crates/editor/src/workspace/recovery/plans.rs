@@ -3,7 +3,10 @@
 use super::{
     FileError, Info, RecoveryJournal, journal_file, named_id, record::crc32, write_synced,
 };
-use crate::planning::{MAX_PAYLOAD, Plan, PlanError, Task, codec};
+use crate::planning::{
+    Plan, PlanError, Task, TaskId,
+    codec::{self, CURRENT},
+};
 use PlanError::{Damaged, Stale};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
@@ -15,11 +18,11 @@ mod tests;
 
 const NAMES: [&str; 2] = ["plan-a", "plan-b"];
 const MAGIC: &[u8; 7] = b"RSTPLAN";
-const CURRENT: u8 = 2;
 const STAGING: u8 = 0;
 const COMMITTED: u8 = 1;
 // Marker, magic, version, three identities, slot, generation and CRC.
-const LIMIT: usize = MAX_PAYLOAD + 1 + MAGIC.len() + 1 + 3 * 16 + 1 + 8 + 4;
+const OVERHEAD: usize = 1 + MAGIC.len() + 1 + 3 * 16 + 1 + 8 + 4;
+const LIMIT: usize = codec::MAX_ORDERED_PAYLOAD + OVERHEAD;
 
 impl From<io::Error> for PlanError {
     fn from(value: io::Error) -> Self {
@@ -46,6 +49,7 @@ struct Record {
     generation: u64,
     version: u8,
     tasks: Vec<Task>,
+    order: Vec<TaskId>,
 }
 
 fn capture(path: &Path, file: &mut File) -> Result<Image, PlanError> {
@@ -108,8 +112,8 @@ impl Binding {
             return Ok(None);
         };
         let version = bytes.get(MAGIC.len()).copied().unwrap_or(CURRENT);
-        if !matches!(version, 1 | CURRENT) {
-            return Err(PlanError::UnsupportedVersion);
+        if image.bytes.len() > codec::payload_limit(version)? + OVERHEAD {
+            return Err(Damaged);
         }
         let header = self.header(image.id, slot, version);
         if marker == STAGING && (header.starts_with(bytes) || bytes.starts_with(&header)) {
@@ -125,11 +129,12 @@ impl Binding {
         if generation == 0 || (generation - 1) % 2 != slot as u64 {
             return Err(Damaged);
         }
-        let tasks = codec::decode(payload, version, self.store)?;
+        let (tasks, order) = codec::decode(payload, version, self.store)?;
         Ok(Some(Record {
             generation,
             version,
             tasks,
+            order,
         }))
     }
 }
@@ -177,6 +182,7 @@ impl RecoveryJournal {
             generation: 0,
             version: CURRENT,
             tasks: Vec::new(),
+            order: Vec::new(),
         });
         if latest.generation < self.last_plan_generation
             || (latest.generation > 1 && images[1].is_none())
@@ -202,6 +208,8 @@ impl RecoveryJournal {
                 interrupted,
             },
             tasks: latest.tasks,
+            order: latest.order,
+            board_epoch: Arc::new(()),
         })
     }
 
@@ -224,9 +232,10 @@ impl RecoveryJournal {
         let slot = (plan.origin.generation % 2) as usize;
         let target = self.root.join(NAMES[slot]);
         let source = self.root.join(NAMES[1 - slot]);
-        let payload = codec::encode(&plan.tasks)?;
+        let payload = codec::encode(&plan.tasks, &plan.order)?;
         // Recheck stable IDs and all bounds before touching either file.
-        if codec::decode(&payload, CURRENT, binding.store)? != plan.tasks {
+        let (tasks, order) = codec::decode(&payload, CURRENT, binding.store)?;
+        if tasks != plan.tasks || order != plan.order {
             return Err(Damaged);
         }
         let current = self.read_plan()?;
@@ -272,6 +281,7 @@ impl RecoveryJournal {
         plan.origin.generation = generation;
         plan.origin.version = CURRENT;
         plan.origin.interrupted = false;
+        plan.board_epoch = Arc::new(());
         self.last_plan_generation = generation;
         Ok(())
     }

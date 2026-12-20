@@ -73,6 +73,9 @@ impl Explorer {
         if relative.components().count() > MAX_DEPTH {
             return Err(FileError::ScanLimit);
         }
+        if !directory {
+            storage::check_file_name(relative)?;
+        }
         storage::check_parents(&self.root)?;
         check_directory(&self.root)?;
         if Info::at(&self.root, &fs::symlink_metadata(&self.root)?)?.id != self.anchor.id {
@@ -93,9 +96,6 @@ impl Explorer {
             if directory || parts.peek().is_some() {
                 check_directory(&path)?;
             }
-        }
-        if !directory && path == self.root {
-            return Err(FileError::NotRegular);
         }
         Ok(path)
     }

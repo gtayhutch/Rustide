@@ -3,14 +3,18 @@ use super::*;
 use PlanError::{Damaged, Limit};
 use std::collections::BTreeSet;
 
-// Indices are stable wire tags, independent of enum declaration order.
-const STAGES: &[Stage] = &[
-    Stage::Backlog,
-    Stage::Ready,
-    Stage::InProgress,
-    Stage::Review,
-    Stage::Done,
-];
+pub(crate) const CURRENT: u8 = 3;
+pub(crate) const MAX_ORDERED_PAYLOAD: usize = MAX_PAYLOAD + MAX_TASKS;
+
+pub(crate) fn payload_limit(version: u8) -> Result<usize, PlanError> {
+    match version {
+        1 | 2 => Ok(MAX_PAYLOAD),
+        CURRENT => Ok(MAX_ORDERED_PAYLOAD),
+        _ => Err(PlanError::UnsupportedVersion),
+    }
+}
+
+// Indices in STAGES and OUTCOMES are stable wire tags.
 const OUTCOMES: &[Outcome] = &[
     Outcome::Accepted,
     Outcome::Rejected,
@@ -47,7 +51,71 @@ impl Writer {
     }
 }
 
-pub(crate) fn encode(tasks: &[Task]) -> Result<Vec<u8>, PlanError> {
+/// V3 keeps the entire v2 task payload followed by one insertion index per
+/// card. The suffix has its own budget so even a full v2 plan can migrate.
+pub(crate) fn encode(tasks: &[Task], order: &[TaskId]) -> Result<Vec<u8>, PlanError> {
+    if tasks.len() > MAX_TASKS || order.len() != tasks.len() {
+        return Err(Damaged);
+    }
+    let mut bytes = encode_tasks(tasks)?;
+    let start = bytes.len();
+    for id in order {
+        let index = id.number.checked_sub(1).ok_or(Damaged)?;
+        bytes.push(u8::try_from(index).map_err(|_| Damaged)?);
+    }
+    // A stale or foreign ID can still have a valid insertion number.
+    if expand_order(tasks, &bytes[start..])? != order {
+        return Err(Damaged);
+    }
+    Ok(bytes)
+}
+
+fn expand_order(tasks: &[Task], indices: &[u8]) -> Result<Vec<TaskId>, PlanError> {
+    let mut seen = [false; MAX_TASKS];
+    let mut previous = 0;
+    let mut order = Vec::with_capacity(tasks.len());
+    for &index in indices {
+        let index = usize::from(index);
+        let task = tasks.get(index).ok_or(Damaged)?;
+        let stage = STAGES
+            .iter()
+            .position(|s| *s == task.stage)
+            .ok_or(Damaged)?;
+        if seen[index] || stage < previous {
+            return Err(Damaged);
+        }
+        seen[index] = true;
+        previous = stage;
+        order.push(task.id);
+    }
+    Ok(order)
+}
+
+pub(crate) fn decode(
+    bytes: &[u8],
+    version: u8,
+    store: [u8; 16],
+) -> Result<(Vec<Task>, Vec<TaskId>), PlanError> {
+    if bytes.len() > payload_limit(version)? {
+        return Err(Damaged);
+    }
+    if version == CURRENT {
+        let count = Reader(bytes).count(MAX_TASKS)?;
+        let end = bytes.len().checked_sub(count).ok_or(Damaged)?;
+        let (content, indices) = bytes.split_at(end);
+        let tasks = decode_tasks(content, 2, store)?;
+        let order = expand_order(&tasks, indices)?;
+        return Ok((tasks, order));
+    }
+    let tasks = decode_tasks(bytes, version, store)?;
+    let mut order = Vec::with_capacity(tasks.len());
+    for stage in STAGES {
+        order.extend(tasks.iter().filter(|t| t.stage == stage).map(Task::id));
+    }
+    Ok((tasks, order))
+}
+
+fn encode_tasks(tasks: &[Task]) -> Result<Vec<u8>, PlanError> {
     let mut out = Writer(Vec::new());
     out.count(tasks.len())?;
     for (index, task) in tasks.iter().enumerate() {
@@ -58,7 +126,7 @@ pub(crate) fn encode(tasks: &[Task]) -> Result<Vec<u8>, PlanError> {
         out.put(&task.id.creation.to_le_bytes())?;
         out.text(&task.title)?;
         out.text(&task.goal)?;
-        out.tag(&task.stage, STAGES)?;
+        out.tag(&task.stage, &STAGES)?;
         out.put(&[u8::from(task.blocker.is_some())])?;
         if let Some(reason) = &task.blocker {
             out.text(reason)?;
@@ -149,7 +217,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(crate) fn decode(bytes: &[u8], version: u8, store: [u8; 16]) -> Result<Vec<Task>, PlanError> {
+fn decode_tasks(bytes: &[u8], version: u8, store: [u8; 16]) -> Result<Vec<Task>, PlanError> {
     if !matches!(version, 1 | 2) {
         return Err(PlanError::UnsupportedVersion);
     }
@@ -172,7 +240,7 @@ pub(crate) fn decode(bytes: &[u8], version: u8, store: [u8; 16]) -> Result<Vec<T
         };
         let title = input.text(MAX_TITLE)?;
         let goal = input.text(MAX_TEXT)?;
-        let stage = input.tag(STAGES)?;
+        let stage = input.tag(&STAGES)?;
         let blocker = match input.byte()? {
             0 => None,
             1 => Some(input.text(MAX_TEXT)?),
@@ -237,8 +305,79 @@ mod tests {
     const V1: &[u8] = b"\x01\0\x01\0T\x01\0G\x02\0\x02\0\x01\0A\0\x01\0B\x01\0\0\0\0";
 
     #[test]
+    fn v3_keeps_task_bytes_in_insertion_order_and_validates_the_board_permutation() {
+        let mut legacy = 3u16.to_le_bytes().to_vec();
+        for stage in [0, 1, 0] {
+            let start = legacy.len();
+            legacy.extend(&V1[2..]);
+            legacy[start + 6] = stage;
+        }
+        let (tasks, fallback) = decode(&legacy, 1, STORE).unwrap();
+        let [first, second, third] = [tasks[0].id, tasks[1].id, tasks[2].id];
+        assert_eq!(fallback, [first, third, second]);
+        let v2 = encode_tasks(&tasks).unwrap();
+        assert_eq!(decode(&v2, 2, STORE).unwrap().1, fallback);
+        let order = [third, first, second];
+        let bytes = encode(&tasks, &order).unwrap();
+        assert_eq!(bytes, [&v2[..], &[2, 0, 1]].concat());
+        let (loaded, restored) = decode(&bytes, CURRENT, STORE).unwrap();
+        assert!(loaded == tasks);
+        assert_eq!(restored, order);
+
+        // Missing, extra, duplicate, out-of-range and mixed-stage positions.
+        for indices in [
+            &[2, 0][..],
+            &[2, 0, 1, 0],
+            &[0, 0, 1],
+            &[0, 3, 1],
+            &[0, 1, 2],
+        ] {
+            let corrupt = [&v2[..], indices].concat();
+            assert!(matches!(decode(&corrupt, CURRENT, STORE), Err(Damaged)));
+        }
+        let wrong = TaskId {
+            store: [2; 16],
+            ..first
+        };
+        for invalid in [
+            [first, second, third],
+            [third, third, second],
+            [wrong, third, second],
+        ] {
+            assert!(matches!(encode(&tasks, &invalid), Err(Damaged)));
+        }
+        assert!(matches!(encode(&tasks, &order[..2]), Err(Damaged)));
+    }
+
+    #[test]
+    fn all_256_indices_fit_even_when_previous_task_content_fills_one_mebibyte() {
+        // Each v2 task occupies 4096 bytes, less the two-byte count on the first.
+        let mut tasks = Vec::new();
+        for number in 1..=256 {
+            let mut task = decode_tasks(V1, 1, STORE).unwrap().pop().unwrap();
+            task.id.number = number;
+            task.goal = "x".repeat(MAX_TEXT);
+            task.checks[0].text = "y".repeat(if number == 1 { 2018 } else { 2020 });
+            tasks.push(task);
+        }
+        let v2 = encode_tasks(&tasks).unwrap();
+        assert_eq!(v2.len(), MAX_PAYLOAD);
+        let (original, mut order) = decode(&v2, 2, STORE).unwrap();
+        order.reverse();
+        let mut bytes = encode(&original, &order).unwrap();
+        assert_eq!(bytes.len(), MAX_PAYLOAD + 256);
+        assert_eq!(&bytes[..MAX_PAYLOAD], &v2);
+        assert_eq!(bytes[MAX_PAYLOAD], 255);
+        let (loaded, actual) = decode(&bytes, CURRENT, STORE).unwrap();
+        assert!(loaded == tasks);
+        assert_eq!(actual, order);
+        bytes.push(0);
+        assert!(matches!(decode(&bytes, CURRENT, STORE), Err(Damaged)));
+    }
+
+    #[test]
     fn a_known_v1_payload_migrates_without_changing_identity_or_check_status() {
-        let tasks = decode(V1, 1, STORE).unwrap();
+        let tasks = decode_tasks(V1, 1, STORE).unwrap();
         assert_eq!(tasks.len(), 1);
         let task = &tasks[0];
         assert_eq!(
@@ -252,24 +391,24 @@ mod tests {
         assert_eq!(task.stage, Stage::InProgress);
         assert_eq!(task.checks[0].state, CheckState::Pending);
         assert_eq!(task.checks[1].state, CheckState::Verified);
-        let bytes = encode(&tasks).unwrap();
+        let bytes = encode_tasks(&tasks).unwrap();
         assert_eq!(bytes, [&V1[..2], &[0; 8], &V1[2..]].concat());
-        assert!(decode(&bytes, 2, STORE).unwrap() == tasks);
+        assert!(decode_tasks(&bytes, 2, STORE).unwrap() == tasks);
         assert!(matches!(
-            decode(&bytes, 3, STORE),
+            decode(&bytes, CURRENT + 1, STORE),
             Err(PlanError::UnsupportedVersion)
         ));
     }
 
     #[test]
     fn creation_distinguishes_v2_tasks_with_the_same_workspace_and_number() {
-        let mut tasks = decode(V1, 1, STORE).unwrap();
+        let mut tasks = decode_tasks(V1, 1, STORE).unwrap();
         tasks[0].id.creation = 0x0807_0605_0403_0201;
-        let bytes = encode(&tasks).unwrap();
+        let bytes = encode_tasks(&tasks).unwrap();
         assert_eq!(bytes[2..10], [1, 2, 3, 4, 5, 6, 7, 8]);
-        let first = decode(&bytes, 2, STORE).unwrap();
+        let first = decode_tasks(&bytes, 2, STORE).unwrap();
         tasks[0].id.creation += 1;
-        let second = decode(&encode(&tasks).unwrap(), 2, STORE).unwrap();
+        let second = decode_tasks(&encode_tasks(&tasks).unwrap(), 2, STORE).unwrap();
         assert_eq!(first[0].id.number(), second[0].id.number());
         assert_ne!(first[0].id, second[0].id);
     }
@@ -288,15 +427,15 @@ mod tests {
             bytes.extend([0; 5]);
         }
         assert_eq!(bytes.len(), 2 + 256 * 4095);
-        let tasks = decode(&bytes, 1, STORE).unwrap();
-        assert!(matches!(encode(&tasks), Err(Limit)));
+        let tasks = decode_tasks(&bytes, 1, STORE).unwrap();
+        assert!(matches!(encode_tasks(&tasks), Err(Limit)));
         assert_eq!(tasks.len(), 256);
-        assert!(tasks == decode(&bytes, 1, STORE).unwrap());
+        assert!(tasks == decode_tasks(&bytes, 1, STORE).unwrap());
     }
 
     #[test]
     fn complete_v2_records_preserve_utf8_and_reject_every_partial_read() {
-        let mut tasks = decode(V1, 1, STORE).unwrap();
+        let mut tasks = decode_tasks(V1, 1, STORE).unwrap();
         let task = &mut tasks[0];
         task.blocker = Some("Waiting for café".into());
         task.checks[0].state = CheckState::Unresolved("再確認".into());
@@ -312,21 +451,24 @@ mod tests {
             revision: 41,
             outcome: Outcome::Explained,
         });
-        let mut bytes = encode(&tasks).unwrap();
-        let loaded = decode(&bytes, 2, STORE).unwrap();
+        let mut bytes = encode_tasks(&tasks).unwrap();
+        let loaded = decode_tasks(&bytes, 2, STORE).unwrap();
         assert!(loaded == tasks);
-        assert_eq!(encode(&loaded).unwrap(), bytes);
+        assert_eq!(encode_tasks(&loaded).unwrap(), bytes);
         // A v1 reader must refuse the new check tag even without the creation field.
         let legacy = [&bytes[..2], &bytes[10..]].concat();
-        assert!(matches!(decode(&legacy, 1, STORE), Err(Damaged)));
+        assert!(matches!(decode_tasks(&legacy, 1, STORE), Err(Damaged)));
         for end in 0..bytes.len() {
             assert!(matches!(
-                decode(&bytes[..end], 2, STORE),
+                decode_tasks(&bytes[..end], 2, STORE),
                 Err(PlanError::Damaged)
             ));
         }
         bytes.push(0);
-        assert!(matches!(decode(&bytes, 2, STORE), Err(PlanError::Damaged)));
+        assert!(matches!(
+            decode_tasks(&bytes, 2, STORE),
+            Err(PlanError::Damaged)
+        ));
     }
 
     #[test]
@@ -334,11 +476,11 @@ mod tests {
         for offset in [1, 3, 4, 8, 9, 11, 15, 21, 23] {
             let mut bytes = V1.to_vec();
             bytes[offset] = 0xff;
-            assert!(matches!(decode(&bytes, 1, STORE), Err(Damaged)));
+            assert!(matches!(decode_tasks(&bytes, 1, STORE), Err(Damaged)));
         }
         let mut bytes = V1.to_vec();
         bytes[7] = 0;
-        assert!(matches!(decode(&bytes, 1, STORE), Err(Damaged)));
+        assert!(matches!(decode_tasks(&bytes, 1, STORE), Err(Damaged)));
     }
 
     #[test]
@@ -355,7 +497,7 @@ mod tests {
                 bytes.extend(end.to_le_bytes());
             }
             bytes.extend(0u16.to_le_bytes());
-            decode(&bytes, 1, STORE)
+            decode_tasks(&bytes, 1, STORE)
         };
         assert!(payload("file", 0, 0, 1).is_ok());
         for malformed in [
@@ -380,12 +522,12 @@ mod tests {
                 bytes.extend(0u64.to_le_bytes());
                 bytes.push(outcome);
             }
-            decode(&bytes, 1, STORE)
+            decode_tasks(&bytes, 1, STORE)
         };
         let mut tasks = payload(2, 1, 1).unwrap();
         assert_eq!(tasks[1].id.number(), 2);
         tasks.swap(0, 1);
-        assert!(matches!(encode(&tasks), Err(Damaged)));
+        assert!(matches!(encode_tasks(&tasks), Err(Damaged)));
         assert!(matches!(payload(1, 1, 1), Err(Damaged)));
         assert!(matches!(payload(2, 0, 0), Err(Damaged)));
         assert!(matches!(payload(2, 1, 7), Err(Damaged)));
@@ -395,7 +537,7 @@ mod tests {
     fn a_full_mebibyte_round_trips_but_one_extra_title_byte_is_refused() {
         let mut tasks = Vec::new();
         for number in 1..=8 {
-            let mut task = decode(V1, 1, STORE).unwrap().pop().unwrap();
+            let mut task = decode_tasks(V1, 1, STORE).unwrap().pop().unwrap();
             task.id.number = number;
             task.checks = (0..MAX_CHECKS)
                 .map(|_| Check {
@@ -407,16 +549,16 @@ mod tests {
         }
         // Adjust one field to land exactly on the aggregate limit.
         tasks[0].checks[0].text = "x".into();
-        let spare = MAX_PAYLOAD - encode(&tasks).unwrap().len();
+        let spare = MAX_PAYLOAD - encode_tasks(&tasks).unwrap().len();
         tasks[0].checks[0].text = "x".repeat(1 + spare);
-        let mut bytes = encode(&tasks).unwrap();
+        let mut bytes = encode_tasks(&tasks).unwrap();
         assert_eq!(bytes.len(), MAX_PAYLOAD);
-        assert!(decode(&bytes, 2, STORE).unwrap() == tasks);
+        assert!(decode_tasks(&bytes, 2, STORE).unwrap() == tasks);
 
-        tasks[0].rename("TT").unwrap();
-        assert!(matches!(encode(&tasks), Err(Limit)));
+        tasks[0].title = "TT".into();
+        assert!(matches!(encode_tasks(&tasks), Err(Limit)));
         bytes[10] = 2;
         bytes.insert(12, b'T');
-        assert!(matches!(decode(&bytes, 2, STORE), Err(Damaged)));
+        assert!(matches!(decode_tasks(&bytes, 2, STORE), Err(Damaged)));
     }
 }

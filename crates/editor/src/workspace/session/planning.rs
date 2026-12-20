@@ -26,7 +26,7 @@ impl Session {
         self.journal.publish_plan(plan)
     }
 
-    /// Confirm migration of the exact, read-only v1 preview. The source
+    /// Confirm migration of the exact, read-only legacy preview. The source
     /// survives until a subsequent explicit save reuses its bank.
     pub fn migrate_plan(&mut self, plan: &mut Plan) -> Result<(), PlanError> {
         self.check_plan_root()?;
@@ -37,7 +37,7 @@ impl Session {
     }
 
     /// Explicitly discard an incomplete write in favor of the displayed
-    /// committed version. A v1 preview instead requires explicit migration.
+    /// committed version. An older format requires explicit migration.
     pub fn recover_plan(&mut self, plan: &mut Plan) -> Result<(), PlanError> {
         self.check_plan_root()?;
         if plan.needs_migration() {

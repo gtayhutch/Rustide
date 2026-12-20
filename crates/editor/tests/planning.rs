@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "planning/board.rs"]
+mod board;
 #[path = "planning/consistency.rs"]
 mod consistency;
 mod support;
 
 use rustide_editor::agent::{Call, Event, Limits, Part, Scripted};
-use rustide_editor::planning::{CheckState, LinkStatus, Outcome, PlanError, Stage};
+use rustide_editor::planning::{CheckState, LinkStatus, MoveResult, Outcome, PlanError, Stage};
 use rustide_editor::workspace::{CloseChoice, ViewState};
 use std::fs;
 use support::{Fixture, run};
@@ -32,7 +34,7 @@ fn invalid_input_never_changes_the_previous_decision() {
         assert!(plan.create("Title", "bad\0goal").is_err());
         let id = plan.create("Startup", "Wait").unwrap();
         assert_eq!(id.number(), 1);
-        let card = plan.task_mut(id).unwrap();
+        let mut card = plan.task_mut(id).unwrap();
         assert!(card.rename(&"é".repeat(MAX_TITLE / 2 + 1)).is_err());
         assert!(card.set_goal("").is_err());
         assert_eq!((card.title(), card.goal()), ("Startup", "Wait"));
@@ -201,8 +203,9 @@ fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
                 "Keep the worker offline until ready",
             )
             .unwrap();
-        let card = plan.task_mut(task).unwrap();
-        card.set_stage(Stage::InProgress);
+        let place = plan.focus_card(task).unwrap().drop_at(Stage::InProgress, 0);
+        assert!(matches!(plan.move_card(place), Ok(MoveResult::Moved(_))));
+        let mut card = plan.task_mut(task).unwrap();
         card.set_blocker(Some("Waiting for startup evidence"))
             .unwrap();
         card.add_check("Worker requires service_healthy").unwrap();
@@ -271,7 +274,7 @@ fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
         s.accept_review(&s.tab(id).unwrap(), retry, proposal)
             .unwrap();
         s.record_task_attempt(&mut plan, task, retry).unwrap();
-        let card = plan.task_mut(task).unwrap();
+        let mut card = plan.task_mut(task).unwrap();
         card.rename("Wait for database readiness").unwrap();
         card.set_check(0, CheckState::Verified).unwrap();
         assert_eq!(card.stage(), Stage::InProgress);
@@ -316,10 +319,18 @@ fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
             s.inspect(0).unwrap().unwrap().text(),
             "condition: service_healthy"
         );
-        let card = plan.task_mut(task).unwrap();
+        let mut card = plan.task_mut(task).unwrap();
         card.set_blocker(None).unwrap();
         assert_eq!(card.stage(), Stage::InProgress);
-        card.set_stage(Stage::Done);
+        let finish = plan.focus_card(task).unwrap().drop_at(Stage::Done, 0);
+        let MoveResult::ConfirmCompletion(prompt) = plan.move_card(finish).unwrap() else {
+            panic!()
+        };
+        let status = prompt.task(&plan).unwrap().card_status();
+        assert_eq!(status.last_outcome, Some(Outcome::Accepted));
+        assert_eq!(status.unresolved, 1);
+        assert_eq!(status.stage, Stage::InProgress);
+        prompt.confirm(&mut plan).unwrap();
         s.save_plan(&mut plan).unwrap();
         assert_eq!(s.plan().unwrap().task(task).unwrap().stage(), Stage::Done);
     });

@@ -1,12 +1,15 @@
 //! Developer-owned planning content. A plan is a detached working copy.
 //! Use [Session::save_plan](crate::workspace::Session::save_plan) to publish it.
 //! Links and historical attempts are descriptive and carry no authority.
+mod board;
 pub(crate) mod codec;
+pub use board::{CardFocus, CardMove, CardStatus, Completion, MoveKey, MoveResult, Position};
 
 use crate::workspace::{FileError, MAX_FILE_BYTES, PlanOrigin};
 use std::fmt;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 pub const MAX_TASKS: usize = 256;
 pub const MAX_CHECKS: usize = 32;
@@ -24,6 +27,7 @@ pub enum PlanError {
     InvalidText,
     InvalidLink,
     InvalidCheck,
+    InvalidDrop,
     Limit,
     UnknownTask,
     ReviewUnavailable,
@@ -42,6 +46,7 @@ impl fmt::Display for PlanError {
             Self::InvalidText => "Provide nonblank text without NUL bytes.",
             Self::InvalidLink => "Select a current workspace file and a unique link.",
             Self::InvalidCheck => "Select an existing acceptance check.",
+            Self::InvalidDrop => "Choose a gap between cards or either end of the column.",
             Self::Limit => "The planning limit was reached. No records were evicted.",
             Self::UnknownTask => "Select a task in this workspace.",
             Self::ReviewUnavailable => "Select a finished attempt still attached to its tab.",
@@ -126,7 +131,7 @@ impl fmt::Debug for TaskId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Stage {
     Backlog,
     Ready,
@@ -134,6 +139,15 @@ pub enum Stage {
     Review,
     Done,
 }
+
+/// The fixed column order. Rows within each column are developer controlled.
+pub const STAGES: [Stage; 5] = [
+    Stage::Backlog,
+    Stage::Ready,
+    Stage::InProgress,
+    Stage::Review,
+    Stage::Done,
+];
 
 #[derive(Eq, PartialEq)]
 pub enum CheckState {
@@ -265,38 +279,46 @@ impl Task {
     pub fn attempts(&self) -> &[Attempt] {
         &self.attempts
     }
+}
 
+/// Edit card content without replacing a task, swapping its identity or
+/// bypassing the board's completion decision.
+pub struct TaskEdit<'a>(&'a mut Task);
+
+impl std::ops::Deref for TaskEdit<'_> {
+    type Target = Task;
+    fn deref(&self) -> &Task {
+        self.0
+    }
+}
+
+impl TaskEdit<'_> {
     pub fn rename(&mut self, title: &str) -> Result<(), PlanError> {
         validate_text(title, MAX_TITLE)?;
-        self.title = title.to_owned();
+        self.0.title = title.to_owned();
         Ok(())
     }
 
     pub fn set_goal(&mut self, goal: &str) -> Result<(), PlanError> {
         validate_text(goal, MAX_TEXT)?;
-        self.goal = goal.to_owned();
+        self.0.goal = goal.to_owned();
         Ok(())
-    }
-
-    /// Only an explicit developer decision changes the stage.
-    pub fn set_stage(&mut self, stage: Stage) {
-        self.stage = stage;
     }
 
     pub fn set_blocker(&mut self, reason: Option<&str>) -> Result<(), PlanError> {
         if let Some(text) = reason {
             validate_text(text, MAX_TEXT)?;
         }
-        self.blocker = reason.map(str::to_owned);
+        self.0.blocker = reason.map(str::to_owned);
         Ok(())
     }
 
     pub fn add_check(&mut self, text: &str) -> Result<(), PlanError> {
         validate_text(text, MAX_TEXT)?;
-        if self.checks.len() >= MAX_CHECKS {
+        if self.0.checks.len() >= MAX_CHECKS {
             return Err(PlanError::Limit);
         }
-        self.checks.push(Check {
+        self.0.checks.push(Check {
             text: text.to_owned(),
             state: CheckState::Pending,
         });
@@ -306,7 +328,11 @@ impl Task {
     /// Verification applies only to the wording the developer reviewed.
     pub fn edit_check(&mut self, index: usize, text: &str) -> Result<(), PlanError> {
         validate_text(text, MAX_TEXT)?;
-        let check = self.checks.get_mut(index).ok_or(PlanError::InvalidCheck)?;
+        let check = self
+            .0
+            .checks
+            .get_mut(index)
+            .ok_or(PlanError::InvalidCheck)?;
         if check.text != text {
             check.text = text.to_owned();
             check.state = CheckState::Pending;
@@ -315,10 +341,10 @@ impl Task {
     }
 
     pub fn remove_check(&mut self, index: usize) -> Result<(), PlanError> {
-        if index >= self.checks.len() {
+        if index >= self.0.checks.len() {
             return Err(PlanError::InvalidCheck);
         }
-        self.checks.remove(index);
+        self.0.checks.remove(index);
         Ok(())
     }
 
@@ -326,7 +352,8 @@ impl Task {
         if let CheckState::Unresolved(reason) = &state {
             validate_text(reason, MAX_TEXT)?;
         }
-        self.checks
+        self.0
+            .checks
             .get_mut(index)
             .ok_or(PlanError::InvalidCheck)?
             .state = state;
@@ -334,10 +361,10 @@ impl Task {
     }
 
     pub fn unlink(&mut self, index: usize) -> Result<(), PlanError> {
-        if index >= self.links.len() {
+        if index >= self.0.links.len() {
             return Err(PlanError::InvalidLink);
         }
-        self.links.remove(index);
+        self.0.links.remove(index);
         Ok(())
     }
 
@@ -352,7 +379,7 @@ impl Task {
         if span.start > span.end || span.end > MAX_SPAN {
             return Err(PlanError::InvalidLink);
         }
-        if self.links.len() >= MAX_LINKS {
+        if self.0.links.len() >= MAX_LINKS {
             return Err(PlanError::Limit);
         }
         let link = FileLink {
@@ -361,10 +388,10 @@ impl Task {
             revision,
             span,
         };
-        if self.links.contains(&link) {
+        if self.0.links.contains(&link) {
             return Err(PlanError::InvalidLink);
         }
-        self.links.push(link);
+        self.0.links.push(link);
         Ok(())
     }
 }
@@ -372,6 +399,8 @@ impl Task {
 pub struct Plan {
     pub(crate) origin: PlanOrigin,
     pub(crate) tasks: Vec<Task>,
+    pub(crate) order: Vec<TaskId>,
+    pub(crate) board_epoch: Arc<()>,
 }
 
 impl Plan {
@@ -379,7 +408,7 @@ impl Plan {
         &self.tasks
     }
     pub fn needs_migration(&self) -> bool {
-        self.origin.version == 1
+        self.origin.version < codec::CURRENT
     }
     pub fn has_interrupted_write(&self) -> bool {
         self.origin.interrupted
@@ -405,12 +434,15 @@ impl Plan {
             .ok_or(PlanError::UnknownTask)
     }
 
-    pub fn task_mut(&mut self, id: TaskId) -> Result<&mut Task, PlanError> {
+    pub fn task_mut(&mut self, id: TaskId) -> Result<TaskEdit<'_>, PlanError> {
         self.editable()?;
-        self.tasks
+        let task = self
+            .tasks
             .iter_mut()
             .find(|task| task.id == id)
-            .ok_or(PlanError::UnknownTask)
+            .ok_or(PlanError::UnknownTask)?;
+        self.board_epoch = Arc::new(());
+        Ok(TaskEdit(task))
     }
 
     /// IDs use insertion order. Moving a card must never reorder this list.
@@ -426,6 +458,9 @@ impl Plan {
             number: self.tasks.len() as u64 + 1,
             creation: next_creation()?,
         };
+        let row = self.column(Stage::Backlog).len();
+        self.order.insert(row, id);
+        self.board_epoch = Arc::new(());
         self.tasks.push(Task {
             id,
             title: title.to_owned(),
@@ -454,7 +489,7 @@ impl Plan {
         {
             return Err(PlanError::DuplicateAttempt);
         }
-        let task = self.task_mut(id)?;
+        let task = self.task_mut(id)?.0;
         if task.attempts.len() >= MAX_ATTEMPTS {
             return Err(PlanError::Limit);
         }

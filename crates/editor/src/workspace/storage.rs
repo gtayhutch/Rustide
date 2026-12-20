@@ -37,6 +37,22 @@ pub(super) fn local_path(path: &Path) -> Result<PathBuf, FileError> {
     directory_path(path)
 }
 
+// Path::file_name and components skip trailing separators and a final ".".
+// Require the actual request to end at the file name before resolving it.
+pub(super) fn check_file_name(path: &Path) -> Result<(), FileError> {
+    let name = path.file_name().ok_or(FileError::NotRegular)?;
+    let requested = path.as_os_str().as_encoded_bytes();
+    if !requested.ends_with(name.as_encoded_bytes()) {
+        return Err(FileError::NotRegular);
+    }
+    Ok(())
+}
+
+pub(super) fn file_path(path: &Path) -> Result<PathBuf, FileError> {
+    check_file_name(path)?;
+    directory_path(path)
+}
+
 #[cfg(windows)]
 pub(super) fn check_name(name: &std::ffi::OsStr) -> Result<(), FileError> {
     let name = name.to_string_lossy();

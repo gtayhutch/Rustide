@@ -2,8 +2,10 @@
 
 //! Exercise real file operations inside fresh, disposable directories.
 
+mod support;
+
 use rustide_editor::workspace::{
-    EntryKind, Explorer, FileBuffer, FileError, Location, MAX_FILE_BYTES,
+    CloseChoice, EntryKind, Explorer, FileBuffer, FileError, Location, MAX_FILE_BYTES,
 };
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -192,6 +194,73 @@ fn a_change_or_deletion_while_staged_prevents_publication() {
         assert!(file.document().is_dirty());
         dir.assert_only(usize::from(external.is_some()));
     }
+}
+
+#[test]
+fn workspace_save_as_never_creates_a_file_from_a_directory_reference() {
+    let dir = support::Fixture::new();
+    let mut worker = dir.worker();
+    let id = support::run(&worker, |s| {
+        let id = s.open_tab("file").unwrap();
+        s.replace(id, 0..4, "local").unwrap();
+        id
+    });
+    for name in ["copy/", "copy/.", "copy//./"] {
+        let result = support::run(&worker, move |s| s.save_as(id, name));
+        assert!(!dir.project.join("copy").exists());
+        assert!(matches!(result, Err(FileError::NotRegular)));
+    }
+    support::run(&worker, move |s| {
+        assert!(s.file(id).unwrap().document().is_dirty());
+        assert!(s.file(id).unwrap().path().ends_with("file"));
+        s.save_as(id, "./copy").unwrap();
+        s.close(s.request_close(id).unwrap(), CloseChoice::Discard)
+            .unwrap();
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(dir.project.join("file")).unwrap(), b"base");
+    assert_eq!(fs::read(dir.project.join("copy")).unwrap(), b"local");
+}
+
+#[test]
+fn explorer_preserves_the_difference_between_file_and_directory_requests() {
+    let dir = Fixture::new();
+    fs::create_dir(dir.0.join("sub")).unwrap();
+    fs::write(dir.0.join("sub/note"), "base").unwrap();
+    let explorer = Explorer::open(&dir.0).unwrap();
+    assert_eq!(explorer.list("sub/.").unwrap().len(), 1);
+    assert!(explorer.open_file("./sub/./note").is_ok());
+    for name in [
+        "sub/note/",
+        "sub/note/.",
+        #[cfg(windows)]
+        r"sub\note\",
+        #[cfg(windows)]
+        r"sub\note\.",
+    ] {
+        assert!(matches!(
+            explorer.open_file(name),
+            Err(FileError::NotRegular)
+        ));
+    }
+}
+
+#[test]
+fn direct_file_requests_cannot_drop_a_final_dot_component() {
+    let dir = Fixture::new();
+    let path = dir.file(b"base");
+    let mut file = FileBuffer::open(&path).unwrap();
+    file.replace(0..4, "local").unwrap();
+    let result = file.save_as(dir.0.join("copy/."));
+    assert!(!dir.0.join("copy").exists());
+    assert!(matches!(result, Err(FileError::NotRegular)));
+    assert!(matches!(
+        FileBuffer::open(path.join(".")),
+        Err(FileError::NotRegular)
+    ));
+    assert!(file.document().is_dirty());
+    assert_eq!(file.path(), path);
+    dir.assert_only(1);
 }
 
 #[test]

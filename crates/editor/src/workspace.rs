@@ -215,7 +215,7 @@ pub struct FileBuffer {
 impl FileBuffer {
     /// Open existing UTF-8 text exactly as stored, including all line endings.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FileError> {
-        let path = storage::local_path(path.as_ref())?;
+        let path = storage::file_path(path.as_ref())?;
         let disk = DiskFile::read(&path)?;
         let text = std::str::from_utf8(&disk.bytes).map_err(|_| FileError::UnsupportedText)?;
         validate(text)?;
@@ -326,7 +326,7 @@ impl FileBuffer {
     /// Only success rebinds this document. The original path is never written.
     /// For a workspace buffer, choose a destination inside its pinned root.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), FileError> {
-        let path = storage::local_path(path.as_ref())?;
+        let path = storage::file_path(path.as_ref())?;
         self.check_workspace(&path)?;
         let written = self.document.snapshot();
         validate(written.text())?;
