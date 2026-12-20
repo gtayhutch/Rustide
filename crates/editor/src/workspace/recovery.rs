@@ -490,7 +490,7 @@ fn write_synced(file: &mut File, bytes: &[u8]) -> Result<(), FileError> {
     file.rewind()?;
     let length = bytes.len() as u64;
     #[cfg(test)]
-    let (bytes, probe) = probe::after_prefix(file, bytes)?;
+    let (bytes, probe) = probe::begin_write(file, bytes)?;
     file.write_all(bytes)?;
     file.set_len(length)?;
     file.sync_all()?;

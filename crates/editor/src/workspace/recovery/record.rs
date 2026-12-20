@@ -80,6 +80,8 @@ pub(super) fn encode(file: &FileBuffer, generation: u64) -> Result<Vec<u8>, File
     }
     bytes.extend_from_slice(&path);
     bytes.extend_from_slice(saved.as_bytes());
+    #[cfg(test)]
+    super::probe::reach(super::probe::Phase::Encode(generation));
     bytes.extend_from_slice(local.as_bytes());
     bytes.extend_from_slice(&crc32(&bytes).to_le_bytes());
     Ok(bytes)
@@ -109,6 +111,8 @@ pub(super) fn decode<'a, T>(bytes: &'a [u8], retain: impl Fn(&'a str) -> T) -> O
     let path_len = u32::from_le_bytes(take(&mut data)?) as usize;
     let saved_len = u32::from_le_bytes(take(&mut data)?) as usize;
     let local_len = u32::from_le_bytes(take(&mut data)?) as usize;
+    #[cfg(test)]
+    super::probe::reach(super::probe::Phase::Validate(generation));
     if generation == 0
         || path_len > PATH_LIMIT
         || saved_len > MAX_FILE_BYTES

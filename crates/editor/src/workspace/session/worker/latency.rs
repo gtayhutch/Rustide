@@ -1,7 +1,7 @@
-//! Force submission between a real prefix write and the rest of the record.
-//! This observes queueing behind a write, regardless of timer resolution.
+//! Force one submission during validation of either bank, encoding or writing.
+//! The host confirms queue admission before the worker resumes that phase.
 use super::{RecoveryWorker, Session, State, workspace_fixture};
-use crate::workspace::recovery::probe::{TIMEOUT, arm};
+use crate::workspace::recovery::probe::{PHASES, TIMEOUT, arm};
 use crate::workspace::{
     CheckpointState, CloseChoice, CommandResult, MAX_FILE_BYTES, controls::Platform,
 };
@@ -12,7 +12,10 @@ use std::time::Instant;
 #[test]
 fn navigation_during_active_checkpoint() {
     const NEEDLE: &str = "tail-hit";
-    for size in [1024 * 1024, MAX_FILE_BYTES] {
+    for (phase, size) in PHASES
+        .into_iter()
+        .flat_map(|phase| [1024 * 1024, MAX_FILE_BYTES].map(|size| (phase, size)))
+    {
         let (root, project, home) = workspace_fixture("active-checkpoint");
         let base = "x".repeat(size - NEEDLE.len()) + NEEDLE;
         fs::write(project.join("file"), &base).unwrap();
@@ -41,14 +44,14 @@ fn navigation_during_active_checkpoint() {
                 assert_eq!(results.page().unwrap().hits.len(), 1);
                 assert!(matches!(s.status(id).unwrap(), CheckpointState::Pending));
                 // Expire the timer in setup so the ordinary worker loop runs it.
-                arm(event, wait);
+                arm(phase, event, wait);
                 let due = Instant::now();
                 s.open[0].state = State::Pending { first: due, due };
                 (id, results, due)
             })
             .unwrap();
         let (id, results, due) = setup.recv_timeout(TIMEOUT).unwrap();
-        let prefix = events.recv_timeout(TIMEOUT).unwrap();
+        let paused = events.recv_timeout(TIMEOUT).unwrap();
         let submitted = Instant::now();
         let reply = worker
             .submit(move |s| {
@@ -72,7 +75,7 @@ fn navigation_during_active_checkpoint() {
         let synced = events.recv_timeout(TIMEOUT).unwrap();
         assert!(
             [
-                due, prefix, submitted, accepted, resumed, synced, received, start, end
+                due, paused, submitted, accepted, resumed, synced, received, start, end
             ]
             .is_sorted()
         );
@@ -96,9 +99,9 @@ fn navigation_during_active_checkpoint() {
         assert!(fs::read(project.join("file")).unwrap() == base.as_bytes());
         fs::remove_dir_all(root).unwrap();
         eprintln!(
-            "active_checkpoint bytes={size} to_prefix_us={} gate_us={} tail_sync_us={} queue_us={} nav_us={} round_trip_us={}",
-            (prefix - due).as_micros(),
-            (resumed - prefix).as_micros(),
+            "active_checkpoint bytes={size} phase={phase:?} to_pause_us={} gate_us={} remaining_sync_us={} queue_us={} nav_us={} round_trip_us={}",
+            (paused - due).as_micros(),
+            (resumed - paused).as_micros(),
             (synced - resumed).as_micros(),
             (received - submitted).as_micros(),
             (end - start).as_micros(),

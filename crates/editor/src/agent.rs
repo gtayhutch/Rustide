@@ -3,6 +3,7 @@
 mod context;
 mod meter;
 mod provider;
+pub mod responses;
 pub use context::{Change, History, MAX_INSTRUCTION_BYTES, MAX_INSTRUCTIONS, MAX_SUMMARY_BYTES};
 pub use meter::{Limits, MAX_CONTEXT_BYTES, Meter, Pause, Price, Source, Usage};
 pub use provider::{Call, Frame, Part, Provider, Request, Scripted};
@@ -540,8 +541,7 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
                 return Ok(self.pause(Pause::ContextLimit));
             }
             if let Some(candidate) = self.completed.last() {
-                self.state = State::Reviewing;
-                return Ok(Event::Reviewing(candidate.receipt.proposal));
+                return Ok(self.enter_review(candidate.receipt.proposal));
             }
             self.state = State::Explained;
             return Ok(Event::Explained);
@@ -590,6 +590,11 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
             receipt,
         });
         Ok(Event::Proposed(receipt))
+    }
+
+    fn enter_review(&mut self, proposal: ProposalId) -> Event {
+        self.state = State::Reviewing;
+        Event::Reviewing(proposal)
     }
 
     pub fn preview(&self) -> Option<Preview<'_>> {

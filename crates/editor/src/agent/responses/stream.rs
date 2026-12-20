@@ -1,0 +1,240 @@
+//! Incremental, single-output edit protocol. Nothing from an unfinished
+//! response becomes a proposal, including a complete-looking text delta.
+use super::{Close, Inbox, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, payload};
+use crate::Document;
+use crate::agent::{
+    Call, Event, Failure, Frame, Meter, Part, Pause, Preview, ProposalId, Run, Snapshot, Source,
+    State, TurnId, Usage,
+};
+
+pub const MAX_EVENTS: usize = 1024;
+pub const MAX_OUTPUT_BYTES: usize = 128 * 1024;
+
+/// Borrowed events after validating the outer envelope, status, response ID
+/// and single message/content identity. Ordinals here count normalized events,
+/// not raw SSE records. Both terminal texts must match the exact delta stream.
+pub enum Packet<'a> {
+    Delta(&'a str),
+    TextDone(&'a str),
+    Completed {
+        text: &'a str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: Option<u64>,
+    },
+    Refused,
+    Incomplete,
+    Failed,
+}
+
+#[must_use]
+pub struct Stream {
+    run: Run<Inbox>,
+    turn: TurnId,
+    close: Option<Close>,
+    received: usize,
+    remaining: usize,
+    output: String,
+    done: bool,
+}
+
+impl Stream {
+    pub(super) fn new(run: Run<Inbox>, turn: TurnId, close: Close) -> Self {
+        Self {
+            run,
+            turn,
+            close: Some(close),
+            received: 0,
+            remaining: MAX_EVENTS,
+            output: String::new(),
+            done: false,
+        }
+    }
+
+    pub fn turn(&self) -> TurnId {
+        self.turn
+    }
+    pub fn state(&self) -> State {
+        self.run.state()
+    }
+    pub fn meter(&self) -> Meter {
+        self.run.meter()
+    }
+    pub fn preview(&self) -> Option<Preview<'_>> {
+        self.run.preview()
+    }
+    pub fn accept(&mut self, document: &mut Document, id: ProposalId) -> Result<(), Failure> {
+        self.run.accept(id, document)
+    }
+    pub fn reject(&mut self, id: ProposalId) -> Result<(), Failure> {
+        self.run.reject(id)
+    }
+
+    fn release(&mut self) {
+        self.output = String::new();
+        if let Some(close) = self.close.take() {
+            close();
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.run.cancel();
+        self.release();
+    }
+
+    /// Also call from the host timer when no packets arrive.
+    pub fn tick(&mut self, live: &Snapshot) -> Result<State, Failure> {
+        if !matches!(self.state(), State::Running | State::Reviewing) {
+            return Ok(self.state());
+        }
+        let check =
+            if self.run.base.id() != live.id() || self.run.base.revision() != live.revision() {
+                Err(Failure::StaleDocument)
+            } else {
+                self.run.budget.expired()
+            };
+        match check {
+            Ok(false) => {}
+            Ok(true) => {
+                self.run.pause(Pause::TimeLimit);
+                self.release();
+            }
+            Err(reason) => {
+                self.run.finish(State::Failed(reason));
+                self.release();
+                return Err(reason);
+            }
+        }
+        Ok(self.state())
+    }
+
+    pub fn receive(
+        &mut self,
+        live: &Snapshot,
+        turn: TurnId,
+        sequence: usize,
+        packet: Packet<'_>,
+    ) -> Result<Event, Failure> {
+        if self.state() != State::Running {
+            return Err(Failure::NotRunning);
+        }
+        if let State::Paused(reason) = self.tick(live)? {
+            return Ok(Event::Paused(reason));
+        }
+        let result = if self.remaining == 0 {
+            Err(Failure::FrameLimit)
+        } else {
+            self.remaining -= 1;
+            if turn != self.turn {
+                return Ok(Event::Ignored);
+            }
+            self.consume(live, sequence, packet)
+        };
+        if let Err(reason) = result {
+            self.run.finish(State::Failed(reason));
+        }
+        if self.state() != State::Running {
+            self.release();
+        }
+        result
+    }
+
+    fn consume(
+        &mut self,
+        live: &Snapshot,
+        sequence: usize,
+        packet: Packet<'_>,
+    ) -> Result<Event, Failure> {
+        if sequence != self.received {
+            return Err(Failure::UnexpectedFrame);
+        }
+        self.received += 1;
+        match packet {
+            Packet::Delta(text) if !self.done => {
+                if text.len() > MAX_OUTPUT_BYTES - self.output.len() {
+                    return Err(Failure::SizeLimit);
+                }
+                self.output.push_str(text);
+                Ok(Event::Receiving)
+            }
+            Packet::TextDone(text) if !self.done && !text.is_empty() && self.output == text => {
+                self.done = true;
+                Ok(Event::Receiving)
+            }
+            Packet::Completed {
+                text,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+            } if self.done && self.output == text => {
+                if !(1..=MAX_INPUT_TOKENS).contains(&input_tokens)
+                    || !(1..=MAX_OUTPUT_TOKENS).contains(&output_tokens)
+                {
+                    return Err(Failure::InvalidUsage);
+                }
+                let usage = Usage {
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                    context_tokens: None,
+                    context_capacity: None,
+                    cost_micros: None,
+                    source: Source::Reported,
+                };
+                self.complete(live, usage)
+            }
+            Packet::Failed => Err(Failure::Interrupted),
+            Packet::Refused => Err(Failure::Refused),
+            Packet::Incomplete => Err(Failure::Incomplete),
+            _ => Err(Failure::UnexpectedFrame),
+        }
+    }
+
+    fn forward(&mut self, live: &Snapshot, sequence: usize, part: Part) -> Result<Event, Failure> {
+        self.run.provider.0 = Some(Frame {
+            turn: self.turn,
+            sequence,
+            part,
+        });
+        self.run.advance(live)
+    }
+
+    fn complete(&mut self, live: &Snapshot, usage: Usage) -> Result<Event, Failure> {
+        // Reported usage survives even when the edit itself is rejected.
+        match self.forward(live, 0, Part::Usage(usage))? {
+            Event::Usage => {}
+            paused @ Event::Paused(_) => return Ok(paused),
+            _ => return Err(Failure::UnexpectedFrame),
+        }
+        // An edit is a terminal structured output. No follow-up call, tool
+        // receipt, provider-side history or synthetic second turn is needed.
+        let replacement = payload::replacement(&self.output)?;
+        let call = Call {
+            id: 1,
+            document: live.id(),
+            revision: live.revision(),
+            range: self.run.range.clone(),
+            bytes: replacement.len(),
+        };
+        let parts = [
+            Part::ProposeEdit(call),
+            Part::Replacement(replacement),
+            Part::Complete,
+        ];
+        for (sequence, part) in parts.into_iter().enumerate() {
+            match self.forward(live, sequence + 1, part)? {
+                Event::Proposed(receipt) => return Ok(self.run.enter_review(receipt.proposal())),
+                paused @ Event::Paused(_) => return Ok(paused),
+                Event::Receiving => {}
+                _ => return Err(Failure::UnexpectedFrame),
+            }
+        }
+        Err(Failure::Incomplete)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.release();
+    }
+}

@@ -11,33 +11,77 @@ thread_local! {
 
 pub(in crate::workspace) const TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::workspace) enum Phase {
+    Validate(u64),
+    Encode(u64),
+    Write,
+}
+
+// Both existing generations must be read in order before constructing the
+// new record. Only the write measurement splits the normal write_all call.
+pub(in crate::workspace) const PHASES: [Phase; 4] = [
+    Phase::Validate(1),
+    Phase::Validate(2),
+    Phase::Encode(3),
+    Phase::Write,
+];
+
 pub(super) struct Probe {
+    pause_at: Phase,
+    seen: usize,
     event: SyncSender<Instant>,
     resume: Receiver<()>,
 }
 
-pub(in crate::workspace) fn arm(event: SyncSender<Instant>, resume: Receiver<()>) {
-    assert!(ARMED.replace(Some(Probe { event, resume })).is_none());
+pub(in crate::workspace) fn arm(pause_at: Phase, event: SyncSender<Instant>, resume: Receiver<()>) {
+    let probe = Probe {
+        pause_at,
+        seen: 0,
+        event,
+        resume,
+    };
+    assert!(ARMED.replace(Some(probe)).is_none());
 }
 
-pub(super) fn after_prefix<'a>(
+pub(super) fn reach(phase: Phase) {
+    ARMED.with_borrow_mut(|armed| {
+        if let Some(probe) = armed {
+            probe.reach(phase);
+        }
+    });
+}
+
+pub(super) fn begin_write<'a>(
     file: &mut File,
     bytes: &'a [u8],
 ) -> io::Result<(&'a [u8], Option<Probe>)> {
-    let Some(probe) = ARMED.take() else {
+    let Some(mut probe) = ARMED.take() else {
         return Ok((bytes, None));
     };
     assert!(bytes.starts_with(b"RSTREC01") && bytes.len() > 4096);
-    let (head, tail) = bytes.split_at(4096);
-    file.write_all(head)?;
-    probe.event.send(Instant::now()).unwrap();
-    probe.resume.recv_timeout(TIMEOUT).unwrap();
-    probe.event.send(Instant::now()).unwrap();
+    let mut tail = bytes;
+    if probe.pause_at == Phase::Write {
+        file.write_all(&bytes[..4096])?;
+        tail = &bytes[4096..];
+    }
+    probe.reach(Phase::Write);
     Ok((tail, Some(probe)))
 }
 
 impl Probe {
+    fn reach(&mut self, phase: Phase) {
+        assert_eq!(PHASES[self.seen], phase);
+        self.seen += 1;
+        if phase == self.pause_at {
+            self.event.try_send(Instant::now()).unwrap();
+            self.resume.recv_timeout(TIMEOUT).unwrap();
+            self.event.try_send(Instant::now()).unwrap();
+        }
+    }
+
     pub(super) fn synced(self) {
-        self.event.send(Instant::now()).unwrap();
+        assert_eq!(self.seen, PHASES.len());
+        self.event.try_send(Instant::now()).unwrap();
     }
 }
