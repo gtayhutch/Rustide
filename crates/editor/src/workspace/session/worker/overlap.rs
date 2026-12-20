@@ -6,6 +6,7 @@ use crate::workspace::recovery::probe::{TIMEOUT, transfer};
 use crate::workspace::{CommandResult, SearchResults, SearchSource, controls::Platform};
 use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub(super) struct Navigation {
@@ -53,27 +54,34 @@ impl Navigation {
 
 type Reply = Result<Selection, FileError>;
 
-enum Message {
-    Request(Navigation, SyncSender<Reply>),
-    Done,
-}
+type Request = (Navigation, SyncSender<Reply>);
+type Offer = Arc<Mutex<Option<SyncSender<Request>>>>;
 
-// Consuming the sender enforces the one-request limit. The helper can
-// always signal completion, even when the navigation slot is occupied.
-pub(super) struct Sender(SyncSender<Message>);
-pub(super) struct Inbox(SyncSender<Message>, Receiver<Message>);
+// Admission and completion compete to consume the only sender. Completion
+// disconnects the receiver if there was no request. No lock spans I/O.
+pub(super) struct Sender(Offer);
+pub(super) struct Inbox(Offer, Receiver<Request>);
 
 pub(super) fn channel() -> (Sender, Inbox) {
-    let (tx, rx) = mpsc::sync_channel(2);
-    (Sender(tx.clone()), Inbox(tx, rx))
+    let (tx, rx) = mpsc::sync_channel(1);
+    let offer = Arc::new(Mutex::new(Some(tx)));
+    (Sender(offer.clone()), Inbox(offer, rx))
 }
 
 impl Sender {
     pub(super) fn submit(self, nav: Navigation) -> Result<Receiver<Reply>, FileError> {
+        self.admit(nav).map_err(|_| FileError::StaleSearch)
+    }
+
+    pub(super) fn admit(self, nav: Navigation) -> Result<Receiver<Reply>, Navigation> {
+        let mut offer = self.0.lock().unwrap();
+        let Some(port) = offer.take() else {
+            return Err(nav);
+        };
         let (tx, rx) = mpsc::sync_channel(1);
-        self.0
-            .try_send(Message::Request(nav, tx))
-            .map_err(|_| FileError::StaleSearch)?;
+        port.try_send((nav, tx)).map_err(|e| match e {
+            mpsc::TrySendError::Full((nav, _)) | mpsc::TrySendError::Disconnected((nav, _)) => nav,
+        })?;
         Ok(rx)
     }
 }
@@ -98,16 +106,22 @@ impl Inbox {
         let id = s.open[i].file.document().id();
         let reader = s.journal.reader(&s.open[i].file)?;
         let probe = transfer(None);
-        let Self(done, inbox) = self;
+        let Self(offer, inbox) = self;
         let (validated, finished, probe) = std::thread::scope(|scope| {
+            let done = offer.clone();
             let helper = std::thread::Builder::new().spawn_scoped(scope, move || {
                 assert!(transfer(probe).is_none());
                 let result = reader.validate();
                 let finished = Instant::now();
-                let _ = done.try_send(Message::Done);
+                done.lock().unwrap().take();
                 (result, finished, transfer(None))
             })?;
-            if let Ok(Message::Request(nav, reply)) = inbox.recv_timeout(TIMEOUT) {
+            let request = inbox.recv_timeout(TIMEOUT).ok().or_else(|| {
+                // If timeout races admission, drain the accepted request.
+                offer.lock().unwrap().take();
+                inbox.try_recv().ok()
+            });
+            if let Some((nav, reply)) = request {
                 let now = Instant::now();
                 let capped = s.open.iter().any(|item| {
                     matches!(item.state, State::Pending { first, .. } if first + MAX_DELAY <= now)

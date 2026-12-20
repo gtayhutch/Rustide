@@ -100,7 +100,7 @@ fn code_unit(s: &mut &str) -> Option<u16> {
     u16::from_str_radix(hex, 16).ok()
 }
 
-fn escaped(s: &mut &str) -> Option<char> {
+pub(super) fn escaped(s: &mut &str) -> Option<char> {
     let (escape, rest) = s.split_at_checked(1)?;
     *s = rest;
     Some(match escape {

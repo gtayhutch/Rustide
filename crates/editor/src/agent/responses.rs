@@ -1,8 +1,10 @@
 //! One disclosed, stateless Responses edit. The host owns authentication and
 //! transport. This module includes neither a credential store nor a network client.
+mod envelope;
 pub mod framing;
 mod payload;
 mod stream;
+pub use envelope::JsonDecoder;
 pub use stream::{Decoder, MAX_EVENTS, MAX_OUTPUT_BYTES, Packet, Stream};
 
 use super::{Event, Failure, Frame, Limits, Pause, Provider, Request, Run, TurnId};

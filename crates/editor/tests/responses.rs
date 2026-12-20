@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+#[path = "responses/envelope.rs"]
+mod envelope;
+#[path = "support/envelopes.rs"]
+mod envelopes;
+
 use rustide_editor::agent::{
     Event, Failure, Limits, Pause, State,
     responses::{

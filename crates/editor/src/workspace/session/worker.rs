@@ -7,6 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 #[cfg(test)]
+mod busy;
+#[cfg(test)]
 mod latency;
 #[cfg(test)]
 mod overlap;

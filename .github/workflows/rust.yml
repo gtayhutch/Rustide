@@ -73,4 +73,5 @@ jobs:
           cargo test --locked --offline --release --test search -- --exact --nocapture --test-threads=1 four_mib_search_fixture navigation_alongside_checkpoints four_dirty_tabs_at_idle
           cargo test --locked --offline --release --lib navigation_during_active_checkpoint -- --nocapture --test-threads=1
           cargo test --locked --offline --release --lib navigation_during_parallel_validation -- --nocapture --test-threads=1
+          cargo test --locked --offline --release --lib four_busy_tabs_ -- --nocapture --test-threads=1
           cargo test --locked --offline --release --test workloads -- --nocapture --test-threads=1

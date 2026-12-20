@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "support/envelopes.rs"]
+mod envelopes;
 mod support;
 use rustide_editor::agent::responses::{Decoder, framing};
 use rustide_editor::agent::{
@@ -426,6 +428,49 @@ fn feed(s: &mut Session, id: ReviewId, turn: TurnId, mut bytes: &[u8]) -> Result
         assert!(s.review_panel(id).unwrap().diff.is_none());
     }
     Ok(())
+}
+
+#[test]
+fn json_response_reaches_a_focused_card_only_after_eof() {
+    let dir = fixture();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        open(s);
+        let host = Host::default();
+        let mut plan = s.plan().unwrap();
+        let task = plan.create("Review", "Wait for database").unwrap();
+        s.save_plan(&mut plan).unwrap();
+        let focus = plan.focus_card(task).unwrap();
+        let opts = options(&host).framed(rustide_editor::agent::responses::JsonDecoder::default());
+        let id = s
+            .prepare_card_response(&plan, focus, &current(s), opts)
+            .unwrap()
+            .confirm(s, Some(&plan))
+            .unwrap();
+        let turn = host.log.lock().unwrap().sent[0].0;
+        for chunk in envelopes::wire(&envelopes::records()).as_bytes().chunks(3) {
+            feed(s, id, turn, chunk).unwrap();
+        }
+        let Event::Reviewing(proposal) = s.receive_response_bytes(id, turn, None).unwrap() else {
+            panic!()
+        };
+        let panel = s.review_panel(id).unwrap();
+        assert_eq!(panel.task, Some(task));
+        assert_eq!(panel.diff.as_ref().unwrap().after(), "service_healthy");
+        assert!(s.accept_review(&current(s), id, proposal).is_err());
+        s.focus_review(panel.focus_target()).unwrap();
+        s.accept_review(&current(s), id, proposal).unwrap();
+        assert!(s.undo(id.document).unwrap());
+        assert_eq!(s.file(id.document).unwrap().document().text(), TEXT);
+        s.save_plan(&mut plan).unwrap();
+        assert_eq!(
+            plan.task(task).unwrap().attempts()[0].outcome(),
+            Outcome::Accepted
+        );
+        assert_eq!(host.log.lock().unwrap().closed, 1);
+        close(s);
+    });
+    worker.shutdown().unwrap();
 }
 
 #[test]
