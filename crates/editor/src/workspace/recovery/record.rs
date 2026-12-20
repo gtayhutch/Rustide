@@ -51,6 +51,17 @@ fn decode_path(_: &[u8]) -> Option<PathBuf> {
     None
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn unix_path_bytes_round_trip_even_when_a_volume_rejects_the_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = b"/project/draft-\xff";
+    let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+    assert_eq!(encode_path(path), bytes);
+    assert_eq!(decode_path(bytes).unwrap().as_os_str(), path.as_os_str());
+    assert!(decode_path(b"/project/\0").is_none());
+}
+
 pub(super) fn encode(file: &FileBuffer, generation: u64) -> Result<Vec<u8>, FileError> {
     let saved = file.document.saved.text();
     let local = file.document.text();

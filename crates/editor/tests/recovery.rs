@@ -394,12 +394,25 @@ fn interrupted_save_does_not_publish_a_checkpoint_or_replay_a_write() {
 
 #[cfg(unix)]
 #[test]
-fn private_directory_and_native_non_utf8_names() {
+fn private_directory_and_native_filename_support() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     let dir = Fixture::new();
-    let path = dir.0.join(std::ffi::OsStr::from_bytes(b"draft-\xff"));
-    fs::write(&path, b"").unwrap();
+    let raw = dir.0.join(std::ffi::OsStr::from_bytes(b"draft-\xff"));
+    let path = match fs::write(&raw, b"") {
+        Ok(()) => raw,
+        // Darwin EILSEQ. The volume rejected this spelling before Open.
+        // Keep the full checkpoint, restore and permissions test on this host.
+        #[cfg(target_os = "macos")]
+        Err(e) if e.raw_os_error() == Some(92) => {
+            assert!(FileBuffer::open(&raw).is_err());
+            assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
+            let unicode = dir.path();
+            fs::write(&unicode, b"").unwrap();
+            unicode
+        }
+        Err(e) => panic!("Creating the native filename fixture failed. {e}"),
+    };
     let mut file = FileBuffer::open(&path).unwrap();
     let mut journal = RecoveryJournal::create(dir.journal()).unwrap();
     file.replace(0..0, "draft").unwrap();
@@ -407,6 +420,7 @@ fn private_directory_and_native_non_utf8_names() {
     drop(journal);
     let mut journal = RecoveryJournal::open(dir.journal()).unwrap();
     let preview = journal.inspect(0).unwrap().unwrap();
+    assert_eq!(preview.original_path().as_os_str(), path.as_os_str());
     assert_eq!(
         journal.restore(&preview, &path).unwrap().document().text(),
         "draft"
