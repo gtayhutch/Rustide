@@ -1,0 +1,7 @@
+bitflags v2.13.2 | MIT OR Apache-2.0 | std
+dispatch2 v0.3.1 | Zlib OR Apache-2.0 OR MIT | alloc,std
+objc2 v0.6.5 | MIT | alloc,std
+objc2-app-kit v0.3.2 | Zlib OR Apache-2.0 OR MIT | NSApplication,NSEvent,NSGraphicsContext,NSResponder,NSRunningApplication,NSScrollView,NSText,NSTextInputClient,NSTextView,NSView,NSViewController,NSWindow,alloc,bitflags,std
+objc2-core-foundation v0.3.2 | Zlib OR Apache-2.0 OR MIT | CFArray,CFAttributedString,CFCGTypes,CFCalendar,CFCharacterSet,CFData,CFDate,CFDictionary,CFError,CFFileSecurity,CFLocale,CFMachPort,CFMessagePort,CFRunLoop,CFSet,CFStream,CFURL,bitflags,objc2
+objc2-encode v4.1.0 | MIT | alloc,std
+objc2-foundation v0.3.2 | MIT | NSArray,NSAttributedString,NSBundle,NSCoder,NSData,NSDate,NSDictionary,NSError,NSException,NSExtensionContext,NSExtensionRequestHandling,NSGeometry,NSNotification,NSObjCRuntime,NSObject,NSOrthography,NSRange,NSSet,NSString,NSTextCheckingResult,NSURL,NSUndoManager,NSUserActivity,NSValue,alloc,bitflags,objc2-core-foundation,std

@@ -4,6 +4,7 @@
 //! exercises no graphics driver, native event loop or real provider.
 
 mod fixture;
+mod native;
 
 use fixture::{CANCEL_AT, document, edges, files, messages, updates};
 use rustide_editor::Document;
@@ -16,7 +17,19 @@ fn main() {
 
     // A desktop view should keep this edit undoable while its side panel
     // grows. The reference replay skips the events a cancelled run must drop.
-    editor.replace(1..5, "X").unwrap();
+    // A native control selects the compass with two UTF-16 code units.
+    let replacement = [u16::from(b'X')];
+    let edit = native::prepare(
+        editor.snapshot(),
+        0.."a🧭b\r\n".len(),
+        1,
+        2,
+        replacement.len(),
+        |index| replacement.get(index).copied(),
+    )
+    .unwrap();
+    edit.apply(&mut editor).unwrap();
+    assert!(editor.text().starts_with("aXb\r\n"));
     let edited = editor.snapshot();
     let mut accepted = 0;
     let mut late = 0;

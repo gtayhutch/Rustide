@@ -1,0 +1,111 @@
+name: Desktop inventory
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/desktop-inventory.yml
+      - prototypes/appkit/**
+      - prototypes/gpui/Cargo.toml
+      - prototypes/gpui/Cargo.lock
+      - prototypes/iced/Cargo.toml
+      - prototypes/iced/Cargo.lock
+
+permissions:
+  contents: read
+
+jobs:
+  macos-inventory:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Record the native host and SDK
+        shell: bash
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --show-sdk-version
+          for tool in metal metallib; do
+            xcrun --find "$tool" || echo "$tool unavailable"
+          done
+          rustc -vV
+          cargo -V
+          test "$(uname -m)" = arm64
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+      - name: Inspect locked dependencies without compiling them
+        shell: bash
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/desktop-inventory"
+          python3 - <<'PY'
+          import json
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          target = "aarch64-apple-darwin"
+
+          def inventory(manifest, *features):
+              # Metadata alone can overcount optional or inactive packages. Check the
+              # actual build edges before reporting executable compiler inputs.
+              args = ["--manifest-path", str(manifest), "--locked", *features]
+              data = json.loads(subprocess.check_output([
+                  "cargo", "metadata", *args, "--format-version", "1",
+              ]))
+              tree = subprocess.check_output([
+                  "cargo", "tree", *args, "--offline", "--target", target, "--edges", "normal,build",
+                  "--prefix", "none", "--format", "{p}|{f}",
+              ], text=True).splitlines()
+              packages = {}
+              for pkg in data["packages"]:
+                  if pkg["id"] == data["resolve"]["root"]:
+                      root = pkg["name"]
+                  key = (pkg["name"], "v" + pkg["version"])
+                  if key in packages:
+                      raise SystemExit(f"Ambiguous package source for {key}")
+                  packages[key] = pkg
+              if not tree or tree[0].split()[0] != root:
+                  raise SystemExit("Expected a single probe root")
+              scripts, macros, active, rows = set(), set(), set(), set()
+              for entry in tree[1:]:
+                  package, flags = entry.removesuffix(" (*)").split("|", 1)
+                  key = tuple(package.split()[:2])
+                  pkg = packages[key]
+                  active.add(key)
+                  kinds = {kind for item in pkg["targets"] for kind in item["kind"]}
+                  if "custom-build" in kinds:
+                      scripts.add(key)
+                  if "proc-macro" in kinds:
+                      macros.add(key)
+                  rows.add(f"{' '.join(key)} | {pkg['license']} | {flags}".rstrip())
+              if not active:
+                  raise SystemExit("Empty target graph")
+              print(root, *features, "packages", len(active),
+                    "build scripts", len(scripts), "proc macros", len(macros))
+              print("Build scripts", sorted(scripts))
+              print("Procedural macros", sorted(macros))
+              return sorted(rows), scripts, macros
+
+          profile = Path("prototypes/appkit")
+          with tempfile.TemporaryDirectory() as temp:
+              probe = Path(temp)
+              shutil.copyfile(profile / "Cargo.toml.in", probe / "Cargo.toml")
+              shutil.copyfile(profile / "Cargo.lock", probe / "Cargo.lock")
+              (probe / "src").mkdir()
+              (probe / "src/lib.rs").write_text("#![forbid(unsafe_code)]\n")
+              rows, scripts, macros = inventory(probe / "Cargo.toml")
+              print(*rows, sep="\n")
+              if scripts != {("objc2", "v0.6.5")} or macros:
+                  raise SystemExit("Review new executable compiler inputs")
+              if rows != (profile / "inventory.txt").read_text().splitlines():
+                  raise SystemExit("Review the changed AppKit dependency profile")
+
+          # Historical comparison only. Never run a toolkit build in this job.
+          inventory(Path("prototypes/iced/Cargo.toml"))
+          inventory(Path("prototypes/gpui/Cargo.toml"))
+          inventory(Path("prototypes/gpui/Cargo.toml"), "--features", "gpui_platform/font-kit")
+          PY
