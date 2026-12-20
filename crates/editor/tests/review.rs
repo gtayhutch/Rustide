@@ -5,6 +5,10 @@ mod support;
 
 use rustide_editor::DocumentId;
 use rustide_editor::agent::{Call, Failure, Limits, Part, Scripted, State};
+use rustide_editor::workspace::controls::{
+    Action, CommandItem, Disabled, InputContext, Invocation, Key, Menu, PaletteEvent, PaletteKey,
+    Platform, Shortcut,
+};
 use rustide_editor::workspace::{
     CheckpointState, CloseChoice, Command, CommandResult, FileError, ReviewError, ReviewId,
     ReviewPanel, Session, ViewState,
@@ -46,6 +50,224 @@ fn finish(s: &mut Session, review: ReviewId) -> ReviewPanel {
         s.advance_review(review).unwrap();
     }
     panic!("unexpected provider activity")
+}
+
+fn review_item(s: &Session, action: Action) -> CommandItem {
+    s.controls(Platform::Windows)
+        .unwrap()
+        .menu(Menu::Review)
+        .find(|row| row.action() == action)
+        .unwrap()
+        .clone()
+}
+
+fn focus(s: &mut Session, review: ReviewId) {
+    s.focus_review(s.review_panel(review).unwrap().focus_target())
+        .unwrap();
+}
+
+#[test]
+fn decisions_require_fresh_focus_and_a_separate_confirmation() {
+    let dir = Fixture::new();
+    fs::write(dir.project.join("other"), "other").unwrap();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        let id = s.open_tab("file").unwrap();
+        let review = propose(s, id, "new");
+        let streaming = s.review_panel(review).unwrap().focus_target();
+        let panel = finish(s, review);
+        let proposal = panel.diff.as_ref().unwrap().id();
+        assert!(s.focus_review(streaming).is_err());
+        assert!(
+            s.accept_review(&s.tab(id).unwrap(), review, proposal)
+                .is_err()
+        );
+        let disabled = review_item(s, Action::AcceptProposal);
+        assert_eq!(disabled.disabled(), Some(Disabled::FocusReview));
+        s.focus_review(panel.focus_target()).unwrap();
+        assert!(s.invoke(&disabled).is_err());
+        let prompt = |s: &mut Session| {
+            let row = review_item(s, Action::AcceptProposal);
+            let Invocation::Approval(p) = s.invoke(&row).unwrap() else {
+                panic!()
+            };
+            assert!(s.invoke(&row).is_err());
+            assert_eq!(p.review(), review);
+            assert_eq!(p.proposal(), proposal);
+            assert_eq!(s.file(id).unwrap().document().text(), "base");
+            p
+        };
+        let stale = prompt(s);
+        s.leave_review();
+        focus(s, review);
+        assert!(stale.confirm(s).is_err());
+        let stale = prompt(s);
+        let other = s.open_tab("other").unwrap();
+        s.select_tab(id).unwrap();
+        focus(s, review);
+        assert!(stale.confirm(s).is_err());
+        let stale = prompt(s);
+        let latest = prompt(s);
+        assert!(stale.confirm(s).is_err());
+        latest.confirm(s).unwrap();
+        assert_eq!(s.file(id).unwrap().document().text(), "newbase");
+        assert_eq!(s.file(other).unwrap().document().text(), "other");
+        assert!(s.undo(id).unwrap());
+        for tab in [id, other] {
+            s.close(s.request_close(tab).unwrap(), CloseChoice::Discard)
+                .unwrap();
+        }
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(dir.project.join("file")).unwrap(), b"base");
+}
+
+#[test]
+fn review_navigation_tracks_aligned_changes_without_moving_the_editor() {
+    let dir = Fixture::new();
+    fs::write(dir.project.join("file"), "same\nold\nmore\nkeep\nend\n").unwrap();
+    let mut worker = dir.worker();
+    let panel = run(&worker, |s| {
+        let id = s.open_tab("file").unwrap();
+        let _ = s.dispatch(&s.tab(id).unwrap(), Command::SelectAll).unwrap();
+        let review = propose(s, id, "same\nnew\nkeep\nadded\nend\n");
+        finish(s, review);
+        let controls = s.controls(Platform::Mac).unwrap();
+        let show = controls
+            .shortcut(
+                Shortcut::new(Key::Letter('r')).cmd().shift(),
+                InputContext::Editor,
+            )
+            .unwrap();
+        let Invocation::Review(panel) = s.invoke(show).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            review_item(s, Action::NextChange).disabled(),
+            Some(Disabled::FocusReview)
+        );
+        panel
+    });
+    let review = panel.id;
+    let proposal = panel.diff.as_ref().unwrap().id();
+    let target = panel.focus_target();
+    run(&worker, move |s| {
+        let id = review.document;
+        let view = s.tab(id).unwrap().view();
+        s.focus_review(target).unwrap();
+        let controls = s.controls(Platform::Mac).unwrap();
+        let accept = controls
+            .shortcut(Shortcut::new(Key::Enter).cmd(), InputContext::Review)
+            .unwrap();
+        let Invocation::Approval(stale) = s.invoke(accept).unwrap() else {
+            panic!()
+        };
+        for (next, position, rows, wrapped) in [
+            (false, 2, 4..5, false),
+            (true, 1, 1..3, true),
+            (true, 2, 4..5, false),
+            (false, 1, 1..3, false),
+            (false, 2, 4..5, true),
+        ] {
+            let controls = s.controls(Platform::Mac).unwrap();
+            let key = Shortcut::new(Key::F7);
+            let nav = controls
+                .shortcut(
+                    if next { key } else { key.shift() },
+                    InputContext::ReviewRepeat,
+                )
+                .unwrap();
+            let Invocation::Change(change) = s.invoke(nav).unwrap() else {
+                panic!()
+            };
+            assert_eq!((change.review, change.proposal), (review, proposal));
+            assert_eq!(
+                (change.position, change.total, change.rows, change.wrapped),
+                (position, 2, rows, wrapped)
+            );
+            assert_eq!(s.tab(id).unwrap().view(), view);
+            assert!(s.invoke(nav).is_err());
+        }
+        assert!(stale.confirm(s).is_err());
+        assert!(!s.tab(id).unwrap().is_dirty());
+        let mut palette = s.controls(Platform::Linux).unwrap().palette();
+        palette.set_filter("review accept").unwrap();
+        let PaletteEvent::Chosen(row) = palette.handle(PaletteKey::Enter) else {
+            panic!()
+        };
+        let Invocation::Approval(prompt) = s.invoke(&row).unwrap() else {
+            panic!()
+        };
+        assert!(!s.tab(id).unwrap().is_dirty());
+        prompt.confirm(s).unwrap();
+        assert_eq!(
+            s.file(id).unwrap().document().text(),
+            "same\nnew\nkeep\nadded\nend\n"
+        );
+        assert!(s.undo(id).unwrap());
+        s.close(s.request_close(id).unwrap(), CloseChoice::Discard)
+            .unwrap();
+    });
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn streaming_controls_never_transfer_to_a_ready_proposal_or_later_attempt() {
+    let dir = Fixture::new();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        let id = s.open_tab("file").unwrap();
+        let first = propose(s, id, "draft");
+        focus(s, first);
+        let stop = review_item(s, Action::CancelReview);
+        assert_eq!(stop.disabled(), None);
+        for action in [
+            Action::NextChange,
+            Action::AcceptProposal,
+            Action::RejectProposal,
+        ] {
+            assert!(matches!(
+                s.invoke(&review_item(s, action)),
+                Ok(Invocation::Disabled(Disabled::NoProposal))
+            ));
+        }
+        finish(s, first);
+        assert!(s.invoke(&stop).is_err());
+        assert_eq!(
+            review_item(s, Action::AcceptProposal).disabled(),
+            Some(Disabled::FocusReview)
+        );
+        focus(s, first);
+        let Invocation::Approval(prompt) =
+            s.invoke(&review_item(s, Action::AcceptProposal)).unwrap()
+        else {
+            panic!()
+        };
+        let reject = review_item(s, Action::RejectProposal);
+        let Invocation::Review(panel) = s.invoke(&reject).unwrap() else {
+            panic!()
+        };
+        assert_eq!(panel.state, State::Rejected);
+        assert_eq!(
+            review_item(s, Action::CancelReview).disabled(),
+            Some(Disabled::ReviewFinished)
+        );
+        let show = review_item(s, Action::ShowReview);
+        let second = propose(s, id, "another");
+        assert!(s.invoke(&show).is_err());
+        focus(s, second);
+        assert!(s.invoke(&reject).is_err());
+        assert!(prompt.confirm(s).is_err());
+        let Invocation::Review(panel) = s.invoke(&review_item(s, Action::CancelReview)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(panel.state, State::Cancelled);
+        assert_eq!(s.file(id).unwrap().document().undo_depth(), 0);
+        s.close(s.request_close(id).unwrap(), CloseChoice::Discard)
+            .unwrap();
+    });
+    worker.shutdown().unwrap();
 }
 
 #[test]
@@ -94,6 +316,7 @@ fn streaming_never_steals_focus_and_only_the_current_tab_can_accept_once() {
     });
     run(&worker, move |s| {
         let proposal = panel.diff.unwrap().id();
+        focus(s, review);
         let tab = s.tab(id).unwrap();
         let prior = s.file(id).unwrap().document().undo_depth();
         s.accept_review(&tab, review, proposal).unwrap();
@@ -182,6 +405,7 @@ fn clean_save_keeps_the_review_but_identical_bytes_at_a_new_identity_block_appro
         let proposal = finish(s, review).diff.unwrap().id();
         s.save(id).unwrap();
         assert_eq!(s.review_panel(review).unwrap().state, State::Reviewing);
+        focus(s, review);
         (review, proposal)
     });
     let path = dir.project.join("file");
@@ -234,6 +458,7 @@ fn moving_the_caret_does_not_redirect_a_selected_edit() {
             s.accept_review(&stale, review, proposal),
             Err(ReviewError::File(FileError::StaleView))
         ));
+        focus(s, review);
         s.accept_review(&s.tab(id).unwrap(), review, proposal)
             .unwrap();
         assert_eq!(s.file(id).unwrap().document().text(), "bXe");
@@ -308,6 +533,7 @@ fn deletion_empty_insertion_and_large_diff_are_lossless() {
         s.reject_review(review, large.id()).unwrap();
         let review = propose(s, id, "");
         let deleted = finish(s, review).diff.unwrap();
+        focus(s, review);
         s.accept_review(&s.tab(id).unwrap(), review, deleted.id())
             .unwrap();
         assert_eq!(s.file(id).unwrap().document().text(), "");
@@ -411,8 +637,15 @@ fn edit_undo_save_as_and_reopen_cannot_revive_a_review() {
         let id = s.open_tab("file").unwrap();
         let first = propose(s, id, "draft");
         let old = finish(s, first).diff.unwrap().id();
+        focus(s, first);
+        let Invocation::Approval(prompt) =
+            s.invoke(&review_item(s, Action::AcceptProposal)).unwrap()
+        else {
+            panic!()
+        };
         s.replace(id, 0..1, "B").unwrap();
         assert!(s.undo(id).unwrap());
+        assert!(prompt.confirm(s).is_err());
         assert_eq!(s.file(id).unwrap().document().text(), "base");
         let panel = s.review_panel(first).unwrap();
         assert_eq!(panel.state, State::Failed(Failure::StaleDocument));
@@ -461,14 +694,21 @@ fn disk_conflicts_before_preview_and_before_approval_retain_all_versions() {
                 }
                 None
             } else {
-                Some(finish(s, review).diff.unwrap().id())
+                finish(s, review);
+                focus(s, review);
+                let Invocation::Approval(prompt) =
+                    s.invoke(&review_item(s, Action::AcceptProposal)).unwrap()
+                else {
+                    panic!()
+                };
+                Some(prompt)
             };
             (id, review, proposal)
         });
         fs::write(&path, "external").unwrap();
         run(&worker, move |s| {
             let result = match proposal {
-                Some(p) => s.accept_review(&s.tab(id).unwrap(), review, p),
+                Some(prompt) => prompt.confirm(s),
                 None => s.advance_review(review).map(drop),
             };
             let Err(ReviewError::File(FileError::Conflict(c))) = result else {
@@ -507,6 +747,7 @@ fn accepted_insertion_remaps_views_retires_pending_find_and_can_be_recovered() {
         let review = propose(s, id, "🧭");
         let diff = finish(s, review).diff.unwrap();
         assert_eq!(diff.before(), "");
+        focus(s, review);
         let stale_close = s.request_close(id).unwrap();
         s.accept_review(&s.tab(id).unwrap(), review, diff.id())
             .unwrap();

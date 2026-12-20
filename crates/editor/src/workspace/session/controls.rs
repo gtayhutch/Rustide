@@ -3,9 +3,13 @@
 //! number against a new menu or execute text entered in the filter.
 
 mod palette;
+mod review;
 mod shortcuts;
 
+use super::review::ReviewPanel;
 pub use palette::{MAX_FILTER_BYTES, Palette, PaletteError, PaletteEvent, PaletteKey};
+use review::ReviewContext;
+pub use review::{ApprovalPrompt, ChangeLocation, ReviewFocus};
 pub use shortcuts::{InputContext, Key, Platform, Shortcut};
 
 use super::search::Destination;
@@ -19,17 +23,19 @@ pub enum Menu {
     File,
     Edit,
     Find,
+    Review,
     View,
 }
 
 impl Menu {
-    pub const ALL: [Self; 4] = [Self::File, Self::Edit, Self::Find, Self::View];
+    pub const ALL: [Self; 5] = [Self::File, Self::Edit, Self::Find, Self::Review, Self::View];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::File => "File",
             Self::Edit => "Edit",
             Self::Find => "Find",
+            Self::Review => "Review",
             Self::View => "View",
         }
     }
@@ -49,6 +55,12 @@ pub enum Action {
     FindInFiles,
     NextResult,
     PreviousResult,
+    ShowReview,
+    NextChange,
+    PreviousChange,
+    AcceptProposal,
+    RejectProposal,
+    CancelReview,
     ShowPalette,
 }
 
@@ -70,12 +82,22 @@ const ACTIONS: &[(Menu, Action, &str)] = &[
         Action::PreviousResult,
         "Previous Workspace Result",
     ),
+    (Menu::Review, Action::ShowReview, "Show Agent Review"),
+    (Menu::Review, Action::NextChange, "Next Change"),
+    (Menu::Review, Action::PreviousChange, "Previous Change"),
+    (Menu::Review, Action::AcceptProposal, "Accept Proposal…"),
+    (Menu::Review, Action::RejectProposal, "Reject Proposal"),
+    (Menu::Review, Action::CancelReview, "Cancel Review"),
     (Menu::View, Action::ShowPalette, "Command Palette…"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Disabled {
     NoTab,
+    NoReview,
+    FocusReview,
+    NoProposal,
+    ReviewFinished,
     Clean,
     NoUndo,
     NoRedo,
@@ -90,6 +112,10 @@ impl Disabled {
     pub fn reason(self) -> &'static str {
         match self {
             Self::NoTab => "Open a document first.",
+            Self::NoReview => "Start a review in this tab first.",
+            Self::FocusReview => "Focus the current review first.",
+            Self::NoProposal => "Wait for a complete proposal.",
+            Self::ReviewFinished => "This review has finished.",
             Self::Clean => "All changes are saved.",
             Self::NoUndo => "There is nothing to undo.",
             Self::NoRedo => "There is nothing to redo.",
@@ -103,7 +129,12 @@ impl Disabled {
 }
 
 impl Action {
-    fn disabled(self, file: Option<&OpenFile>, has_results: bool) -> Option<Disabled> {
+    fn disabled(
+        self,
+        file: Option<&OpenFile>,
+        has_results: bool,
+        review: Option<ReviewContext>,
+    ) -> Option<Disabled> {
         match self {
             Self::ShowPalette | Self::FindInFiles => return None,
             Self::NextResult | Self::PreviousResult => {
@@ -116,6 +147,15 @@ impl Action {
         };
         let doc = file.file.document();
         match self {
+            Self::ShowReview
+            | Self::NextChange
+            | Self::PreviousChange
+            | Self::AcceptProposal
+            | Self::RejectProposal
+            | Self::CancelReview => match review {
+                Some(context) => context.disabled(self),
+                None => Some(Disabled::NoReview),
+            },
             Self::Save if doc.text().len() > MAX_FILE_BYTES => Some(Disabled::TooLargeToSave),
             Self::Save if !doc.is_dirty() => Some(Disabled::Clean),
             Self::Undo if doc.undo_depth() == 0 => Some(Disabled::NoUndo),
@@ -151,6 +191,7 @@ pub struct CommandItem {
 struct Context {
     epoch: Arc<()>,
     tab: Option<Tab>,
+    review: Option<ReviewContext>,
 }
 
 impl Context {
@@ -236,12 +277,16 @@ pub enum Invocation {
     FindInput(FindPrompt),
     WorkspaceInput(WorkspacePrompt),
     Palette(Palette),
+    Review(Box<ReviewPanel>),
+    Change(ChangeLocation),
+    Approval(ApprovalPrompt),
 }
 
 impl Session {
     fn control_context(&self) -> Result<Arc<Context>, FileError> {
         Ok(Arc::new(Context {
             epoch: self.command_epoch.clone(),
+            review: self.review_context()?,
             tab: self.active.map(|id| self.tab(id)).transpose()?,
         }))
     }
@@ -275,7 +320,7 @@ impl Session {
                 menu,
                 label,
                 platform,
-                disabled: action.disabled(file, has_results),
+                disabled: action.disabled(file, has_results, context.review),
                 context: context.clone(),
             })
             .collect();
@@ -285,6 +330,7 @@ impl Session {
     /// Revalidate the observed tab before issuing any editor command.
     pub fn invoke(&mut self, item: &CommandItem) -> Result<Invocation, FileError> {
         if item.action == Action::ShowPalette {
+            item.context.check(self)?;
             return Ok(Invocation::Palette(self.controls(item.platform)?.palette()));
         }
         if item.action == Action::FindInFiles {
@@ -310,7 +356,11 @@ impl Session {
             return Ok(Invocation::Disabled(Disabled::NoTab));
         };
         let i = self.command_target(tab)?;
-        if let Some(reason) = item.action.disabled(Some(&self.open[i]), false) {
+        let review = self.review_context()?;
+        if item.menu == Menu::Review && item.context.review != review {
+            return Err(FileError::StaleView);
+        }
+        if let Some(reason) = item.action.disabled(Some(&self.open[i]), false, review) {
             return Ok(Invocation::Disabled(reason));
         }
         let command = match item.action {
@@ -330,6 +380,14 @@ impl Session {
             Action::Redo => Command::Redo,
             Action::Save => Command::Save,
             Action::CloseTab => Command::CloseTab,
+            Action::ShowReview
+            | Action::NextChange
+            | Action::PreviousChange
+            | Action::AcceptProposal
+            | Action::RejectProposal
+            | Action::CancelReview => {
+                return self.invoke_review(item.action, review.ok_or(FileError::StaleView)?);
+            }
             Action::ShowPalette
             | Action::FindInFiles
             | Action::NextResult

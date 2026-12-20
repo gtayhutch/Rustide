@@ -134,6 +134,7 @@ pub struct Session {
     open: Vec<OpenFile>,
     active: Option<DocumentId>,
     command_epoch: Arc<()>,
+    review_focus: Option<controls::ReviewFocus>,
     pending_find: Option<Arc<()>>,
     search: Option<search::Worker>,
 }
@@ -148,6 +149,7 @@ impl Session {
             open: Vec::new(),
             active: None,
             command_epoch: Arc::new(()),
+            review_focus: None,
             pending_find: None,
             search: None,
         })

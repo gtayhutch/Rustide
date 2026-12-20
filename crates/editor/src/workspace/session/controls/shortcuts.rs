@@ -15,6 +15,9 @@ pub enum Key {
     F1,
     F3,
     F4,
+    F7,
+    Enter,
+    Backspace,
     Escape,
 }
 
@@ -71,6 +74,9 @@ impl fmt::Display for Shortcut {
             Key::F1 => f.write_str("F1"),
             Key::F3 => f.write_str("F3"),
             Key::F4 => f.write_str("F4"),
+            Key::F7 => f.write_str("F7"),
+            Key::Enter => f.write_str("Enter"),
+            Key::Backspace => f.write_str("Backspace"),
             Key::Escape => f.write_str("Esc"),
         }
     }
@@ -78,14 +84,15 @@ impl fmt::Display for Shortcut {
 
 impl Platform {
     pub(super) fn binding(self, action: Action) -> Shortcut {
-        let primary = |c| {
-            let key = Shortcut::new(Key::Letter(c));
+        let modified = |key| {
+            let key = Shortcut::new(key);
             if self == Self::Mac {
                 key.cmd()
             } else {
                 key.ctrl()
             }
         };
+        let primary = |c| modified(Key::Letter(c));
         match action {
             Action::Save => primary('S'),
             Action::CloseTab => primary('W'),
@@ -97,6 +104,12 @@ impl Platform {
             Action::FindInFiles => primary('F').shift(),
             Action::NextResult => Shortcut::new(Key::F4),
             Action::PreviousResult => Shortcut::new(Key::F4).shift(),
+            Action::ShowReview => primary('R').shift(),
+            Action::NextChange => Shortcut::new(Key::F7),
+            Action::PreviousChange => Shortcut::new(Key::F7).shift(),
+            Action::AcceptProposal => modified(Key::Enter),
+            Action::RejectProposal => modified(Key::Backspace).shift(),
+            Action::CancelReview => primary('K').shift(),
             Action::Next if self == Self::Mac => primary('G'),
             Action::Previous if self == Self::Mac => primary('G').shift(),
             Action::Next => Shortcut::new(Key::F3),
@@ -112,6 +125,8 @@ impl Platform {
 pub enum InputContext {
     Editor,
     EditorRepeat,
+    Review,
+    ReviewRepeat,
     TextInput,
     Composing,
     Modal,
@@ -119,14 +134,25 @@ pub enum InputContext {
 
 impl Controls {
     /// Disabled bindings remain discoverable. No match leaves the event for
-    /// the focused widget. Repeat is reserved for match navigation.
+    /// the focused widget. Repeat is reserved for navigation.
     pub fn shortcut(&self, key: Shortcut, context: InputContext) -> Option<&CommandItem> {
-        if !matches!(context, InputContext::Editor | InputContext::EditorRepeat) {
-            return None;
-        }
         self.items.iter().find(|item| {
-            (context == InputContext::Editor
-                || matches!(item.action, Action::Next | Action::Previous))
+            let allowed = match context {
+                InputContext::Editor => {
+                    item.menu != super::Menu::Review || item.action == Action::ShowReview
+                }
+                InputContext::EditorRepeat => {
+                    matches!(item.action, Action::Next | Action::Previous)
+                }
+                InputContext::Review => {
+                    item.menu == super::Menu::Review || item.action == Action::ShowPalette
+                }
+                InputContext::ReviewRepeat => {
+                    matches!(item.action, Action::NextChange | Action::PreviousChange)
+                }
+                InputContext::TextInput | InputContext::Modal | InputContext::Composing => false,
+            };
+            allowed
                 && (key == item.shortcut()
                     || (item.action == Action::ShowPalette && key == Shortcut::new(Key::F1)))
         })

@@ -378,6 +378,14 @@ impl Staged {
         if let Some(workspace) = workspace {
             workspace.validate_path(target)?;
         }
+        self.link_copy(target, text, anchor)
+    }
+
+    fn link_copy(self, target: &Path, text: &str, anchor: Anchor) -> Result<Anchor, FileError> {
+        // A same-inode rewrite can pass the identity and link-count checks
+        // while we establish the anchor and validate the destination.
+        self.verify(text)?;
+        let file = self.handle.as_ref().expect("staged file");
         check_copy_permissions(file)?;
         let named = Info::named_file(&self.path)?;
         if target.parent() != Some(self.parent.root())
@@ -523,6 +531,27 @@ mod tests {
         #[cfg(unix)]
         let dir = dir.canonicalize().unwrap();
         dir
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn save_as_refuses_a_same_size_rewrite_after_anchor_validation() {
+        let dir = fixture("copy-rewrite");
+        let target = dir.join("copy");
+        let staged = Staged::write(&target, "draft").unwrap();
+        staged.verify("draft").unwrap();
+        let anchor = Anchor::checked(&staged.path, staged.handle.as_ref().unwrap()).unwrap();
+        let path = staged.path.clone();
+        fs::write(&path, "other").unwrap();
+        let result = staged.link_copy(&target, "draft", anchor);
+        let published = target.exists();
+        if published {
+            fs::remove_file(&target).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+        assert!(matches!(result, Err(FileError::ChangedTemporaryFile)));
+        assert!(!published);
+        assert!(!path.exists());
     }
 
     #[test]

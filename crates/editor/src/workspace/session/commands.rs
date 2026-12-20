@@ -79,6 +79,11 @@ impl FindTask {
 
 impl Session {
     pub(super) fn invalidate_commands(&mut self) {
+        self.review_focus = None;
+        self.refresh_commands();
+    }
+
+    pub(super) fn refresh_commands(&mut self) {
         self.command_epoch = Arc::new(());
         self.pending_find = None;
     }

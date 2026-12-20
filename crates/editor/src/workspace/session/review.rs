@@ -21,6 +21,7 @@ pub struct ReviewId {
 
 /// A bounded snapshot for the host. Treat display text and diff as private.
 pub struct ReviewPanel {
+    pub(super) observed: Tab,
     pub id: ReviewId,
     pub state: State,
     pub turns: usize,
@@ -136,6 +137,7 @@ impl Session {
     pub fn review_panel(&self, id: ReviewId) -> Result<ReviewPanel, ReviewError> {
         let run = self.open[self.index(id.document)?].run(id)?;
         Ok(ReviewPanel {
+            observed: self.tab(id.document)?,
             id,
             state: run.state(),
             turns: run.turns(),
@@ -180,7 +182,7 @@ impl Session {
         Ok(self.review_mut(id)?.reject(proposal)?)
     }
 
-    /// Approval must name the active tab, current run and exact proposal.
+    /// Explicit host approval must name the focused tab, run and exact proposal.
     /// Selection changes cannot redirect the captured edit. Save separately.
     pub fn accept_review(
         &mut self,
@@ -192,8 +194,12 @@ impl Session {
             return Err(ReviewError::Stale);
         }
         let i = self.command_target(tab)?;
+        self.open[i].run(id)?.reviewed(proposal)?;
+        if !self.review_is_focused(id, Some(proposal)) {
+            return Err(ReviewError::Stale);
+        }
+        self.invalidate_commands();
         let item = &mut self.open[i];
-        item.run(id)?.reviewed(proposal)?;
         item.check_review_disk()?;
         let run = item.review.as_mut().ok_or(ReviewError::Stale)?;
         run.accept(proposal, &mut item.file.document)?;

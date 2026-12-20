@@ -104,9 +104,22 @@ fn shortcut_hints_match_their_platform_and_protect_composition_and_dialogs() {
                     let action = item.action();
                     assert!(seen.insert(action));
                     assert!(bindings.insert(key));
+                    let review = group == Menu::Review;
                     assert_eq!(
-                        model.shortcut(key, InputContext::Editor).unwrap().action(),
-                        action
+                        model
+                            .shortcut(key, InputContext::Editor)
+                            .map(|i| i.action()),
+                        (!review || action == Action::ShowReview).then_some(action)
+                    );
+                    assert_eq!(
+                        model
+                            .shortcut(key, InputContext::Review)
+                            .map(|i| i.action()),
+                        (review || action == Action::ShowPalette).then_some(action)
+                    );
+                    assert_eq!(
+                        model.shortcut(key, InputContext::ReviewRepeat).is_some(),
+                        matches!(action, Action::NextChange | Action::PreviousChange)
                     );
                     assert_eq!(
                         model.shortcut(key, InputContext::EditorRepeat).is_some(),
@@ -122,6 +135,7 @@ fn shortcut_hints_match_their_platform_and_protect_composition_and_dialogs() {
                     let mut alt = key;
                     alt.alt = true;
                     assert!(model.shortcut(alt, InputContext::Editor).is_none());
+                    assert!(model.shortcut(alt, InputContext::Review).is_none());
                     let expected = match action {
                         Action::Save => save,
                         Action::Redo => redo,
@@ -132,12 +146,24 @@ fn shortcut_hints_match_their_platform_and_protect_composition_and_dialogs() {
                         Action::FindInFiles => "Ctrl+Shift+F",
                         Action::NextResult => "F4",
                         Action::PreviousResult => "Shift+F4",
+                        Action::ShowReview if platform == Platform::Mac => "Cmd+Shift+R",
+                        Action::ShowReview => "Ctrl+Shift+R",
+                        Action::NextChange => "F7",
+                        Action::PreviousChange => "Shift+F7",
+                        Action::AcceptProposal if platform == Platform::Mac => "Cmd+Enter",
+                        Action::AcceptProposal => "Ctrl+Enter",
+                        Action::RejectProposal if platform == Platform::Mac => {
+                            "Cmd+Shift+Backspace"
+                        }
+                        Action::RejectProposal => "Ctrl+Shift+Backspace",
+                        Action::CancelReview if platform == Platform::Mac => "Cmd+Shift+K",
+                        Action::CancelReview => "Ctrl+Shift+K",
                         _ => continue,
                     };
                     assert_eq!(key.to_string(), expected);
                 }
             }
-            assert_eq!(seen.len(), 13);
+            assert_eq!(seen.len(), 19);
             assert!(
                 model
                     .shortcut(Shortcut::new(Key::Letter('s')), InputContext::Editor)
@@ -171,7 +197,7 @@ fn palette_navigation_skips_disabled_actions_and_never_accepts_an_old_choice() {
         let Invocation::Palette(mut empty) = s.invoke(show).unwrap() else {
             panic!()
         };
-        assert_eq!(empty.rows().len(), 12);
+        assert_eq!(empty.rows().len(), 18);
         for row in empty.rows() {
             let reason = match row.action() {
                 Action::FindInFiles => None,
