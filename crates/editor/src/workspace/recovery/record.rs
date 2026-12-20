@@ -1,5 +1,7 @@
 //! Version 1. Lengths are byte counts. The checksum detects accidental damage.
 //! No path from a checkpoint is ever passed to filesystem operations.
+#[cfg(test)]
+use super::probe::{Checkpoint, mark};
 use super::{FileBuffer, FileError, InvalidJournal, MAX_FILE_BYTES, validate};
 use std::path::{Path, PathBuf};
 
@@ -63,6 +65,8 @@ fn unix_path_bytes_round_trip_even_when_a_volume_rejects_the_name() {
 }
 
 pub(super) fn encode(file: &FileBuffer, generation: u64) -> Result<Vec<u8>, FileError> {
+    #[cfg(test)]
+    mark(Checkpoint::Encoding);
     let saved = file.document.saved.text();
     let local = file.document.text();
     validate(saved)?;
@@ -83,7 +87,11 @@ pub(super) fn encode(file: &FileBuffer, generation: u64) -> Result<Vec<u8>, File
     #[cfg(test)]
     super::probe::reach(super::probe::Phase::Encode(generation));
     bytes.extend_from_slice(local.as_bytes());
+    #[cfg(test)]
+    mark(Checkpoint::Payload);
     bytes.extend_from_slice(&crc32(&bytes).to_le_bytes());
+    #[cfg(test)]
+    mark(Checkpoint::Encoded);
     Ok(bytes)
 }
 
@@ -122,6 +130,8 @@ pub(super) fn decode<'a, T>(bytes: &'a [u8], retain: impl Fn(&'a str) -> T) -> O
     {
         return None;
     }
+    #[cfg(test)]
+    mark(Checkpoint::Verified);
     let path = decode_path(&data[..path_len])?;
     let (saved, local) = data[path_len..].split_at(saved_len);
     if !path.is_absolute() || path.file_name().is_none() || saved == local {
@@ -129,6 +139,8 @@ pub(super) fn decode<'a, T>(bytes: &'a [u8], retain: impl Fn(&'a str) -> T) -> O
     }
     let saved = text(saved)?;
     let local = text(local)?;
+    #[cfg(test)]
+    mark(Checkpoint::Decoded);
     Some(Record {
         generation,
         id,

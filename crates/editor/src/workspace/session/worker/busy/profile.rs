@@ -1,6 +1,8 @@
 //! Separate waiting for a due checkpoint from successful navigation work.
 use super::*;
-use crate::workspace::recovery::probe::{consumed, profile_navigation};
+use crate::workspace::recovery::probe::{
+    begin_checkpoint, checkpoint_times, consumed, profile_navigation,
+};
 
 #[test]
 fn four_busy_tabs_navigation_profile() {
@@ -24,6 +26,7 @@ fn measure(sample: usize) {
         .submit(move |s| {
             let (ids, results, ticket) = prime(s);
             arm(Phase::Validate(1), event, wait);
+            begin_checkpoint();
             (ids, results, ticket, expire(s))
         })
         .unwrap()
@@ -43,23 +46,50 @@ fn measure(sample: usize) {
             assert_eq!(identity, (after.file_id(), after.document().revision()));
             assert_eq!(consumed(), Some(MAX_FILE_BYTES));
             assert!(s.tab(id).unwrap().is_dirty());
-            (hit, stages)
+            (hit, stages, checkpoint_times())
         })
         .unwrap();
     resume.try_send(()).unwrap();
     let resumed = events.recv_timeout(TIMEOUT).unwrap();
     let synced = events.recv_timeout(TIMEOUT).unwrap();
-    let (hit, [opened, read, validated, compared, resolved]) = reply.recv_timeout(TIMEOUT).unwrap();
+    let (hit, [opened, read, validated, compared, resolved], checkpoints) =
+        reply.recv_timeout(TIMEOUT).unwrap();
     let observed = Instant::now();
+    let [
+        first_read,
+        first_crc,
+        first_valid,
+        second_read,
+        second_header,
+        second_crc,
+        second_valid,
+        encoding,
+        payload,
+        encoded,
+        writing,
+        syncing,
+    ] = checkpoints;
     assert!(hit.protected);
     assert_eq!(hit.range, MAX_FILE_BYTES - NEEDLE.len()..MAX_FILE_BYTES);
     assert!(ticket.try_take().unwrap().is_none());
     assert!(
         [
             due,
+            first_read,
             paused,
             submitted,
             resumed,
+            first_crc,
+            first_valid,
+            second_read,
+            second_header,
+            second_crc,
+            second_valid,
+            encoding,
+            payload,
+            encoded,
+            writing,
+            syncing,
             synced,
             hit.received,
             hit.start,
@@ -77,6 +107,28 @@ fn measure(sample: usize) {
     worker.shutdown().unwrap();
     verify_restart(&project, &home, "3", None);
     fs::remove_dir_all(root).unwrap();
+    // Split the wait at submission. The first bank has already been read.
+    eprintln!(
+        "bank_profile sample={sample} setup_us={} read1_us={} pause_us={} resume_us={} crc1_us={} validate1_us={} prepare2_us={} read2_us={} crc2_us={} validate2_us={} select_us={} payload_us={} crc3_us={} prepare_write_us={} write_us={} sync_all_us={} dispatch_us={} wait_us={}",
+        (first_read - due).as_micros(),
+        (paused - first_read).as_micros(),
+        (submitted - paused).as_micros(),
+        (resumed - submitted).as_micros(),
+        (first_crc - resumed).as_micros(),
+        (first_valid - first_crc).as_micros(),
+        (second_read - first_valid).as_micros(),
+        (second_header - second_read).as_micros(),
+        (second_crc - second_header).as_micros(),
+        (second_valid - second_crc).as_micros(),
+        (encoding - second_valid).as_micros(),
+        (payload - encoding).as_micros(),
+        (encoded - payload).as_micros(),
+        (writing - encoded).as_micros(),
+        (syncing - writing).as_micros(),
+        (synced - syncing).as_micros(),
+        (hit.start - synced).as_micros(),
+        (hit.start - submitted).as_micros(),
+    );
     eprintln!(
         "nav_profile sample={sample} sync_us={} wait_us={} open_us={} read_us={} verify_us={} compare_us={} resolve_us={} commit_us={} navigation_us={} round_trip_us={} all_us={}",
         (synced - due).as_micros(),

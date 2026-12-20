@@ -1,5 +1,10 @@
 //! Exercise the host contract using decoded HTTP/2 payloads. This fixture
 //! has no wire parser, sockets, credentials or transport dependencies.
+#[path = "h2/driver.rs"]
+mod driver;
+#[path = "h2/isolation.rs"]
+mod isolation;
+
 use super::*;
 use http::{Body, End, Flow};
 use rustide_editor::agent::responses::transport::{CHUNK_BYTES, IDLE_LIMIT, QUEUE_CAPACITY};

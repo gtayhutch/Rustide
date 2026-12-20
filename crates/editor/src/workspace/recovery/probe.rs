@@ -12,6 +12,58 @@ thread_local! {
     static PROJECT: RefCell<Option<ProjectRead>> = const { RefCell::new(None) };
     static CONSUMED: Cell<Option<usize>> = const { Cell::new(None) };
     static NAVIGATION: RefCell<Option<Vec<(Stage, Instant)>>> = const { RefCell::new(None) };
+    static CHECKPOINT: RefCell<Option<Vec<Instant>>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Checkpoint {
+    Reading,
+    Verified,
+    Decoded,
+    SecondHeader,
+    Encoding,
+    Payload,
+    Encoded,
+    Writing,
+    Syncing,
+}
+
+use Checkpoint::*;
+// The first header and the end of sync already have rendezvous timestamps.
+const STEPS: [Checkpoint; 12] = [
+    Reading,
+    Verified,
+    Decoded,
+    Reading,
+    SecondHeader,
+    Verified,
+    Decoded,
+    Encoding,
+    Payload,
+    Encoded,
+    Writing,
+    Syncing,
+];
+
+pub(in crate::workspace) fn begin_checkpoint() {
+    assert!(
+        CHECKPOINT
+            .replace(Some(Vec::with_capacity(STEPS.len())))
+            .is_none()
+    );
+}
+
+pub(super) fn mark(point: Checkpoint) {
+    CHECKPOINT.with_borrow_mut(|trace| {
+        if let Some(times) = trace {
+            assert_eq!(STEPS[times.len()], point);
+            times.push(Instant::now());
+        }
+    });
+}
+
+pub(in crate::workspace) fn checkpoint_times() -> [Instant; STEPS.len()] {
+    CHECKPOINT.take().unwrap().try_into().unwrap()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +222,7 @@ pub(in crate::workspace) fn slow_second_read(delayed: SyncSender<(Instant, Insta
 }
 
 pub(super) fn before_read() {
+    mark(Reading);
     ARMED.with_borrow(|armed| {
         if let Some(probe) = armed
             && probe.seen == 1
@@ -196,6 +249,9 @@ pub(super) fn validated() {
 }
 
 pub(super) fn reach(phase: Phase) {
+    if phase == Phase::Validate(2) {
+        mark(SecondHeader);
+    }
     ARMED.with_borrow_mut(|armed| {
         if let Some(probe) = armed {
             probe.reach(phase);
@@ -217,6 +273,7 @@ pub(super) fn begin_write<'a>(
         tail = &bytes[4096..];
     }
     probe.reach(Phase::Write);
+    mark(Writing);
     Ok((tail, Some(probe)))
 }
 

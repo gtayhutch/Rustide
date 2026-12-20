@@ -512,6 +512,8 @@ fn write_synced(file: &mut File, bytes: &[u8]) -> Result<(), FileError> {
     let (bytes, probe) = probe::begin_write(file, bytes)?;
     file.write_all(bytes)?;
     file.set_len(length)?;
+    #[cfg(test)]
+    probe::mark(probe::Checkpoint::Syncing);
     file.sync_all()?;
     #[cfg(test)]
     if let Some(probe) = probe {
