@@ -23,8 +23,9 @@ pub use session::search::{
     SearchResults, SearchSource, SearchTicket,
 };
 pub use session::{
-    CheckpointState, CloseChoice, CloseRequest, Command, CommandResult, FindAction, FindCompletion,
-    FindTask, RecoveryWorker, Session, Tab, TabClose, ViewState,
+    CardContext, CardReview, CardRunOptions, CardRunPrompt, CheckpointState, CloseChoice,
+    CloseRequest, Command, CommandResult, FindAction, FindCompletion, FindTask, RecoveryWorker,
+    Session, Tab, TabClose, ViewState,
 };
 
 use crate::{Document, Edit, EditError, Snapshot};
@@ -126,6 +127,8 @@ pub enum FileError {
     StaleSearch,
     /// Explicit close decisions are still required before shutdown.
     FilesOpen,
+    /// Closed reviews still have unpublished outcomes in the workspace.
+    UnsavedAttempts,
 }
 
 impl From<io::Error> for FileError {
@@ -155,6 +158,7 @@ impl fmt::Display for FileError {
             Self::StaleView => "The active tab or its view changed. Refresh before editing.",
             Self::StaleSearch => "This workspace search is no longer current.",
             Self::FilesOpen => "Decide how to close each file before stopping.",
+            Self::UnsavedAttempts => "Save or discard pending card outcomes before stopping.",
             Self::InvalidJournal => {
                 "The recovery data is invalid or unsupported. Keep the originals."
             }

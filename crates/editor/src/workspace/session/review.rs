@@ -3,10 +3,11 @@
 mod diff;
 pub use diff::{DiffKind, DiffLine, DiffRow, ReviewDiff};
 
-use super::{OpenFile, Session, Tab};
+use super::{OpenFile, Session, Tab, card_run::Binding};
 use crate::agent::{
     Change, Event, Failure, Limits, Meter, ProposalId, Provider, Run, RunId, State,
 };
+use crate::planning::{Plan, PlanError, Task, TaskId};
 use crate::workspace::{FileError, InterruptedPhase, InterruptedReview};
 use crate::{Direction, DocumentId};
 use std::fmt;
@@ -23,6 +24,8 @@ pub struct ReviewId {
 pub struct ReviewPanel {
     pub(super) observed: Tab,
     pub id: ReviewId,
+    /// Host-owned association for display, independent of the provider.
+    pub task: Option<TaskId>,
     pub state: State,
     pub turns: usize,
     pub meter: Meter,
@@ -34,10 +37,20 @@ pub struct ReviewPanel {
 
 #[derive(Debug)]
 pub enum ReviewError {
+    Plan(PlanError),
+    SaveCardFirst,
+    FixedScope,
+    InvalidDestination,
     File(FileError),
     Agent(Failure),
     Active,
     Stale,
+}
+
+impl From<PlanError> for ReviewError {
+    fn from(value: PlanError) -> Self {
+        Self::Plan(value)
+    }
 }
 
 impl From<FileError> for ReviewError {
@@ -55,6 +68,10 @@ impl From<Failure> for ReviewError {
 impl fmt::Display for ReviewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Plan(error) => error.fmt(f),
+            Self::SaveCardFirst => f.write_str("Save the selected card before requesting a run."),
+            Self::FixedScope => f.write_str("Start a new card run to change the approved context."),
+            Self::InvalidDestination => f.write_str("Choose a named offline provider."),
             Self::File(error) => error.fmt(f),
             Self::Agent(error) => error.fmt(f),
             Self::Active => f.write_str("Finish or cancel the current review first."),
@@ -66,7 +83,7 @@ impl fmt::Display for ReviewError {
 impl std::error::Error for ReviewError {}
 
 impl OpenFile {
-    fn active_review(&self) -> Option<RunId> {
+    pub(super) fn active_review(&self) -> Option<RunId> {
         self.review
             .as_ref()
             .filter(|r| matches!(r.state(), State::Running | State::Reviewing))
@@ -157,6 +174,17 @@ impl Session {
         provider: impl Provider + Send + 'static,
         limits: Limits,
     ) -> Result<ReviewId, ReviewError> {
+        self.begin_review(tab, goal, Box::new(provider), limits, None)
+    }
+
+    pub(super) fn begin_review(
+        &mut self,
+        tab: &Tab,
+        goal: &str,
+        provider: Box<dyn Provider + Send>,
+        limits: Limits,
+        card: Option<(&Plan, Task)>,
+    ) -> Result<ReviewId, ReviewError> {
         let i = self.command_target(tab)?;
         let item = &mut self.open[i];
         if item.active_review().is_some() {
@@ -168,19 +196,31 @@ impl Session {
             &item.file.document().snapshot(),
             range,
             goal,
-            Box::new(provider),
+            provider,
             limits,
         )?;
-        item.file.check_disk()?;
-        let (store, number) = self
-            .journal
-            .start_attempt(item.file.file_id(), tab.revision())?;
+        if card.is_some() {
+            item.check_context_file()?;
+        } else {
+            item.file.check_disk()?;
+        }
+        let (store, number) =
+            self.journal
+                .start_attempt(item.file.file_id(), tab.revision(), |log, number| {
+                    card.as_ref()
+                        .is_none_or(|(plan, _)| plan.fresh_attempt(log, number))
+                })?;
         let run = run.bind_attempt(store.encoded(), number);
         let id = ReviewId {
             document: tab.id(),
             run: run.id(),
         };
-        item.review = Some(run);
+        self.detach_card_review(i);
+        self.open[i].review = Some(run);
+        self.open[i].card = card.map(|(_, task)| Binding {
+            task,
+            published: false,
+        });
         Ok(id)
     }
 
@@ -196,10 +236,12 @@ impl Session {
     }
 
     pub fn review_panel(&self, id: ReviewId) -> Result<ReviewPanel, ReviewError> {
-        let run = self.open[self.index(id.document)?].run(id)?;
+        let item = &self.open[self.index(id.document)?];
+        let run = item.run(id)?;
         Ok(ReviewPanel {
             observed: self.tab(id.document)?,
             id,
+            task: item.card.as_ref().map(|card| card.task.id()),
             state: run.state(),
             turns: run.turns(),
             meter: run.meter(),
@@ -220,7 +262,30 @@ impl Session {
     }
 
     pub fn instruct_review(&mut self, id: ReviewId, text: &str) -> Result<(), ReviewError> {
+        let item = &self.open[self.index(id.document)?];
+        item.run(id)?;
+        if item.card.is_some() {
+            return Err(ReviewError::FixedScope);
+        }
         Ok(self.review_mut(id)?.instruct(text)?)
+    }
+
+    // A card run may use the original tab APIs. Enforce its scope on those
+    // paths too, including the exact moment a provider can receive data.
+    fn verify_inputs(&mut self, i: usize, id: ReviewId) -> Result<(), ReviewError> {
+        let result = if self.open[i].card.is_some() {
+            self.check_card_scope(i)
+        } else {
+            self.open[i].check_review_disk()
+        };
+        if let Err(error) = result {
+            if self.open[i].card.is_some() {
+                self.review_mut(id)?.invalidate_context();
+            }
+            self.retire(id.run);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn verify_attempt(
@@ -245,11 +310,14 @@ impl Session {
     pub fn advance_review(&mut self, id: ReviewId) -> Result<Event, ReviewError> {
         let i = self.index(id.document)?;
         // Recheck once per outbound turn, never for individual text fragments.
-        if self.open[i].run(id)?.needs_request()
-            && let Err(error) = self.verify_attempt(i, id, InterruptedPhase::Running)
-        {
-            self.review_mut(id)?.interrupt();
-            return Err(error);
+        if self.open[i].run(id)?.needs_request() {
+            if let Err(error) = self.verify_attempt(i, id, InterruptedPhase::Running) {
+                self.review_mut(id)?.interrupt();
+                return Err(error);
+            }
+            if self.open[i].card.is_some() {
+                self.verify_inputs(i, id)?;
+            }
         }
         let base = self.open[i].file.document().snapshot();
         let event = match self.review_mut(id)?.advance(&base) {
@@ -262,10 +330,7 @@ impl Session {
             }
         };
         if matches!(event, Event::Reviewing(_)) {
-            if let Err(error) = self.open[i].check_review_disk() {
-                self.retire(id.run);
-                return Err(error);
-            }
+            self.verify_inputs(i, id)?;
             let number = id.run.attempt_number().ok_or(ReviewError::Stale)?;
             if let Err(error) = self.journal.mark_reviewing(number) {
                 self.review_mut(id)?.interrupt();
@@ -320,11 +385,10 @@ impl Session {
         }
         self.invalidate_commands();
         self.verify_attempt(i, id, InterruptedPhase::Reviewing)?;
+        self.verify_inputs(i, id)?;
         let item = &mut self.open[i];
-        let result = item.check_review_disk().and_then(|()| {
-            let run = item.review.as_mut().ok_or(ReviewError::Stale)?;
-            Ok(run.accept(proposal, &mut item.file.document)?)
-        });
+        let run = item.review.as_mut().ok_or(ReviewError::Stale)?;
+        let result = run.accept(proposal, &mut item.file.document);
         self.retire(id.run);
         result?;
         self.record_edit(i, Direction::Forward);

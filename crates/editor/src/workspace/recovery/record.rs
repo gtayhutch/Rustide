@@ -133,28 +133,73 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Record> {
 
 // IEEE CRC-32, reflected. A private directory is still required for trust.
 pub(super) fn crc32(data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0u32; 256];
-        let mut i = 0;
-        while i < table.len() {
-            let mut n = i as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                n = if n & 1 == 1 {
-                    (n >> 1) ^ 0xedb88320
-                } else {
-                    n >> 1
-                };
-                bit += 1;
+    // Slicing by eight. Row k is a byte's contribution after k more
+    // zero bytes. Generate the 8 KiB table at compile time.
+    static TABLES: [[u32; 256]; 8] = {
+        let mut tables = [[0; 256]; 8];
+        let mut byte = 0;
+        while byte < 256 {
+            let mut n = byte as u32;
+            let mut row = 0;
+            while row < 8 {
+                let mut bit = 0;
+                while bit < 8 {
+                    n = if n & 1 == 1 {
+                        (n >> 1) ^ 0xedb88320
+                    } else {
+                        n >> 1
+                    };
+                    bit += 1;
+                }
+                tables[row][byte] = n;
+                row += 1;
             }
-            table[i] = n;
-            i += 1;
+            byte += 1;
         }
-        table
+        tables
     };
-    !data.iter().fold(u32::MAX, |crc, &byte| {
-        TABLE[((crc as u8) ^ byte) as usize] ^ (crc >> 8)
+    let (blocks, tail) = data.as_chunks::<8>();
+    let mut crc = u32::MAX;
+    for &block in blocks {
+        let [a, b, c, d, e, f, g, h] = (u64::from_le_bytes(block) ^ u64::from(crc)).to_le_bytes();
+        crc = TABLES[7][a as usize]
+            ^ TABLES[6][b as usize]
+            ^ TABLES[5][c as usize]
+            ^ TABLES[4][d as usize]
+            ^ TABLES[3][e as usize]
+            ^ TABLES[2][f as usize]
+            ^ TABLES[1][g as usize]
+            ^ TABLES[0][h as usize];
+    }
+    !tail.iter().fold(crc, |crc, &byte| {
+        TABLES[0][((crc as u8) ^ byte) as usize] ^ (crc >> 8)
     })
+}
+
+#[test]
+fn checksum_matches_the_bitwise_format_at_every_byte_offset_and_tail_length() {
+    // Independent of the lookups used for recovery, attempts and plans.
+    fn bitwise(bytes: &[u8]) -> u32 {
+        let mut crc = u32::MAX;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let low = crc & 1;
+                crc >>= 1;
+                if low == 1 {
+                    crc ^= 0xedb88320;
+                }
+            }
+        }
+        !crc
+    }
+    let bytes: Vec<_> = (0u8..=255).cycle().take(4096 + 16).collect();
+    for offset in 0..8 {
+        for len in (0..=24).chain(4096..4104) {
+            let data = &bytes[offset..offset + len];
+            assert_eq!(crc32(data), bitwise(data));
+        }
+    }
 }
 
 #[test]

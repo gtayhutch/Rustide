@@ -152,6 +152,17 @@ impl RecoveryJournal {
         Ok(())
     }
 
+    /// A run prompt must refer to the same committed banks as its working copy.
+    pub(in crate::workspace) fn current_board(&mut self, plan: &Plan) -> Result<Plan, PlanError> {
+        self.check_plan_session(plan)?;
+        let saved = self.read_plan()?;
+        saved.editable()?;
+        if saved.origin.images != plan.origin.images {
+            return Err(Stale);
+        }
+        Ok(saved)
+    }
+
     pub(in crate::workspace) fn read_plan(&mut self) -> Result<Plan, PlanError> {
         let binding = self.plan_binding()?;
         let images = [

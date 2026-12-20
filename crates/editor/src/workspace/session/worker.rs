@@ -8,7 +8,7 @@ use std::time::Instant;
 
 enum Command {
     Run(Box<dyn FnOnce(&mut Session) + Send>),
-    Stop(SyncSender<bool>),
+    Stop(SyncSender<Result<(), FileError>>),
 }
 
 /// Host-owned worker. Run startup and shutdown off the UI thread. Use
@@ -55,15 +55,13 @@ impl RecoveryWorker {
         Ok(result)
     }
 
-    /// Refuse normal shutdown until the host has closed every document.
+    /// Close every document and resolve detached card outcomes first.
     pub fn shutdown(&mut self) -> Result<(), FileError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.commands
             .send(Command::Stop(tx))
             .map_err(|_| FileError::WorkerStopped)?;
-        if !rx.recv().map_err(|_| FileError::WorkerStopped)? {
-            return Err(FileError::FilesOpen);
-        }
+        rx.recv().map_err(|_| FileError::WorkerStopped)??;
         self.thread
             .take()
             .ok_or(FileError::WorkerStopped)?
@@ -90,9 +88,12 @@ fn serve(mut session: Session, commands: Receiver<Command>) {
         match command {
             Command::Run(run) => run(&mut session),
             Command::Stop(reply) => {
-                let closed = session.open.is_empty();
-                let _ = reply.send(closed);
-                if closed {
+                if !session.open.is_empty() {
+                    let _ = reply.send(Err(FileError::FilesOpen));
+                } else if !session.detached_reviews.is_empty() {
+                    let _ = reply.send(Err(FileError::UnsavedAttempts));
+                } else {
+                    let _ = reply.send(Ok(()));
                     return;
                 }
             }

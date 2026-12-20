@@ -95,6 +95,7 @@ pub enum Failure {
     InvalidClock,
     InvalidRange,
     StaleDocument,
+    StaleContext,
     OutOfScope,
     InvalidCall,
     Incomplete,
@@ -126,6 +127,9 @@ impl std::fmt::Display for Failure {
             Self::InvalidClock => "The run clock moved backwards.",
             Self::InvalidRange => "Select a valid UTF-8 range without NUL bytes.",
             Self::StaleDocument => "The document or revision changed. Start a new review.",
+            Self::StaleContext => {
+                "Review the task and selected context again before starting a new run."
+            }
             Self::OutOfScope => "The proposed change exceeds the approved selection.",
             Self::InvalidCall => "The edit request has invalid arguments.",
             Self::Incomplete => "The provider ended the response without completing it.",
@@ -663,6 +667,13 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
     pub(crate) fn invalidate(&mut self) {
         if matches!(self.state, State::Running | State::Reviewing) {
             self.finish(State::Failed(Failure::StaleDocument));
+        }
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(crate) fn invalidate_context(&mut self) {
+        if matches!(self.state, State::Running | State::Reviewing) {
+            self.finish(State::Failed(Failure::StaleContext));
         }
     }
 

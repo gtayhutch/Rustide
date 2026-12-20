@@ -202,7 +202,7 @@ impl RecoveryJournal {
     fn update<T>(
         &mut self,
         create: bool,
-        change: impl FnOnce(&mut Record, &Arc<()>) -> Result<T, FileError>,
+        change: impl FnOnce(&mut Record, &Arc<()>, FileId) -> Result<T, FileError>,
     ) -> Result<(FileId, T), FileError> {
         self.update_with(create, change, |file, bytes| {
             file.write_all(bytes)?;
@@ -213,13 +213,13 @@ impl RecoveryJournal {
     fn update_with<T>(
         &mut self,
         create: bool,
-        change: impl FnOnce(&mut Record, &Arc<()>) -> Result<T, FileError>,
+        change: impl FnOnce(&mut Record, &Arc<()>, FileId) -> Result<T, FileError>,
         mut write_copy: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
     ) -> Result<(FileId, T), FileError> {
         let (mut record, first, id) = self.attempts(create)?.ok_or(InvalidJournal)?;
         let log = self.attempts.as_ref().ok_or(InvalidJournal)?;
         record.sequence = record.sequence.checked_add(1).ok_or(InvalidJournal)?;
-        let result = change(&mut record, &log.session)?;
+        let result = change(&mut record, &log.session, id)?;
         let bytes = record.encode(self.home.as_ref().ok_or(InvalidJournal)?.1, id);
         let path = self.root.join("attempts");
         for index in [first, 1 - first] {
@@ -246,12 +246,18 @@ impl RecoveryJournal {
         &mut self,
         file: FileId,
         revision: u64,
+        fresh: impl FnOnce([u8; 16], u64) -> bool,
     ) -> Result<(FileId, u64), FileError> {
-        self.update(true, |record, _| {
+        self.update(true, |record, _, id| {
             if record.entries.len() >= RECOVERY_SLOTS {
                 return Err(FileError::ReviewLogFull);
             }
             let number = record.sequence;
+            // The plan may still have a newer sequence after an older
+            // copy of this log was restored between sessions.
+            if !fresh(id.encoded(), number) {
+                return Err(InvalidJournal);
+            }
             record.entries.push(Entry {
                 number,
                 file: file.encoded(),
@@ -263,7 +269,7 @@ impl RecoveryJournal {
     }
 
     pub(in crate::workspace) fn mark_reviewing(&mut self, number: u64) -> Result<(), FileError> {
-        self.update(false, |record, _| {
+        self.update(false, |record, _, _| {
             let entry = record
                 .entries
                 .iter_mut()
@@ -295,7 +301,7 @@ impl RecoveryJournal {
         number: u64,
         notice: Option<&InterruptedReview>,
     ) -> Result<(), FileError> {
-        self.update(false, |record, session| {
+        self.update(false, |record, session, _| {
             let i = record
                 .entries
                 .iter()
@@ -410,11 +416,11 @@ mod tests {
             for written in [0, 48, SIZE - 1, SIZE] {
                 let store = parent.join(format!("{failed}-{written}"));
                 let mut journal = bind(RecoveryJournal::create(&store).unwrap());
-                let (_, other) = journal.start_attempt(project, 17).unwrap();
+                let (_, other) = journal.start_attempt(project, 17, |_, _| true).unwrap();
                 let mut writes = 0;
                 let result = journal.update_with(
                     true,
-                    |record, _| {
+                    |record, _, _| {
                         record.entries.push(Entry {
                             number: record.sequence,
                             file: project.encoded(),
@@ -445,7 +451,7 @@ mod tests {
                 let notices = reopened.notices().unwrap();
                 assert_eq!(notices.len(), 1 + usize::from(published));
                 assert_eq!(notices[0].attempt_number(), other);
-                let (_, fresh) = reopened.start_attempt(project, 19).unwrap();
+                let (_, fresh) = reopened.start_attempt(project, 19, |_, _| true).unwrap();
                 assert!(notices.iter().all(|n| n.attempt_number() < fresh));
                 drop(reopened);
                 let bytes = fs::read(store.join("attempts")).unwrap();

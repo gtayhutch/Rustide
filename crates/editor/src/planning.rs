@@ -249,6 +249,15 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    pub(crate) fn new((log, number): ([u8; 16], u64), revision: u64, outcome: Outcome) -> Self {
+        Self {
+            log,
+            number,
+            revision,
+            outcome,
+        }
+    }
+
     pub fn number(&self) -> u64 {
         self.number
     }
@@ -273,6 +282,28 @@ pub struct Task {
 }
 
 impl Task {
+    /// A previous attempt may have been saved while its retry was running.
+    /// All other changes require a fresh scope decision.
+    pub(crate) fn matches_run(&self, approved: &Task) -> bool {
+        let Self {
+            id,
+            title,
+            goal,
+            stage,
+            blocker,
+            checks,
+            links,
+            attempts: _,
+        } = self;
+        *id == approved.id
+            && *title == approved.title
+            && *goal == approved.goal
+            && *stage == approved.stage
+            && *blocker == approved.blocker
+            && *checks == approved.checks
+            && *links == approved.links
+    }
+
     pub fn id(&self) -> TaskId {
         self.id
     }
@@ -508,31 +539,86 @@ impl Plan {
         Ok(id)
     }
 
-    pub(crate) fn record(
-        &mut self,
-        id: TaskId,
-        key: ([u8; 16], u64),
-        revision: u64,
-        outcome: Outcome,
-    ) -> Result<(), PlanError> {
-        if self
-            .tasks
+    pub(crate) fn fresh_attempt(&self, log: [u8; 16], number: u64) -> bool {
+        self.tasks
             .iter()
-            .flat_map(Task::attempts)
-            .any(|a| (a.log, a.number) == key)
-        {
+            .flat_map(|t| &t.attempts)
+            .all(|a| a.log != log || a.number < number)
+    }
+
+    pub(crate) fn recorded(&self, key: ([u8; 16], u64)) -> Option<(TaskId, &Attempt)> {
+        self.tasks.iter().find_map(|task| {
+            task.attempts
+                .iter()
+                .find(|a| (a.log, a.number) == key)
+                .map(|a| (task.id, a))
+        })
+    }
+
+    /// The count already occupies two bytes. Each additional attempt encodes
+    /// the log identity, number, input revision and one outcome tag.
+    pub(crate) fn reserve_history(&self, ids: &[TaskId]) -> Result<(), PlanError> {
+        const ATTEMPT_BYTES: usize = 16 + 8 + 8 + 1;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut counts = [0; MAX_TASKS];
+        for &id in ids {
+            let task = self.task(id).map_err(|_| PlanError::Stale)?;
+            let count = &mut counts[id.number as usize - 1];
+            *count += 1;
+            if task.attempts.len() + *count > MAX_ATTEMPTS {
+                return Err(PlanError::Limit);
+            }
+        }
+        if ids.len() > (MAX_PAYLOAD - codec::encode_tasks(&self.tasks)?.len()) / ATTEMPT_BYTES {
+            return Err(PlanError::Limit);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record(&mut self, id: TaskId, attempt: Attempt) -> Result<(), PlanError> {
+        if self.recorded((attempt.log, attempt.number)).is_some() {
             return Err(PlanError::DuplicateAttempt);
+        }
+        if self
+            .task(id)?
+            .attempts
+            .iter()
+            .any(|a| a.log == attempt.log && a.number > attempt.number)
+        {
+            return Err(PlanError::Stale);
         }
         let task = self.task_mut(id)?.0;
         if task.attempts.len() >= MAX_ATTEMPTS {
             return Err(PlanError::Limit);
         }
-        task.attempts.push(Attempt {
-            log: key.0,
-            number: key.1,
-            revision,
-            outcome,
-        });
+        task.attempts.push(attempt);
         Ok(())
+    }
+
+    /// Stage new outcomes for this publication only. A failed publication
+    /// leaves the caller's edits, prior history and outstanding focus intact.
+    pub(crate) fn publish_with_attempts(
+        &mut self,
+        additions: Vec<(TaskId, Attempt)>,
+        publish: impl FnOnce(&mut Plan) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        if additions.is_empty() {
+            return publish(self);
+        }
+        let lengths: Vec<_> = self.tasks.iter().map(|task| task.attempts.len()).collect();
+        let epoch = self.board_epoch.clone();
+        let result = additions
+            .into_iter()
+            .try_for_each(|(id, attempt)| self.record(id, attempt))
+            .and_then(|()| publish(self));
+        if result.is_err() {
+            for (task, len) in self.tasks.iter_mut().zip(lengths) {
+                task.attempts.truncate(len);
+            }
+            self.board_epoch = epoch;
+        }
+        result
     }
 }

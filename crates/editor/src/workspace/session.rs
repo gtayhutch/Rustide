@@ -1,6 +1,8 @@
 //! Opt-in, serialized work on one trusted local workspace.
 //! Only the host submits operations. Opening a folder never starts this service.
 
+mod card_history;
+mod card_run;
 mod commands;
 pub mod controls;
 mod home;
@@ -14,6 +16,8 @@ use super::{
     Explorer, FileBuffer, FileError, PendingSave, RECOVERY_SLOTS, Recovery, RecoveryJournal,
 };
 use crate::{Direction, DocumentId, Edit, EditError, Snapshot};
+pub use card_history::CardReview;
+pub use card_run::{CardContext, CardRunOptions, CardRunPrompt};
 pub use commands::{Command, CommandResult, FindAction, FindCompletion, FindTask};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -104,6 +108,7 @@ pub enum CloseChoice {
 struct OpenFile {
     file: FileBuffer,
     review: Option<review::TabRun>,
+    card: Option<card_run::Binding>,
     view: ViewState,
     query: Option<crate::FindQuery>,
     state: State,
@@ -130,6 +135,7 @@ pub struct Session {
     command_epoch: Arc<()>,
     review_focus: Option<controls::ReviewFocus>,
     review_cleanup_error: Option<FileError>,
+    detached_reviews: Vec<CardReview>,
     pending_find: Option<Arc<()>>,
     search: Option<search::Worker>,
 }
@@ -146,6 +152,7 @@ impl Session {
             command_epoch: Arc::new(()),
             review_focus: None,
             review_cleanup_error: None,
+            detached_reviews: Vec::new(),
             pending_find: None,
             search: None,
         })
@@ -192,6 +199,7 @@ impl Session {
         self.open.push(OpenFile {
             file,
             review: None,
+            card: None,
             view: ViewState::default(),
             query: None,
             state,
@@ -410,6 +418,7 @@ impl Session {
             }
         }
         self.retire_active(i);
+        self.detach_card_review(i);
         self.remove_tab(i);
         Ok(true)
     }

@@ -65,6 +65,11 @@ pub struct CardFocus {
 }
 
 impl CardFocus {
+    pub(crate) fn task_id(&self, plan: &Plan) -> Result<TaskId, PlanError> {
+        self.validate(plan)?;
+        Ok(self.id)
+    }
+
     pub fn key(self, key: MoveKey) -> CardMove {
         CardMove {
             focus: self,

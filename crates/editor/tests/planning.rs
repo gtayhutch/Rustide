@@ -7,6 +7,8 @@ mod board;
 mod consistency;
 #[path = "planning/map.rs"]
 mod map;
+#[path = "planning/runs.rs"]
+mod runs;
 mod support;
 
 use rustide_editor::agent::{Call, Event, Limits, Part, Scripted};
@@ -193,7 +195,9 @@ fn a_widened_permission_blocks_both_loading_and_publishing() {
 
 #[test]
 fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
+    use rustide_editor::agent::State;
     use rustide_editor::planning::MapPosition;
+    use rustide_editor::workspace::{CardContext, CardRunOptions};
     let dir = Fixture::new();
     let path = dir.project.join("file");
     fs::write(&path, "condition: service_started").unwrap();
@@ -240,29 +244,38 @@ fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
         let tab = s.tab(id).unwrap();
         s.link_task_file(&mut plan, task, &tab).unwrap();
         s.save_plan(&mut plan).unwrap();
-        let first = s
-            .start_review(
-                &tab,
-                "first",
-                Scripted::new([Part::Complete]),
+        let prepare = |script| {
+            CardRunOptions::new(
+                "Offline",
+                Scripted::new(script),
+                CardContext::Selection,
                 Limits::default(),
             )
+            .unwrap()
+        };
+        let card = plan.focus_card(task).unwrap();
+        let prompt = s
+            .prepare_card_run(&plan, card, &tab, prepare(vec![Part::Complete]))
             .unwrap();
+        assert_eq!(prompt.goal(), plan.task(task).unwrap().goal());
+        assert_eq!(prompt.selection(), "service_started");
+        let first = prompt.confirm(s, &plan).unwrap();
         assert!(matches!(
             s.record_task_attempt(&mut plan, task, first),
             Err(PlanError::ReviewUnavailable)
         ));
         s.cancel_review(first).unwrap();
-        s.record_task_attempt(&mut plan, task, first).unwrap();
         assert!(matches!(
             s.record_task_attempt(&mut plan, task, first),
-            Err(PlanError::DuplicateAttempt)
+            Err(PlanError::ReviewUnavailable)
         ));
+        let card = plan.focus_card(task).unwrap();
         let retry = s
-            .start_review(
+            .prepare_card_run(
+                &plan,
+                card,
                 &s.tab(id).unwrap(),
-                "retry",
-                Scripted::new([
+                prepare(vec![
                     Part::ProposeEdit(Call {
                         id: 1,
                         document: id,
@@ -274,20 +287,35 @@ fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
                     Part::Complete,
                     Part::Complete,
                 ]),
-                Limits::default(),
             )
+            .unwrap()
+            .confirm(s, &plan)
             .unwrap();
+        let attempts = s.card_reviews(&plan, task).unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(!attempts[0].attached && attempts[1].attached);
+        assert_eq!(
+            (attempts[0].id, attempts[0].state),
+            (first, State::Cancelled)
+        );
+        assert_eq!((attempts[1].id, attempts[1].state), (retry, State::Running));
         for _ in 0..5 {
             s.advance_review(retry).unwrap();
         }
         let Event::Reviewing(proposal) = s.advance_review(retry).unwrap() else {
             panic!()
         };
-        s.focus_review(s.review_panel(retry).unwrap().focus_target())
-            .unwrap();
+        let link = s.card_reviews(&plan, task).unwrap()[1];
+        assert_eq!(link.state, State::Reviewing);
+        let panel = s.review_panel(link.id).unwrap();
+        assert_eq!(panel.task, Some(task));
+        s.focus_review(panel.focus_target()).unwrap();
         s.accept_review(&s.tab(id).unwrap(), retry, proposal)
             .unwrap();
-        s.record_task_attempt(&mut plan, task, retry).unwrap();
+        assert_eq!(
+            s.card_reviews(&plan, task).unwrap()[1].state,
+            State::Accepted
+        );
         let mut card = plan.task_mut(task).unwrap();
         card.rename("Wait for database readiness").unwrap();
         card.set_check(0, CheckState::Verified).unwrap();

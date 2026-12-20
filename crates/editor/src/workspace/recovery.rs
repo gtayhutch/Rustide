@@ -507,6 +507,74 @@ fn journal_file(path: &Path, create: bool) -> Result<File, FileError> {
     Ok(f)
 }
 
+// Time the real third checkpoint, then repeat its expensive stages separately
+// on warm files. The stage samples overlap and are not a breakdown by sum.
+#[test]
+fn large_checkpoint_stages() {
+    use std::time::Instant;
+
+    let size = if cfg!(debug_assertions) {
+        64 * 1024
+    } else {
+        MAX_FILE_BYTES
+    };
+    let root = std::env::temp_dir();
+    #[cfg(unix)]
+    let root = root.canonicalize().unwrap();
+    let root = root.join(format!("rustide-stages-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("file");
+    fs::write(&path, vec![b'x'; size]).unwrap();
+    let mut file = FileBuffer::open(&path).unwrap();
+    let store = root.join("private");
+    let mut journal = RecoveryJournal::create(&store).unwrap();
+    for mark in ["1", "2"] {
+        file.replace(0..1, mark).unwrap();
+        assert_eq!(journal.checkpoint(&file).unwrap(), 0);
+    }
+    file.replace(0..1, "3").unwrap();
+    let start = Instant::now();
+    assert_eq!(journal.checkpoint(&file).unwrap(), 0);
+    let checkpoint = start.elapsed();
+
+    let start = Instant::now();
+    let slot = &mut journal.slots[0];
+    let (bank, latest, damaged) = slot.latest().unwrap().unwrap();
+    let validation = start.elapsed();
+    assert_eq!((bank, latest.generation, damaged), (0, 3, false));
+    assert!(latest.local == file.document.text() && latest.saved == file.document.saved.text());
+    drop(latest);
+
+    let start = Instant::now();
+    let bytes = record::encode(&file, 3).unwrap();
+    let encode = start.elapsed();
+    let (body, sum) = bytes.split_last_chunk().unwrap();
+    let start = Instant::now();
+    let checksum = record::crc32(body);
+    let crc = start.elapsed();
+    assert_eq!(checksum, u32::from_le_bytes(*sum));
+    // Repeat the exact write, including file checks, truncation and sync.
+    let start = Instant::now();
+    write_synced(&mut slot.banks[bank], &bytes).unwrap();
+    let write = start.elapsed();
+    drop(journal);
+    let mut reopened = RecoveryJournal::open(&store).unwrap();
+    let preview = reopened.inspect(0).unwrap().unwrap();
+    assert!(!preview.has_damage());
+    assert!(preview.saved_text() == file.document.saved.text());
+    assert!(preview.text() == file.document.text());
+    drop((file, reopened));
+    fs::remove_dir_all(root).unwrap();
+    eprintln!(
+        "bytes={size} checkpoint_us={} validate_both_us={} encode_us={} crc_us={} write_sync_us={}",
+        checkpoint.as_micros(),
+        validation.as_micros(),
+        encode.as_micros(),
+        crc.as_micros(),
+        write.as_micros()
+    );
+}
+
 #[test]
 fn restore_rechecks_the_disk_and_draft_before_claiming_the_slot() {
     let root = std::env::temp_dir();

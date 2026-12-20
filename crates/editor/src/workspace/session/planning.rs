@@ -1,13 +1,12 @@
-//! Explicit developer operations. No planning command starts a run, opens a
-//! linked file, changes a buffer or grants the provider more context.
-use super::Session;
-use crate::agent::{Failure, State};
-use crate::planning::{LinkStatus, Outcome, Plan, PlanError, TaskId};
+//! Explicit plan operations. Attaching or inspecting a link never opens it,
+//! changes a buffer or expands a provider request.
+use super::{Session, card_history::outcome};
+use crate::planning::{Attempt, LinkStatus, Plan, PlanError, TaskId};
 use crate::workspace::{ReviewId, Tab, identity::Info};
 use std::path::Path;
 
 impl Session {
-    fn check_plan_root(&self) -> Result<(), PlanError> {
+    pub(super) fn check_plan_root(&self) -> Result<(), PlanError> {
         self.explorer.resolve(Path::new(""), true)?;
         Ok(())
     }
@@ -18,12 +17,13 @@ impl Session {
         self.journal.read_plan()
     }
 
-    /// Publish all changes together. Keep this working copy on failure and
-    /// reload the committed state before retrying an uncertain write.
+    /// Publish all changes and finished card runs together. Keep this working
+    /// copy on failure and reload before retrying an uncertain write.
     pub fn save_plan(&mut self, plan: &mut Plan) -> Result<(), PlanError> {
         self.check_plan_root()?;
         plan.editable()?;
-        self.journal.publish_plan(plan)
+        self.journal.check_plan_session(plan)?;
+        self.publish_card_reviews(plan)
     }
 
     /// Confirm migration of the exact, read-only legacy preview. The source
@@ -100,7 +100,8 @@ impl Session {
         })
     }
 
-    /// Attach an observed outcome while its run is still on the original tab.
+    /// Manually attach an unbound outcome while its run is on the original tab.
+    /// A run started from a card belongs exclusively to that card at save time.
     /// Nothing in a stored attempt can be converted back to a live ReviewId.
     pub fn record_task_attempt(
         &self,
@@ -109,24 +110,20 @@ impl Session {
         review: ReviewId,
     ) -> Result<(), PlanError> {
         self.journal.check_plan_session(plan)?;
+        // A manual entry must not overtake a reserved card attempt.
+        if self.has_pending_review(task) {
+            return Err(PlanError::ReviewUnavailable);
+        }
         let run = self
             .open
             .iter()
             .find(|item| item.file.document().id() == review.document)
+            .filter(|item| item.card.is_none())
             .and_then(|item| item.review.as_ref())
             .filter(|run| run.id() == review.run)
             .ok_or(PlanError::ReviewUnavailable)?;
-        let outcome = match run.state() {
-            State::Running | State::Reviewing => return Err(PlanError::ReviewUnavailable),
-            State::Accepted => Outcome::Accepted,
-            State::Rejected => Outcome::Rejected,
-            State::Cancelled => Outcome::Cancelled,
-            State::Explained => Outcome::Explained,
-            State::Failed(Failure::Interrupted) => Outcome::Interrupted,
-            State::Failed(_) => Outcome::Failed,
-            State::Paused(_) => Outcome::Paused,
-        };
+        let outcome = outcome(run.state()).ok_or(PlanError::ReviewUnavailable)?;
         let key = run.id().attempt_key().ok_or(PlanError::ReviewUnavailable)?;
-        plan.record(task, key, run.base_revision(), outcome)
+        plan.record(task, Attempt::new(key, run.base_revision(), outcome))
     }
 }

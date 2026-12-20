@@ -69,4 +69,5 @@ jobs:
           done
       - name: Record release search and checkpoint timings
         run: |
+          cargo test --locked --offline --release --lib large_checkpoint_stages -- --nocapture
           cargo test --locked --offline --release --test search -- --exact --nocapture --test-threads=1 four_mib_search_fixture navigation_alongside_checkpoints four_dirty_tabs_at_idle
