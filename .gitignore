@@ -1,3 +1,7 @@
 # Cargo builds and generated documentation
 /target/
 /prototypes/*/target/
+
+# Keep local Markdown outside the published tree.
+*.[mM][dD]
+*.[mM][aA][rR][kK][dD][oO][wW][nN]
