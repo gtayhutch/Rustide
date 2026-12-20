@@ -3,8 +3,11 @@
 mod attempt;
 mod diff;
 mod disclosure;
+mod scheduler;
 pub use diff::{DiffKind, DiffLine, DiffRow, ReviewDiff};
 pub use disclosure::{ResponseOptions, ResponsePrompt};
+pub(super) use scheduler::Schedule;
+pub use scheduler::{ResponseStep, ResponseTurn};
 
 use super::{OpenFile, Session, Tab, card_run::Binding};
 use crate::agent::{
@@ -43,6 +46,7 @@ pub struct ReviewPanel {
 pub enum ReviewError {
     Response(responses::Error),
     Ineligible,
+    ResponsesClosed,
     Plan(PlanError),
     SaveCardFirst,
     FixedScope,
@@ -82,6 +86,9 @@ impl fmt::Display for ReviewError {
         match self {
             Self::Response(error) => error.fmt(f),
             Self::Ineligible => f.write_str("The active file is not eligible for disclosure."),
+            Self::ResponsesClosed => {
+                f.write_str("Responses delivery has shut down for this session.")
+            }
             Self::Plan(error) => error.fmt(f),
             Self::SaveCardFirst => f.write_str("Save the selected card before requesting a run."),
             Self::FixedScope => f.write_str("Start a new review to change the approved context."),

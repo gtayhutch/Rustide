@@ -1,17 +1,21 @@
 //! Exercise a bounded validation turn with four dirty tabs.
 mod admission;
+mod blocked;
 use super::{
     FileError, RECOVERY_SLOTS, RecoveryWorker, Session, State, overlap, workspace_fixture,
 };
 use crate::DocumentId;
 use crate::workspace::recovery::probe::{Phase, TIMEOUT, arm, slow_second_read};
-use crate::workspace::{CheckpointState, CloseChoice, MAX_FILE_BYTES, SearchResults};
+use crate::workspace::{CheckpointState, CloseChoice, MAX_FILE_BYTES, SearchResults, SearchTicket};
 use admission::Host;
 use std::fs;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 const NEEDLE: &str = "unique-tail";
+// Avoid multiplying the 16 MiB fixtures when libtest runs in parallel.
+static EXCLUSIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 type Admission = Result<Receiver<Result<overlap::Selection, FileError>>, FileError>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,7 +40,7 @@ fn original(slot: usize) -> String {
     }
 }
 
-fn prime(s: &mut Session) -> ([DocumentId; RECOVERY_SLOTS], SearchResults) {
+fn prime(s: &mut Session) -> ([DocumentId; RECOVERY_SLOTS], SearchResults, SearchTicket) {
     let ids = std::array::from_fn(|slot| {
         let id = s.open_tab(slot.to_string()).unwrap();
         for mark in ["1", "2"] {
@@ -55,7 +59,7 @@ fn prime(s: &mut Session) -> ([DocumentId; RECOVERY_SLOTS], SearchResults) {
     loop {
         if let Some(results) = ticket.try_take().unwrap() {
             assert_eq!(results.page().unwrap().hits.len(), 1);
-            return (ids, results);
+            return (ids, results, ticket);
         }
         assert!(Instant::now() < until);
         std::thread::yield_now();
@@ -73,8 +77,6 @@ fn expire(s: &mut Session) -> Instant {
 }
 
 fn run(case: Case, parallel: bool) {
-    // Avoid multiplying the 16 MiB fixtures when libtest runs in parallel.
-    static EXCLUSIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _exclusive = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
     let (root, project, home) = workspace_fixture(&format!("busy-{case:?}-{parallel}"));
     for slot in 0..RECOVERY_SLOTS {
@@ -91,7 +93,7 @@ fn run(case: Case, parallel: bool) {
     let (delay, delayed) = sync_channel(1);
     let setup = worker
         .submit(move |s| {
-            let (ids, results) = prime(s);
+            let (ids, results, _) = prime(s);
             ready.try_send((ids, results)).unwrap();
             go.recv_timeout(TIMEOUT).unwrap();
             arm(Phase::Validate(1), event, wait);
@@ -224,6 +226,33 @@ fn run(case: Case, parallel: bool) {
             .saturating_duration_since(start.max(resumed)),
         _ => Duration::ZERO,
     };
+    let all = settle(&host, ids, case == Case::Close, due);
+    worker.shutdown().unwrap();
+    let first_mark = match case {
+        Case::Backlog => "6",
+        Case::Edit => "4",
+        _ => "3",
+    };
+    verify_restart(&project, &home, first_mark);
+    fs::remove_dir_all(root).unwrap();
+    eprintln!(
+        "busy case={case:?} parallel={parallel} queue_us={} nav_us={} trip_us={} overlap_us={} sync_us={} all_us={} stall_us={}",
+        times[0].as_micros(),
+        times[1].as_micros(),
+        times[2].as_micros(),
+        overlap.as_micros(),
+        (synced - due).as_micros(),
+        (all - due).as_micros(),
+        stall.as_micros()
+    );
+}
+
+fn settle(
+    host: &Host<'_>,
+    ids: [DocumentId; RECOVERY_SLOTS],
+    closed: bool,
+    due: Instant,
+) -> Instant {
     // Observe through the ordinary queue only after the first sync.
     let all = loop {
         let protected = host
@@ -242,7 +271,7 @@ fn run(case: Case, parallel: bool) {
         assert!(due.elapsed() < TIMEOUT);
     };
     host.submit(move |s| {
-        for id in ids.into_iter().skip(usize::from(case == Case::Close)) {
+        for id in ids.into_iter().skip(usize::from(closed)) {
             let request = s.request_close(id).unwrap();
             assert!(s.close(request, CloseChoice::KeepRecovery).unwrap());
         }
@@ -250,18 +279,15 @@ fn run(case: Case, parallel: bool) {
     .unwrap()
     .recv_timeout(TIMEOUT)
     .unwrap();
-    worker.shutdown().unwrap();
-    let mut reopened = Session::new(&project, &home).unwrap();
+    all
+}
+
+fn verify_restart(project: &Path, home: &Path, first_mark: &str) {
+    let mut reopened = Session::new(project, home).unwrap();
     for slot in 0..RECOVERY_SLOTS {
         let preview = reopened.inspect(slot).unwrap().unwrap();
         let base = original(slot);
-        let mark = if case == Case::Backlog && slot == 0 {
-            "6"
-        } else if case == Case::Edit && slot == 0 {
-            "4"
-        } else {
-            "3"
-        };
+        let mark = if slot == 0 { first_mark } else { "3" };
         let path = project.join(slot.to_string());
         assert!(!preview.has_damage());
         assert!(preview.original_path() == path);
@@ -269,18 +295,6 @@ fn run(case: Case, parallel: bool) {
         assert!(preview.text().strip_prefix(mark) == Some(&base[1..]));
         assert!(fs::read(path).unwrap() == base.as_bytes());
     }
-    drop(reopened);
-    fs::remove_dir_all(root).unwrap();
-    eprintln!(
-        "busy case={case:?} parallel={parallel} queue_us={} nav_us={} trip_us={} overlap_us={} sync_us={} all_us={} stall_us={}",
-        times[0].as_micros(),
-        times[1].as_micros(),
-        times[2].as_micros(),
-        overlap.as_micros(),
-        (synced - due).as_micros(),
-        (all - due).as_micros(),
-        stall.as_micros()
-    );
 }
 
 #[test]

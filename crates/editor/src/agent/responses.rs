@@ -3,9 +3,12 @@
 mod envelope;
 pub mod framing;
 mod payload;
+mod permission;
 mod stream;
 pub mod transport;
 pub use envelope::JsonDecoder;
+use permission::Grant;
+pub use permission::Revocation;
 pub use stream::{Decoder, MAX_EVENTS, MAX_OUTPUT_BYTES, Packet, Stream};
 pub use transport::{Delivery, DeliveryStep};
 
@@ -76,6 +79,13 @@ impl From<Failure> for Error {
 /// Trusted host operations, bound to the prompt before display. Each operation
 /// must be bounded and nonblocking. Only in-memory doubles are supplied here.
 pub trait Broker {
+    /// Optional nonblocking signal for this attempt only. Obtain without
+    /// authorizing or reading credentials. It can fire before dispatch or
+    /// after delivery closes. Never join, log or send from this callback.
+    fn stop_signal(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+        None
+    }
+
     /// Stable, non-secret local account label. Never put a key in this field.
     fn account(&self) -> &str;
     /// Check a host-owned authorization without disclosing any request content.
@@ -121,6 +131,7 @@ impl Provider for Inbox {
 /// limits together. Dropping this value declines without touching credentials.
 #[must_use]
 pub struct Disclosure<B> {
+    grant: Grant,
     run: Run<Inbox>,
     decoder: Option<Box<dyn Decoder>>,
     account: String,
@@ -194,6 +205,7 @@ impl<B: Broker> Disclosure<B> {
         }
         let body = payload::encode(&run)?;
         Ok(Self {
+            grant: Grant::new(broker.stop_signal()),
             run,
             decoder: None,
             account: account.to_owned(),
@@ -213,6 +225,9 @@ impl<B: Broker> Disclosure<B> {
     }
     pub fn body(&self) -> &str {
         &self.body
+    }
+    pub fn revocation(&self) -> Revocation {
+        self.grant.handle()
     }
     pub fn document(&self) -> DocumentId {
         self.run.base.id()
@@ -269,6 +284,10 @@ impl<B: Broker> Disclosure<B> {
             Event::Paused(reason) => return Err(Error::Paused(reason)),
             _ => return Err(Failure::UnexpectedFrame.into()),
         };
+        self.grant.check()?;
+        if self.broker.account() != self.account {
+            return Err(Error::Account);
+        }
         self.broker.authorize().map_err(Error::Access)?;
         Ok(Authorized { prompt: self, turn })
     }
@@ -282,6 +301,11 @@ pub(crate) struct Authorized<B> {
 }
 
 impl<B: Broker> Authorized<B> {
+    #[cfg(feature = "local-files")]
+    pub(crate) fn restrict(&mut self, allowed: impl Fn() -> bool + Send + 'static) {
+        self.prompt.grant.restrict(allowed);
+    }
+
     #[cfg(feature = "local-files")]
     pub(crate) fn turn(&self) -> TurnId {
         self.turn
@@ -299,12 +323,16 @@ impl<B: Broker> Authorized<B> {
         if prompt.document() != live.id() || prompt.revision() != live.revision() {
             return Err(Failure::StaleDocument.into());
         }
-        if prompt.broker.account() != prompt.account {
-            return Err(Error::Account);
-        }
         if prompt.run.budget.expired()? {
             return Err(Error::Paused(Pause::TimeLimit));
         }
+        prompt.grant.check()?;
+        // Clock and policy callbacks can change the selected account.
+        // No more host calls between this check and the atomic send claim.
+        if prompt.broker.account() != prompt.account {
+            return Err(Error::Account);
+        }
+        prompt.grant.dispatch()?;
         let delivery = prompt
             .broker
             .start(Dispatch {
@@ -312,6 +340,12 @@ impl<B: Broker> Authorized<B> {
                 body: &prompt.body,
             })
             .map_err(Error::Access)?;
-        Ok(Stream::new(prompt.run, turn, delivery, prompt.decoder))
+        Ok(Stream::new(
+            prompt.run,
+            turn,
+            delivery,
+            prompt.decoder,
+            prompt.grant,
+        ))
     }
 }

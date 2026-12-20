@@ -1,12 +1,15 @@
 //! One-shot test rendezvous on the worker thread that owns this journal.
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 thread_local! {
     static ARMED: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    // Stays on the session thread while the journal probe moves to its helper.
+    static PROJECT: RefCell<Option<ProjectRead>> = const { RefCell::new(None) };
 }
 
 pub(in crate::workspace) const TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +36,7 @@ pub(in crate::workspace) struct Probe {
     event: SyncSender<Instant>,
     resume: Receiver<()>,
     delayed: Option<SyncSender<(Instant, Instant)>>,
+    decoded: Option<SyncSender<()>>,
 }
 
 // Hand the same timed observation to the validation thread and back.
@@ -47,8 +51,48 @@ pub(in crate::workspace) fn arm(pause_at: Phase, event: SyncSender<Instant>, res
         event,
         resume,
         delayed: None,
+        decoded: None,
     };
     assert!(ARMED.replace(Some(probe)).is_none());
+}
+
+struct ProjectRead {
+    path: PathBuf,
+    paused: SyncSender<()>,
+    resume: Receiver<()>,
+}
+
+pub(in crate::workspace) fn block_project_read(
+    path: PathBuf,
+    paused: SyncSender<()>,
+    resume: Receiver<()>,
+    decoded: SyncSender<()>,
+) {
+    ARMED.with_borrow_mut(|armed| armed.as_mut().unwrap().decoded = Some(decoded));
+    let read = ProjectRead {
+        path,
+        paused,
+        resume,
+    };
+    assert!(PROJECT.replace(Some(read)).is_none());
+}
+
+// Split a single bounded read. Keep its prefix, handle, byte limit and all
+// post-read identity and content checks intact.
+pub(in crate::workspace) fn project_read(
+    path: &Path,
+    replacing: bool,
+    reader: &mut io::Take<&File>,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    if let Some(read) = PROJECT.take() {
+        assert!(!replacing && path == read.path && bytes.is_empty());
+        bytes.resize(4096, 0);
+        reader.read_exact(bytes)?;
+        read.paused.try_send(()).unwrap();
+        read.resume.recv_timeout(TIMEOUT).unwrap();
+    }
+    Ok(())
 }
 
 pub(in crate::workspace) fn slow_second_read(delayed: SyncSender<(Instant, Instant)>) {
@@ -69,8 +113,13 @@ pub(super) fn before_read() {
 }
 
 pub(super) fn validated() {
-    ARMED.with_borrow(|armed| {
-        if armed.as_ref().is_some_and(|probe| probe.delayed.is_some()) {
+    ARMED.with_borrow_mut(|armed| {
+        let Some(probe) = armed else { return };
+        if let Some(decoded) = probe.decoded.take() {
+            assert_eq!(probe.seen, 2);
+            decoded.try_send(()).unwrap();
+        }
+        if probe.delayed.is_some() {
             eprintln!("validation_sample_end");
         }
     });

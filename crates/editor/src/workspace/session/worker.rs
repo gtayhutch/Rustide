@@ -180,6 +180,7 @@ fn serve(mut session: Session, commands: Receiver<Command>) {
         }
     }
     // Abandoned host. Never save to the project or clear a recovery on drop.
+    session.stop_responses();
     while let Some(due) = session.due() {
         session.service(due);
     }

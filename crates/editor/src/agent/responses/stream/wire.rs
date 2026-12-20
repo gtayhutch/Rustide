@@ -79,7 +79,11 @@ impl Stream {
             queue.finish();
         }
         if queue.cancelled() {
-            self.cancel();
+            self.check_permission()?;
+            // An inner clock sample may already have paused or failed the
+            // run. Keep the panel and card consistent with the winning stop.
+            self.run.finish(State::Cancelled);
+            self.release();
             return Ok(DeliveryStep::Cancelled);
         }
         self.delivery.queue = Some(queue);

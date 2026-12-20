@@ -97,6 +97,7 @@ pub enum Failure {
     InvalidRange,
     StaleDocument,
     StaleContext,
+    PermissionRevoked,
     OutOfScope,
     InvalidCall,
     Incomplete,
@@ -133,6 +134,7 @@ impl std::fmt::Display for Failure {
             Self::StaleContext => {
                 "Review the task and selected context again before starting a new run."
             }
+            Self::PermissionRevoked => "Access was revoked. Review permissions before starting again.",
             Self::OutOfScope => "The proposed change exceeds the approved selection.",
             Self::InvalidCall => "The edit request has invalid arguments.",
             Self::Incomplete => "The provider ended the response without completing it.",
@@ -624,6 +626,15 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
     /// Developer action only. Document::apply checks identity and revision
     /// in the same exclusive borrow as the undoable edit. No save is issued.
     pub fn accept(&mut self, id: ProposalId, document: &mut Document) -> Result<(), Failure> {
+        self.accept_if(id, document, || Ok(()))
+    }
+
+    fn accept_if(
+        &mut self,
+        id: ProposalId,
+        document: &mut Document,
+        approve: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         self.reviewed(id)?;
         // Include time spent reviewing and checking the disk binding.
         match self.budget.expired() {
@@ -636,6 +647,11 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
                 self.finish(State::Failed(reason));
                 return Err(reason);
             }
+        }
+        // The clock is host code. Claim permission after its last callback.
+        if let Err(reason) = approve() {
+            self.finish(State::Failed(reason));
+            return Err(reason);
         }
         let review = self.reviewed(id)?;
         if let Err(error) = document.apply(&self.base, &[Edit::new(review.range, review.after)]) {

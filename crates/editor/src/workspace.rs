@@ -17,8 +17,8 @@ pub use recovery::{RECOVERY_SLOTS, Recovery, RecoveryJournal};
 pub use session::controls;
 pub use session::diagram;
 pub use session::review::{
-    DiffKind, DiffLine, DiffRow, ResponseOptions, ResponsePrompt, ReviewDiff, ReviewError,
-    ReviewId, ReviewPanel,
+    DiffKind, DiffLine, DiffRow, ResponseOptions, ResponsePrompt, ResponseStep, ResponseTurn,
+    ReviewDiff, ReviewError, ReviewId, ReviewPanel,
 };
 pub use session::search::{
     MAX_SEARCH_BYTES, MAX_SEARCH_FILES, MAX_SEARCH_HITS, SearchHit, SearchLimit, SearchPage,

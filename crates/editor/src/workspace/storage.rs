@@ -171,9 +171,10 @@ impl DiskFile {
     fn open(path: &Path, replacing: bool) -> Result<Self, FileError> {
         let (handle, info) = Self::open_handle(path, replacing)?;
         let mut bytes = Vec::with_capacity(info.len() as usize);
-        (&handle)
-            .take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let mut reader = (&handle).take(MAX_FILE_BYTES as u64 + 1);
+        #[cfg(test)]
+        super::recovery::probe::project_read(path, replacing, &mut reader, &mut bytes)?;
+        reader.read_to_end(&mut bytes)?;
         if bytes.len() > MAX_FILE_BYTES {
             return Err(FileError::TooLarge);
         }

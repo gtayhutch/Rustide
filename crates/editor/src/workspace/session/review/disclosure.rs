@@ -17,7 +17,8 @@ type Eligibility = Box<dyn Fn(&Path) -> bool + Send>;
 type CheckedScope<'a> = (usize, Option<(&'a Plan, Task)>);
 
 /// The trusted host supplies its own eligibility policy for the workspace.
-/// It must deny ignored, sensitive, and unclassified files. No implicit allow.
+/// It must deny ignored, sensitive, and unclassified files. The check must
+/// remain nonblocking and current through delivery and final approval.
 pub struct ResponseOptions<B> {
     broker: B,
     decoder: Option<Box<dyn Decoder>>,
@@ -105,7 +106,11 @@ impl<B: Broker> ResponsePrompt<B> {
         plan: Option<&Plan>,
     ) -> Result<ReviewId, ReviewError> {
         let Self { scope, disclosure } = self;
+        session.responses.check_open()?;
         let (i, card) = scope.check(session, plan)?;
+        // Only the current command epoch can reach this point. Its prompt
+        // is now consumed, so later focus changes must not revoke the run.
+        session.responses.pending = None;
         let live = session.open[i].file.document().snapshot();
         let range = disclosure.range();
         let authorized = disclosure.authorize(&live, range)?;
@@ -121,12 +126,13 @@ impl<B: Broker> ResponsePrompt<B> {
         // after syncing the log and immediately before releasing any content.
         let start = (|| {
             scope.check(session, plan)?;
-            let authorized = authorized.bind_attempt(store.encoded(), number);
+            let mut authorized = authorized.bind_attempt(store.encoded(), number);
             let id = ReviewId {
                 document: scope.tab.id(),
                 run: authorized.turn().run,
             };
             session.verify_attempt(i, id, super::InterruptedPhase::Running)?;
+            authorized.restrict(move || (scope.eligible)(&scope.path));
             let stream = authorized.start(&live)?;
             Ok(session.attach_review(i, TabRun::Response(Box::new(stream)), card.map(|(_, t)| t)))
         })();
@@ -178,6 +184,7 @@ impl Session {
         instructions: &[&str],
         options: ResponseOptions<B>,
     ) -> Result<ResponsePrompt<B>, ReviewError> {
+        self.responses.check_open()?;
         if options.checks.contains(&true) {
             return Err(PlanError::InvalidCheck.into());
         }
@@ -191,6 +198,7 @@ impl Session {
         tab: &Tab,
         options: ResponseOptions<B>,
     ) -> Result<ResponsePrompt<B>, ReviewError> {
+        self.responses.check_open()?;
         let i = self.command_target(tab)?;
         let task = focus.task_id(plan)?;
         let saved = self.launch_task(plan, task, i)?;
@@ -244,6 +252,7 @@ impl Session {
             disclosure = disclosure.with_decoder(decoder);
         }
         self.invalidate_commands();
+        self.responses.pending = Some(disclosure.revocation());
         let scope = Scope {
             tab: self.tab(tab.id())?,
             previous: self.tab_review(tab.id())?,

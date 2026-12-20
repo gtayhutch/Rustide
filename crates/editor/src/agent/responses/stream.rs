@@ -1,6 +1,6 @@
 //! Incremental, single-output edit protocol. Nothing from an unfinished
 //! response becomes a proposal, including a complete-looking text delta.
-use super::{Delivery, Inbox, JsonDecoder, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, payload};
+use super::{Delivery, Grant, Inbox, JsonDecoder, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, payload};
 use crate::Document;
 mod wire;
 use crate::agent::{
@@ -31,6 +31,7 @@ pub enum Packet<'a> {
 
 #[must_use]
 pub struct Stream {
+    grant: Grant,
     wire: Option<Box<wire::Wire>>,
     run: Run<Inbox>,
     turn: TurnId,
@@ -42,6 +43,11 @@ pub struct Stream {
 }
 
 impl Stream {
+    #[cfg(feature = "local-files")]
+    pub(crate) fn queued(&self) -> bool {
+        self.delivery.queue.is_some()
+    }
+
     #[cfg(feature = "local-files")]
     pub(crate) fn run(&self) -> &Run<Inbox> {
         &self.run
@@ -59,6 +65,7 @@ impl Stream {
         turn: TurnId,
         mut delivery: Delivery,
         mut decoder: Option<Box<dyn Decoder>>,
+        grant: Grant,
     ) -> Self {
         if let Some(queue) = &mut delivery.queue {
             queue.progress = run.meter().elapsed;
@@ -66,6 +73,7 @@ impl Stream {
             decoder = Some(Box::<JsonDecoder>::default());
         }
         Self {
+            grant,
             wire: decoder.map(wire::Wire::new),
             run,
             turn,
@@ -87,16 +95,25 @@ impl Stream {
         self.run.meter()
     }
     pub fn preview(&self) -> Option<Preview<'_>> {
-        self.run.preview()
+        self.run.preview().filter(|_| !self.grant.revoked())
     }
     pub fn accept(&mut self, document: &mut Document, id: ProposalId) -> Result<(), Failure> {
-        self.run.accept(id, document)
+        let result = self.run.accept_if(id, document, || self.grant.approve());
+        if self.state() != State::Reviewing && self.state() != State::Running {
+            self.grant.close();
+        }
+        result
     }
     pub fn reject(&mut self, id: ProposalId) -> Result<(), Failure> {
-        self.run.reject(id)
+        self.run.reject(id)?;
+        self.grant.close();
+        Ok(())
     }
 
     fn release(&mut self) {
+        if self.state() != State::Reviewing {
+            self.grant.close();
+        }
         self.wire = None;
         self.output = String::new();
         self.delivery.queue = None;
@@ -110,11 +127,21 @@ impl Stream {
         self.release();
     }
 
+    fn check_permission(&mut self) -> Result<(), Failure> {
+        if let Err(reason) = self.grant.check() {
+            self.run.finish(State::Failed(reason));
+            self.release();
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     /// Also call from the host timer when no packets arrive.
     pub fn tick(&mut self, live: &Snapshot) -> Result<State, Failure> {
         if !matches!(self.state(), State::Running | State::Reviewing) {
             return Ok(self.state());
         }
+        self.check_permission()?;
         if self.delivery.queue.as_ref().is_some_and(|q| q.cancelled()) {
             self.cancel();
             return Ok(self.state());
@@ -130,6 +157,7 @@ impl Stream {
                     Ok(expired)
                 })
             };
+        self.check_permission()?;
         if let Some(queue) = &self.delivery.queue {
             if check != Ok(false) {
                 queue.finish();
@@ -182,11 +210,16 @@ impl Stream {
     }
 
     fn settle(&mut self, result: Result<Event, Failure>) -> Result<Event, Failure> {
+        self.check_permission()?;
         if let Err(reason) = result {
             self.run.finish(State::Failed(reason));
         }
         if self.state() != State::Running {
             self.release();
+            if self.state() == State::Reviewing {
+                // A host close callback can withdraw permission too.
+                self.check_permission()?;
+            }
         }
         result
     }

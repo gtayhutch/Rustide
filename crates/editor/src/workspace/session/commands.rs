@@ -84,6 +84,7 @@ impl Session {
     }
 
     pub(super) fn refresh_commands(&mut self) {
+        self.responses.dismiss_prompt();
         self.command_epoch = Arc::new(());
         self.pending_find = None;
     }

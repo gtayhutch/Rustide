@@ -233,6 +233,15 @@ impl Drop for Simulation {
 pub struct SimulatedBroker(Queue);
 
 impl Broker for SimulatedBroker {
+    fn stop_signal(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+        let producer = Arc::downgrade(&self.0.control);
+        Some(Box::new(move || {
+            if let Some(control) = producer.upgrade() {
+                control.stop();
+            }
+        }))
+    }
+
     fn account(&self) -> &str {
         "offline-simulation"
     }

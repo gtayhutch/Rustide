@@ -201,3 +201,96 @@ fn malformed_input_releases_backpressure_without_a_second_request() {
     assert!(stream.preview().is_none());
     control.join().unwrap();
 }
+
+#[test]
+fn revocation_wakes_an_unconfirmed_producer_and_prevents_authorization() {
+    let base = Document::new(TEXT).snapshot();
+    let (broker, producer) = Simulation::spawn(&[], 1, Ending::Stall).unwrap();
+    let pending = prompt(&base, broker, &Arc::new(AtomicU64::new(0)));
+    let stop = pending.revocation();
+    assert!(stop.revoke());
+    wait_for(|| producer.is_finished());
+    assert!(producer.dispatched().is_none());
+    assert!(matches!(
+        pending.confirm(&base, 13..28),
+        Err(Error::Agent(Failure::PermissionRevoked))
+    ));
+    producer.join().unwrap();
+    let host = Host::default();
+    let pending = prepare(&base, &host);
+    assert!(pending.revocation().revoke());
+    assert!(pending.confirm(&base, 13..28).is_err());
+    assert_eq!(host.log.lock().unwrap().credentials, 0);
+}
+
+#[test]
+fn revoked_after_clean_eof_and_join_cannot_commit_a_saved_proposal_id() {
+    let mut doc = Document::new(TEXT);
+    let base = doc.snapshot();
+    let bytes = envelopes::wire(&envelopes::records()).replace("\r\n", "\n");
+    let (broker, producer) =
+        Simulation::spawn(bytes.as_bytes(), CHUNK_BYTES, Ending::Clean).unwrap();
+    let pending = prompt(&base, broker, &Arc::new(AtomicU64::new(0)));
+    let signal = pending.revocation();
+    let mut stream = pending.confirm(&base, 13..28).unwrap();
+    wait_for(|| producer.is_finished());
+    for _ in 0..envelopes::records().len() {
+        stream.poll(&base).unwrap();
+    }
+    let DeliveryStep::Event(Event::Reviewing(id)) = stream.poll(&base).unwrap() else {
+        panic!()
+    };
+    producer.join().unwrap();
+    assert!(stream.preview().is_some());
+    assert!(signal.revoke());
+    assert!(stream.preview().is_none());
+    assert_eq!(stream.accept(&mut doc, id), Err(Failure::PermissionRevoked));
+    assert_eq!(stream.state(), State::Failed(Failure::PermissionRevoked));
+    assert_eq!(doc.undo_depth(), 0);
+    assert_eq!(doc.text(), TEXT);
+}
+
+#[test]
+fn cancellation_during_usage_wins_even_if_the_inner_clock_expires_or_regresses() {
+    let base = Document::new(TEXT).snapshot();
+    let records = envelopes::records();
+    let bytes = envelopes::wire(&records).replace("\r\n", "\n");
+    for elapsed in [
+        Duration::ZERO,
+        Limits::default().elapsed + Duration::from_secs(1),
+    ] {
+        let (broker, producer) =
+            Simulation::spawn(bytes.as_bytes(), CHUNK_BYTES, Ending::Clean).unwrap();
+        let control = Arc::new(producer);
+        let stop = control.clone();
+        let samples = Arc::new(AtomicU64::new(2));
+        let clock = samples.clone();
+        let prompt = Disclosure::with_clock(
+            &base,
+            13..28,
+            GOAL,
+            &[],
+            Limits::default(),
+            broker,
+            move || {
+                // First sample is the poll timer, second is the usage frame.
+                if clock.fetch_add(1, Ordering::Relaxed) == 1 {
+                    assert!(stop.cancel());
+                    return elapsed;
+                }
+                Duration::from_secs(1)
+            },
+        );
+        let mut stream = prompt.unwrap().confirm(&base, 13..28).unwrap();
+        wait_for(|| control.is_finished());
+        for _ in 1..records.len() {
+            stream.poll(&base).unwrap();
+        }
+        samples.store(0, Ordering::Relaxed);
+        assert_eq!(stream.poll(&base), Ok(DeliveryStep::Cancelled));
+        assert_eq!(stream.state(), State::Cancelled);
+        assert!(stream.preview().is_none());
+        drop(stream);
+        Arc::into_inner(control).unwrap().join().unwrap();
+    }
+}

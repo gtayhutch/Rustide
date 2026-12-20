@@ -3,6 +3,8 @@
 
 #[path = "support/envelopes.rs"]
 mod envelopes;
+#[path = "disclosure/scheduler.rs"]
+mod scheduler;
 mod support;
 #[path = "disclosure/transport.rs"]
 mod transport;
