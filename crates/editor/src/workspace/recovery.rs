@@ -73,7 +73,20 @@ pub struct RecoveryJournal {
     last_plan_generation: u64,
     slots: Vec<Slot>,
     // Drop the exclusive lock last, after closing all payload handles.
-    lock: File,
+    lock: JournalLock,
+}
+
+struct JournalLock {
+    file: File,
+}
+
+#[cfg(unix)]
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        // A concurrent child launch can retain a duplicate until exec.
+        // Release our lock here. Closing the file remains the fallback.
+        let _ = self.file.unlock();
+    }
 }
 
 impl RecoveryJournal {
@@ -116,6 +129,7 @@ impl RecoveryJournal {
         }
         let lock = journal_file(&root.join("journal"), create)?;
         lock.try_lock().map_err(io::Error::from)?;
+        let lock = JournalLock { file: lock };
         // Pin every pre-created file to the store. A missing or substituted
         // file must never become an output merely because its name matches.
         let mut slots = Vec::with_capacity(RECOVERY_SLOTS);
@@ -145,7 +159,7 @@ impl RecoveryJournal {
         };
         if create {
             let header = journal.named_header()?;
-            write_synced(&mut journal.lock, &header)?;
+            write_synced(&mut journal.lock.file, &header)?;
         }
         journal.check_binding()?;
         Ok(journal)
@@ -165,9 +179,9 @@ impl RecoveryJournal {
     // requires the whole header and every named bank, even unused ones.
     fn check_binding(&mut self) -> Result<(), FileError> {
         let expected = self.named_header().map_err(|_| InvalidJournal)?;
-        self.lock.rewind()?;
+        self.lock.file.rewind()?;
         let mut found = Vec::new();
-        (&self.lock)
+        (&self.lock.file)
             .take(expected.len() as u64 + 1)
             .read_to_end(&mut found)?;
         if found != expected {
@@ -192,7 +206,7 @@ impl RecoveryJournal {
             return Err(InvalidJournal);
         }
         let named = |name: &str, file: &File| named_id(&self.root.join(name), file);
-        named("journal", &self.lock)?;
+        named("journal", &self.lock.file)?;
         let mut expected = b"Rustide-journal-01".to_vec();
         for (index, slot) in self.slots.iter().enumerate() {
             for (suffix, file) in ['a', 'b'].into_iter().zip(&slot.banks) {
@@ -505,6 +519,32 @@ fn journal_file(path: &Path, create: bool) -> Result<File, FileError> {
         return Err(InvalidJournal);
     }
     Ok(f)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn reopening_after_drop_does_not_wait_for_a_duplicated_descriptor() {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("rustide-reopen-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let store = root.join("private");
+    let journal = RecoveryJournal::create(&store).unwrap();
+    // Model a descriptor briefly inherited by an unrelated child before exec.
+    let inherited = journal.lock.file.try_clone().unwrap();
+    assert!(
+        matches!(RecoveryJournal::open(&store), Err(FileError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock)
+    );
+    drop(journal);
+    let reopened = RecoveryJournal::open(&store);
+    drop(inherited);
+    if reopened.is_ok() {
+        assert!(RecoveryJournal::open(&store).is_err());
+    }
+    let result = reopened.map(drop);
+    fs::remove_dir_all(root).unwrap();
+    result.unwrap();
 }
 
 // Time the real third checkpoint, then repeat its expensive stages separately

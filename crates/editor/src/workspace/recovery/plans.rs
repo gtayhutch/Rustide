@@ -141,7 +141,7 @@ impl RecoveryJournal {
         self.check_binding()?;
         Ok(Binding {
             project: self.home.as_ref().ok_or(Stale)?.1.encoded(),
-            store: Info::of(&self.lock)?.id.encoded(),
+            store: Info::of(&self.lock.file)?.id.encoded(),
         })
     }
 
