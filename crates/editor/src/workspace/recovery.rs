@@ -1,0 +1,449 @@
+//! Explicit checkpoints for a private, host-selected directory outside the project.
+//! Each slot owns two files. Only the older generation is reused on checkpoint.
+mod record;
+
+use super::identity::{Anchor, Info};
+use super::{FileBuffer, FileError, MAX_FILE_BYTES, Staged, storage, validate};
+use crate::{DocumentId, EditError, Snapshot};
+use FileError::InvalidJournal;
+use record::Record;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Number of documents covered by one workspace journal. Never evict a slot.
+pub const RECOVERY_SLOTS: usize = 4;
+const EMPTY: &[u8] = b"vacant01";
+
+/// A read-only preview. Its stored path is a label, never permission to read or write.
+pub struct Recovery {
+    slot: usize,
+    token: Arc<()>,
+    record: Record,
+    damaged: bool,
+}
+
+impl Recovery {
+    pub(super) fn identifies(&self, id: super::FileId) -> bool {
+        self.record.id == id.encoded()
+    }
+
+    /// Path when the checkpoint was captured. Treat it as untrusted display data.
+    pub fn original_path(&self) -> &Path {
+        &self.record.path
+    }
+
+    /// Last saved bytes as understood by the interrupted editor.
+    pub fn saved_text(&self) -> &str {
+        &self.record.saved
+    }
+
+    /// Unsaved bytes to preview.
+    pub fn text(&self) -> &str {
+        &self.record.local
+    }
+
+    /// The other generation failed validation. This preview may be older.
+    pub fn has_damage(&self) -> bool {
+        self.damaged
+    }
+
+    /// Explicitly rescue the preview to an unused name, even if the source is gone.
+    /// This leaves the checkpoint intact.
+    pub fn save_as(&self, destination: impl AsRef<Path>) -> Result<(), FileError> {
+        let path = storage::local_path(destination.as_ref())?;
+        Staged::write(&path, self.text())?.publish_new(&path, self.text(), None)?;
+        Ok(())
+    }
+}
+
+/// One private, plaintext journal. Keep it on a trusted local volume.
+/// The host chooses when to checkpoint dirty buffers, off the UI thread.
+pub struct RecoveryJournal {
+    root: PathBuf,
+    directory: Anchor,
+    slots: Vec<Slot>,
+    // Drop the exclusive lock last, after closing all payload handles.
+    lock: File,
+}
+
+impl RecoveryJournal {
+    pub(super) fn owned_slot(&self, id: DocumentId) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.owner == Some(id))
+    }
+
+    pub(super) fn owner(&self, preview: &Recovery) -> Option<DocumentId> {
+        self.slots[preview.slot].owner
+    }
+
+    /// Create an entirely new store below a trusted, user-private parent.
+    /// On Windows the new directory inherits its parent's ACL.
+    pub fn create(directory: impl AsRef<Path>) -> Result<Self, FileError> {
+        let root = storage::local_path(directory.as_ref())?;
+        let builder = &mut fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root)?;
+        Self::load(&root, true)
+    }
+
+    /// Open an existing store without consulting any recorded project paths.
+    pub fn open(directory: impl AsRef<Path>) -> Result<Self, FileError> {
+        Self::load(&storage::local_path(directory.as_ref())?, false)
+    }
+
+    fn load(root: &Path, create: bool) -> Result<Self, FileError> {
+        let meta = fs::symlink_metadata(root)?;
+        check_private(&meta)?;
+        if !meta.is_dir() {
+            return Err(InvalidJournal);
+        }
+        let directory = Anchor::open(root)?;
+        if directory.id != Info::at(root, &meta)?.id {
+            return Err(InvalidJournal);
+        }
+        let lock = journal_file(&root.join("journal"), create)?;
+        lock.try_lock().map_err(io::Error::from)?;
+        // Pin every pre-created file to the store. A missing or substituted
+        // file must never become an output merely because its name matches.
+        let mut slots = Vec::with_capacity(RECOVERY_SLOTS);
+        for index in 0..RECOVERY_SLOTS {
+            let bank = |suffix| -> Result<File, FileError> {
+                let mut f = journal_file(&root.join(format!("{index}{suffix}")), create)?;
+                if create {
+                    write_synced(&mut f, EMPTY)?;
+                }
+                Ok(f)
+            };
+            slots.push(Slot {
+                banks: [bank('a')?, bank('b')?],
+                owner: None,
+                token: Arc::new(()),
+            });
+        }
+        let mut journal = Self {
+            root: root.to_owned(),
+            directory,
+            slots,
+            lock,
+        };
+        if create {
+            let header = journal.named_header()?;
+            write_synced(&mut journal.lock, &header)?;
+        }
+        journal.check_binding()?;
+        Ok(journal)
+    }
+
+    // A held file can still be writable after its name has moved. Restart
+    // requires the whole header and every named bank, even unused ones.
+    fn check_binding(&mut self) -> Result<(), FileError> {
+        let expected = self.named_header().map_err(|_| InvalidJournal)?;
+        self.lock.rewind()?;
+        let mut found = Vec::new();
+        (&self.lock)
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut found)?;
+        if found != expected {
+            return Err(InvalidJournal);
+        }
+        Ok(())
+    }
+
+    fn named_header(&self) -> Result<Vec<u8>, FileError> {
+        storage::check_parents(&self.root)?;
+        let meta = fs::symlink_metadata(&self.root)?;
+        check_private(&meta)?;
+        if !meta.is_dir() || Info::at(&self.root, &meta)?.id != self.directory.id {
+            return Err(InvalidJournal);
+        }
+        let named = |name: &str, file: &File| {
+            let path = self.root.join(name);
+            let meta = fs::symlink_metadata(&path)?;
+            check_private(&meta)?;
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(InvalidJournal);
+            }
+            let info = Info::at(&path, &meta)?;
+            if info.links != 1 || info.id != Info::of(file)?.id {
+                return Err(InvalidJournal);
+            }
+            Ok(info.id)
+        };
+        named("journal", &self.lock)?;
+        let mut expected = b"Rustide-journal-01".to_vec();
+        for (index, slot) in self.slots.iter().enumerate() {
+            for (suffix, file) in ['a', 'b'].into_iter().zip(&slot.banks) {
+                expected.extend_from_slice(&named(&format!("{index}{suffix}"), file)?.encoded());
+            }
+        }
+        Ok(expected)
+    }
+
+    /// Re-read the exact draft before dropping the last live copy.
+    pub(super) fn verify_checkpoint(&mut self, file: &FileBuffer) -> Result<(), FileError> {
+        let index = self.owned_slot(file.document.id()).ok_or(InvalidJournal)?;
+        let draft = self.inspect(index)?.ok_or(InvalidJournal)?;
+        if !draft.identifies(file.file_id())
+            || draft.original_path().as_os_str() != file.path().as_os_str()
+            || draft.saved_text() != file.document.saved.text()
+            || draft.text() != file.document.text()
+        {
+            return Err(InvalidJournal);
+        }
+        self.check_binding()
+    }
+
+    /// Sync one dirty document to its current slot or a vacant slot. A new
+    /// process cannot take over a previous document's slot by opening its path.
+    pub fn checkpoint(&mut self, file: &FileBuffer) -> Result<usize, FileError> {
+        if !file.document.is_dirty() {
+            return Err(FileError::CleanDocument);
+        }
+        self.check_binding()?;
+        let owner = file.document.id();
+        let index = match self.owned_slot(owner) {
+            Some(index) => index,
+            None => {
+                let mut vacant = None;
+                for (i, s) in self.slots.iter_mut().enumerate() {
+                    if s.owner.is_none() && s.vacant()? {
+                        vacant = Some(i);
+                        break;
+                    }
+                }
+                vacant.ok_or(FileError::JournalFull)?
+            }
+        };
+        let slot = &mut self.slots[index];
+        let (target, generation) = match slot.latest()? {
+            Some((i, previous, _)) => (
+                1 - i,
+                previous.generation.checked_add(1).ok_or(InvalidJournal)?,
+            ),
+            None => (0, 1),
+        };
+        let bytes = record::encode(file, generation)?;
+        self.check_binding()?;
+        let slot = &mut self.slots[index];
+        // Even an I/O failure may have changed the inactive bank.
+        slot.token = Arc::new(());
+        slot.owner = Some(owner);
+        write_synced(&mut slot.banks[target], &bytes)?;
+        self.check_binding()?;
+        Ok(index)
+    }
+
+    /// Inspect one slot in `0..RECOVERY_SLOTS`. Every file must still belong
+    /// to the store. Damaged records block only their own slot and never count
+    /// as vacant.
+    pub fn inspect(&mut self, index: usize) -> Result<Option<Recovery>, FileError> {
+        self.check_binding()?;
+        let slot = self.slots.get_mut(index).ok_or(InvalidJournal)?;
+        Ok(slot.latest()?.map(|(_, record, damaged)| Recovery {
+            slot: index,
+            token: slot.token.clone(),
+            record,
+            damaged,
+        }))
+    }
+
+    /// Explicitly open the selected original and restore unsaved text in memory.
+    /// A new identity or different bytes require review and recovery to a copy.
+    pub fn restore(
+        &mut self,
+        preview: &Recovery,
+        selected: impl AsRef<Path>,
+    ) -> Result<FileBuffer, FileError> {
+        let (slot, _) = self.reviewed(preview)?;
+        let path = storage::local_path(selected.as_ref())?;
+        if path.as_os_str() != preview.original_path().as_os_str() {
+            return Err(FileError::RecoveryMismatch);
+        }
+        let mut file = FileBuffer::open(path)?;
+        if file.file_id().encoded() != preview.record.id
+            || file.document.text() != preview.saved_text()
+        {
+            return Err(FileError::RecoveryMismatch);
+        }
+        // Exclude shared text from the history budget. Bytes can match part
+        // of a code point at either end, so trim only complete characters.
+        let doc = &mut file.document;
+        let saved = doc.text();
+        let local = preview.text();
+        let prefix = saved
+            .bytes()
+            .zip(local.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let start = saved.floor_char_boundary(prefix);
+        let suffix = saved[start..]
+            .bytes()
+            .rev()
+            .zip(local[start..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let end = saved.ceil_char_boundary(saved.len() - suffix);
+        let new_end = local.len() - (saved.len() - end);
+        match doc.replace(start..end, &local[start..new_end]) {
+            Ok(()) => {}
+            // Two valid files can differ by more than a single undo group.
+            // The freshly opened document has no edits or history to lose.
+            Err(EditError::UndoTooLarge) => {
+                doc.current = Snapshot {
+                    id: doc.id(),
+                    revision: 1,
+                    text: Arc::new(local.to_owned()),
+                };
+            }
+            Err(_) => return Err(InvalidJournal),
+        }
+        slot.owner = Some(doc.id());
+        Ok(file)
+    }
+
+    /// Explicitly forget exactly the reviewed checkpoint. Clear the older
+    /// bank first so interruption cannot resurrect an older edit.
+    pub fn discard(&mut self, preview: &Recovery) -> Result<(), FileError> {
+        let (slot, i) = self.reviewed(preview)?;
+        slot.token = Arc::new(());
+        write_synced(&mut slot.banks[1 - i], EMPTY)?;
+        self.check_binding()?;
+        write_synced(&mut self.slots[preview.slot].banks[i], EMPTY)?;
+        self.check_binding()?;
+        self.slots[preview.slot].owner = None;
+        Ok(())
+    }
+
+    fn reviewed(&mut self, preview: &Recovery) -> Result<(&mut Slot, usize), FileError> {
+        self.check_binding()?;
+        let slot = &mut self.slots[preview.slot];
+        if Arc::ptr_eq(&preview.token, &slot.token)
+            && let Some((i, record, damaged)) = slot.latest()?
+            && record == preview.record
+            && damaged == preview.damaged
+        {
+            return Ok((slot, i));
+        }
+        Err(FileError::StaleRecovery)
+    }
+}
+
+struct Slot {
+    banks: [File; 2],
+    owner: Option<DocumentId>,
+    token: Arc<()>,
+}
+
+impl Slot {
+    fn vacant(&mut self) -> Result<bool, FileError> {
+        for f in &mut self.banks {
+            if f.metadata()?.len() != EMPTY.len() as u64 || !matches!(read_bank(f)?, Bank::Empty) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn latest(&mut self) -> Result<Option<(usize, Record, bool)>, FileError> {
+        use Bank::{Damaged, Empty, Valid};
+        let [a, b] = &mut self.banks;
+        match (read_bank(a)?, read_bank(b)?) {
+            (Empty, Empty) => Ok(None),
+            (Valid(a), Valid(b)) if a.generation > b.generation => Ok(Some((0, a, false))),
+            (Valid(a), Valid(b)) if b.generation > a.generation => Ok(Some((1, b, false))),
+            (Valid(r), Empty) => Ok(Some((0, r, false))),
+            (Empty, Valid(r)) => Ok(Some((1, r, false))),
+            (Valid(r), Damaged) => Ok(Some((0, r, true))),
+            (Damaged, Valid(r)) => Ok(Some((1, r, true))),
+            _ => Err(InvalidJournal),
+        }
+    }
+}
+
+enum Bank {
+    Empty,
+    Damaged,
+    Valid(Record),
+}
+
+fn read_bank(file: &mut File) -> Result<Bank, FileError> {
+    let len = file.metadata()?.len();
+    if len > record::LIMIT as u64 {
+        return Ok(Bank::Damaged);
+    }
+    file.rewind()?;
+    let mut data = vec![0; len as usize];
+    file.read_exact(&mut data)?;
+    if file.metadata()?.len() != len {
+        return Err(InvalidJournal);
+    }
+    Ok(if data == EMPTY {
+        Bank::Empty
+    } else {
+        record::decode(&data).map_or(Bank::Damaged, Bank::Valid)
+    })
+}
+
+fn write_synced(file: &mut File, bytes: &[u8]) -> Result<(), FileError> {
+    check_private(&file.metadata()?)?;
+    if Info::of(file)?.links != 1 {
+        return Err(InvalidJournal);
+    }
+    file.rewind()?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn check_private(meta: &fs::Metadata) -> Result<(), FileError> {
+    if storage::is_link(meta) {
+        return Err(InvalidJournal);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Recovery must still be able to enumerate the store and reopen
+        // every file for reading and writing after the held handles close.
+        let mode = meta.permissions().mode();
+        let required = if meta.is_dir() { 0o700 } else { 0o600 };
+        if mode & 0o077 != 0 || mode & required != required {
+            return Err(InvalidJournal);
+        }
+    }
+    Ok(())
+}
+
+fn journal_file(path: &Path, create: bool) -> Result<File, FileError> {
+    if !create {
+        let meta = fs::symlink_metadata(path)?;
+        check_private(&meta)?;
+        if !meta.is_file() {
+            return Err(InvalidJournal);
+        }
+    }
+    let mut options = File::options();
+    options.read(true).write(true).create_new(create);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0).custom_flags(0x0020_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let f = options.open(path)?;
+    let meta = f.metadata()?;
+    check_private(&meta)?;
+    if !meta.is_file() || Info::of(&f)?.links != 1 {
+        return Err(InvalidJournal);
+    }
+    Ok(f)
+}

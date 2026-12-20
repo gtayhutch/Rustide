@@ -6,3 +6,18 @@ publish = false
 
 [lints]
 workspace = true
+
+[features]
+default = ["local-files"]
+local-files = ["dep:winapi-util"]
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = { version = "=0.1.11", optional = true }
+
+[[test]]
+name = "files"
+required-features = ["local-files"]
+
+[[example]]
+name = "explore"
+required-features = ["local-files"]

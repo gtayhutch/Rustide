@@ -1,0 +1,94 @@
+//! Typed, pull-based provider boundary. Content-bearing inputs deliberately
+//! have no Debug implementation. A provider never receives a whole snapshot.
+
+use super::{Receipt, TurnId};
+use crate::DocumentId;
+use std::ops::Range;
+
+/// One host-authorized turn. All offsets refer to the captured document.
+pub struct Request<'a> {
+    pub turn: TurnId,
+    pub goal: &'a str,
+    pub document: DocumentId,
+    pub revision: u64,
+    pub range: Range<usize>,
+    pub selection: &'a str,
+    /// Result of the immediately preceding tool turn, if any.
+    pub previous: Option<Receipt>,
+}
+
+/// The only available action. Deletion requires a zero byte count and
+/// an explicit empty replacement fragment.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Call {
+    pub id: u64,
+    pub document: DocumentId,
+    pub revision: u64,
+    pub range: Range<usize>,
+    pub bytes: usize,
+}
+
+/// One normalized fragment. Only Complete closes a response successfully.
+pub enum Part {
+    Text(String),
+    ProposeEdit(Call),
+    Replacement(String),
+    Complete,
+    Refused,
+    UnsupportedAction,
+    Interrupted,
+}
+
+/// Sequence numbers start at zero for each turn.
+pub struct Frame {
+    pub turn: TurnId,
+    pub sequence: usize,
+    pub part: Part,
+}
+
+/// Trusted host adapter for bounded, synchronous offline fixtures. Each pull
+/// produces at most one fragment. End of input implies interruption.
+pub trait Provider {
+    fn begin(&mut self, request: Request<'_>);
+    fn pull(&mut self) -> Option<Frame>;
+}
+
+/// Consume a deterministic script lazily. The host assigns its run and turns.
+pub struct Scripted<I> {
+    parts: I,
+    turn: Option<TurnId>,
+    sequence: usize,
+}
+
+impl<I: Iterator<Item = Part>> Scripted<I> {
+    pub fn new(script: impl IntoIterator<Item = Part, IntoIter = I>) -> Self {
+        Self {
+            parts: script.into_iter(),
+            turn: None,
+            sequence: 0,
+        }
+    }
+}
+
+impl<I: Iterator<Item = Part>> Provider for Scripted<I> {
+    fn begin(&mut self, request: Request<'_>) {
+        self.turn = Some(request.turn);
+        self.sequence = 0;
+    }
+
+    fn pull(&mut self) -> Option<Frame> {
+        let frame = Frame {
+            turn: self.turn?,
+            sequence: self.sequence,
+            part: self.parts.next()?,
+        };
+        self.sequence = self.sequence.checked_add(1)?;
+        if matches!(
+            frame.part,
+            Part::Complete | Part::Refused | Part::Interrupted | Part::UnsupportedAction
+        ) {
+            self.turn = None;
+        }
+        Some(frame)
+    }
+}

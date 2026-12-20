@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[package]
+name = "rustide-gpui-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# The manifest-only verification build must not execute any dependency code.
+default = ["native"]
+native = ["dep:gpui", "dep:gpui_platform", "dep:gpui_platform_windows"]
+
+[dependencies]
+# Native backends are target dependencies. Keep optional codecs and web features out.
+gpui = { optional = true, default-features = false, git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+
+[target.'cfg(not(windows))'.dependencies]
+gpui_platform = { optional = true, default-features = false, git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+
+[target.'cfg(windows)'.dependencies]
+gpui_platform_windows = { features = ["d3d11"], optional = true, default-features = false, git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }

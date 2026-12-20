@@ -17,6 +17,7 @@ fn main() {
     // A desktop view should keep this edit undoable while its side panel
     // grows. The reference replay skips the events a cancelled run must drop.
     editor.replace(1..5, "X").unwrap();
+    let edited = editor.snapshot();
     let mut accepted = 0;
     let mut late = 0;
     for (deadline, text) in updates() {
@@ -32,6 +33,15 @@ fn main() {
     assert!(!editor.is_dirty());
     assert_eq!((accepted, late), (3_000, 2));
 
+    // Exercise history after the comparison workload has finished.
+    let restored = editor.snapshot();
+    assert!(editor.redo().unwrap());
+    assert_eq!(editor.text(), edited.text());
+    assert!(editor.is_dirty());
+    assert!(editor.undo().unwrap());
+    assert_eq!(editor.text(), restored.text());
+    assert_eq!(restored.text(), original);
+
     println!(
         "{} lines, {} files, {} messages, {} nodes, {} edges",
         original.lines().count(),
@@ -40,7 +50,7 @@ fn main() {
         fixture::NODES,
         edges().count()
     );
-    println!("{accepted} updates, {late} late events skipped, exact undo verified");
+    println!("{accepted} updates, {late} late events skipped, exact undo and redo verified");
 }
 
 #[cfg(test)]

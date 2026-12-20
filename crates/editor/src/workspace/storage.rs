@@ -1,0 +1,699 @@
+//! Filesystem operations for the workspace. No in-place writes to user files.
+
+use super::{Anchor, Explorer, FileError, FileId, MAX_FILE_BYTES, identity::Info};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+pub(super) fn check_parents(path: &Path) -> Result<(), FileError> {
+    // Walk from the root down. A link in an earlier component redirects
+    // even a regular final file, including a staged name during cleanup.
+    let mut parent = PathBuf::new();
+    let Some(directory) = path.parent() else {
+        return Ok(());
+    };
+    for component in directory.components() {
+        parent.push(component);
+        if matches!(component, std::path::Component::Normal(_))
+            && is_link(&fs::symlink_metadata(&parent)?)
+        {
+            return Err(FileError::NotRegular);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn local_path(path: &Path) -> Result<PathBuf, FileError> {
+    if path.file_name().is_none() {
+        return Err(FileError::NotRegular);
+    }
+    directory_path(path)
+}
+
+#[cfg(windows)]
+pub(super) fn check_name(name: &std::ffi::OsStr) -> Result<(), FileError> {
+    let name = name.to_string_lossy();
+    // Do not allow a nested drive prefix to reset PathBuf::push, or a
+    // Win32 device/stream alias to select something other than the entry.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if name.contains(':')
+        || name.ends_with([' ', '.'])
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        || matches!(
+            stem.strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT")),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+    {
+        return Err(FileError::NotRegular);
+    }
+    Ok(())
+}
+
+pub(super) fn directory_path(path: &Path) -> Result<PathBuf, FileError> {
+    let path = std::path::absolute(path)?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        {
+            return Err(FileError::NotRegular);
+        }
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                check_name(name)?;
+            }
+        }
+    }
+    check_parents(&path)?;
+    Ok(path)
+}
+
+pub(super) fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return true;
+    }
+    metadata.is_symlink()
+}
+
+fn regular(metadata: &fs::Metadata) -> Result<(), FileError> {
+    if is_link(metadata) || !metadata.is_file() {
+        return Err(FileError::NotRegular);
+    }
+    if metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err(FileError::TooLarge);
+    }
+    Ok(())
+}
+
+// Compare the held object without opening a name again or allocating another
+// file-sized buffer. A concurrent truncation is a mismatch, never success.
+fn matches_bytes(mut file: &File, expected: &[u8]) -> io::Result<bool> {
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    file.rewind()?;
+    let mut buffer = [0; 8192];
+    for chunk in expected.chunks(buffer.len()) {
+        if let Err(e) = file.read_exact(&mut buffer[..chunk.len()]) {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+        if chunk != &buffer[..chunk.len()] {
+            return Ok(false);
+        }
+    }
+    Ok(file.metadata()?.len() == expected.len() as u64)
+}
+
+pub(super) struct DiskFile {
+    // Keep the handle through replacement so cooperating writers cannot both
+    // pass their final comparison against the same file.
+    handle: File,
+    pub(super) id: FileId,
+    pub(super) bytes: Vec<u8>,
+}
+
+impl DiskFile {
+    pub(super) fn read(path: &Path) -> Result<Self, FileError> {
+        Self::open(path, false)
+    }
+
+    pub(super) fn for_replacement(path: &Path) -> Result<Self, FileError> {
+        Self::open(path, true)
+    }
+
+    fn open(path: &Path, replacing: bool) -> Result<Self, FileError> {
+        let (handle, info) = Self::open_handle(path, replacing)?;
+        let mut bytes = Vec::with_capacity(info.len() as usize);
+        (&handle)
+            .take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        let id = Info::of(&handle)?.id;
+        if Info::named_file(path)?.id != id {
+            return Err(FileError::StaleSave);
+        }
+        Ok(Self { handle, id, bytes })
+    }
+
+    pub(super) fn search_handle(path: &Path) -> Result<(File, fs::Metadata), FileError> {
+        Self::open_handle(path, false)
+    }
+
+    fn open_handle(path: &Path, replacing: bool) -> Result<(File, fs::Metadata), FileError> {
+        check_parents(path)?;
+        let info = fs::symlink_metadata(path)?;
+        regular(&info)?;
+        if replacing && info.permissions().readonly() {
+            return Err(FileError::ReadOnly);
+        }
+        let mut options = File::options();
+        options.read(true).write(replacing);
+        #[cfg(windows)]
+        {
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+            // Exclude open writers while reading. FILE_SHARE_DELETE is
+            // needed only while we hold the destination through rename.
+            options.share_mode(if replacing { 0x1 | 0x4 } else { 0x1 });
+        }
+        let handle = options.open(path)?;
+        #[cfg(unix)]
+        if replacing {
+            handle.try_lock().map_err(io::Error::from)?;
+        }
+        let info = handle.metadata()?;
+        regular(&info)?;
+        Ok((handle, info))
+    }
+
+    pub(super) fn anchor(&self, path: &Path) -> Result<Anchor, FileError> {
+        Anchor::checked(path, &self.handle)
+    }
+
+    pub(super) fn check_replacement(&self, path: &Path) -> Result<(), FileError> {
+        if Info::of(&self.handle)?.links != 1 {
+            return Err(FileError::MultipleLinks);
+        }
+        let meta = self.handle.metadata()?;
+        if meta.permissions().readonly() {
+            return Err(FileError::ReadOnly);
+        }
+        check_metadata(&meta)?;
+        #[cfg(windows)]
+        check_zone_marker(path)?;
+        #[cfg(not(windows))]
+        let _ = path;
+        Ok(())
+    }
+}
+
+pub(super) struct Staged {
+    path: PathBuf,
+    handle: Option<File>,
+    published_by_rename: bool,
+}
+
+impl Staged {
+    fn create(target: &Path) -> Result<Self, FileError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        check_parents(target)?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).read(true).write(true);
+        // Deny ordinary readers as well as writers until we release the
+        // staging handle. Metadata-only identity checks remain possible.
+        #[cfg(windows)]
+        options.share_mode(0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for _ in 0..32 {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".rustide-{}-{serial}.tmp", std::process::id());
+            let path = target.with_file_name(name);
+            if path.as_os_str().eq_ignore_ascii_case(target.as_os_str()) {
+                continue;
+            }
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        handle: Some(file),
+                        published_by_rename: false,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::AlreadyExists).into())
+    }
+
+    pub(super) fn write(target: &Path, text: &str) -> Result<Self, FileError> {
+        Self::write_with(target, |file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+    }
+
+    fn write_with(
+        target: &Path,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<Self, FileError> {
+        let mut staged = Self::create(target)?;
+        write(staged.handle.as_mut().expect("newly created file"))?;
+        Ok(staged)
+    }
+
+    fn owns_name(&self) -> bool {
+        if check_parents(&self.path).is_err() {
+            return false;
+        }
+        let Some(held) = self.handle.as_ref().and_then(|f| Info::of(f).ok()) else {
+            return false;
+        };
+        fs::symlink_metadata(&self.path).is_ok_and(|meta| {
+            meta.is_file()
+                && !is_link(&meta)
+                && Info::at(&self.path, &meta).is_ok_and(|named| named.id == held.id)
+        })
+    }
+
+    pub(super) fn verify(&self, text: &str) -> Result<(), FileError> {
+        if !self.owns_name() {
+            return Err(FileError::ChangedTemporaryFile);
+        }
+        let file = self.handle.as_ref().expect("staged file");
+        if Info::of(file)?.links != 1 {
+            return Err(FileError::MultipleLinks);
+        }
+        if !matches_bytes(file, text.as_bytes())? {
+            return Err(FileError::ChangedTemporaryFile);
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace(
+        self,
+        target: &Path,
+        disk: &DiskFile,
+        text: &str,
+        workspace: Option<&Explorer>,
+    ) -> Result<Anchor, FileError> {
+        disk.check_replacement(target)?;
+        let file = self.handle.as_ref().expect("staged file");
+        if Info::of(file)?.links != 1 {
+            return Err(FileError::MultipleLinks);
+        }
+        let anchor = Anchor::checked(&self.path, file)?;
+        preserve_metadata(&disk.handle, file)?;
+        file.sync_all()?;
+        self.publish_replacement(target, disk, text, workspace, anchor)
+    }
+
+    fn publish_replacement(
+        mut self,
+        target: &Path,
+        disk: &DiskFile,
+        text: &str,
+        workspace: Option<&Explorer>,
+        anchor: Anchor,
+    ) -> Result<Anchor, FileError> {
+        // Comparison and metadata sync can take time. Recheck both held
+        // files before the final name checks. These are still separate I/O.
+        self.verify(text)?;
+        #[cfg(unix)]
+        if !matches_bytes(&disk.handle, &disk.bytes)? {
+            return Err(FileError::StaleSave);
+        }
+        if let Some(workspace) = workspace {
+            workspace.validate_path(target)?;
+        }
+        if Info::named_file(target)?.id != disk.id {
+            return Err(FileError::StaleSave);
+        }
+        disk.check_replacement(target)?;
+        let staged = self.handle.as_ref().expect("staged file");
+        verify_metadata(&disk.handle.metadata()?, &staged.metadata()?)?;
+        if !self.owns_name() || Info::of(staged)?.links != 1 {
+            return Err(FileError::ChangedTemporaryFile);
+        }
+        #[cfg(windows)]
+        {
+            // Release the handle that denies deletion for rename. Retain
+            // the checked identity for safe cleanup if the rename fails.
+            self.handle = Some(anchor.clone_handle()?);
+        }
+        fs::rename(&self.path, target)?;
+        self.published_by_rename = true;
+        Ok(anchor)
+    }
+
+    pub(super) fn publish_new(
+        self,
+        target: &Path,
+        text: &str,
+        workspace: Option<&Explorer>,
+    ) -> Result<Anchor, FileError> {
+        self.verify(text)?;
+        let file = self.handle.as_ref().expect("staged file");
+        check_copy_permissions(file)?;
+        let anchor = Anchor::checked(&self.path, file)?;
+        if let Some(workspace) = workspace {
+            workspace.validate_path(target)?;
+        }
+        check_copy_permissions(file)?;
+        let named = Info::named_file(&self.path)?;
+        if named.id != anchor.id || named.links != 1 {
+            return Err(FileError::ChangedTemporaryFile);
+        }
+        // Link the fully written file under a fresh name. Never fall back to
+        // an overwriting rename when hard links are unavailable.
+        match fs::hard_link(&self.path, target) {
+            Ok(()) => Ok(anchor),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(FileError::DestinationExists),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+// Save As must leave the owner able to reopen and edit a private copy.
+fn check_copy_permissions(file: &File) -> Result<(), FileError> {
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o7777 != 0o600 {
+            return Err(FileError::UnsupportedMetadata);
+        }
+    }
+    if meta.permissions().readonly() {
+        return Err(FileError::ReadOnly);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_zone_marker(path: &Path) -> Result<(), FileError> {
+    // Replacing the unnamed data stream would also discard this security
+    // label. Query its presence without reading or logging URLs in the stream.
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    match File::options()
+        .access_mode(0)
+        .custom_flags(0x0020_0000)
+        .open(stream)
+    {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(FileError::UnsupportedMetadata),
+    }
+}
+
+// Run before creating a sibling and again at commit. Owner and group
+// compatibility can only be established once the sibling exists.
+fn check_metadata(meta: &fs::Metadata) -> Result<(), FileError> {
+    #[cfg(windows)]
+    {
+        // Read-only and reparse points are checked separately. Do not
+        // silently drop encryption, compression, sparse data or offline state.
+        const BASIC: u32 = 0x2 | 0x4 | 0x20 | 0x80 | 0x2000;
+        if meta.file_attributes() & !BASIC != 0 {
+            return Err(FileError::UnsupportedMetadata);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o7000 != 0 {
+            return Err(FileError::UnsupportedMetadata);
+        }
+    }
+    Ok(())
+}
+
+fn preserve_metadata(original: &File, staged: &File) -> Result<(), FileError> {
+    let meta = original.metadata()?;
+    check_metadata(&meta)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        staged.set_times(fs::FileTimes::new().set_created(meta.created()?))?;
+        staged.set_permissions(meta.permissions())?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fresh = staged.metadata()?;
+        if meta.uid() != fresh.uid() || meta.gid() != fresh.gid() {
+            return Err(FileError::UnsupportedMetadata);
+        }
+        staged.set_permissions(meta.permissions())?;
+    }
+    verify_metadata(&meta, &staged.metadata()?)
+}
+
+// Copying metadata and comparing file contents can both take time. Recheck
+// supported properties from the held objects without reapplying stale modes.
+fn verify_metadata(original: &fs::Metadata, staged: &fs::Metadata) -> Result<(), FileError> {
+    check_metadata(original)?;
+    check_metadata(staged)?;
+    #[cfg(windows)]
+    {
+        const PRESERVE: u32 = 0x2 | 0x4 | 0x2000;
+        if (staged.file_attributes() ^ original.file_attributes()) & PRESERVE != 0
+            || staged.created()? != original.created()?
+        {
+            return Err(FileError::UnsupportedMetadata);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if original.uid() != staged.uid()
+            || original.gid() != staged.gid()
+            || staged.permissions() != original.permissions()
+        {
+            return Err(FileError::UnsupportedMetadata);
+        }
+    }
+    Ok(())
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.published_by_rename {
+            // The parent or the staged name may now refer to a different
+            // object. Prefer leaving an orphan to deleting an unrelated file.
+            if !self.owns_name() {
+                return;
+            }
+            drop(self.handle.take());
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustide-{label}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        let dir = dir.canonicalize().unwrap();
+        dir
+    }
+
+    #[test]
+    fn cancelling_after_a_name_change_cannot_remove_an_unrelated_file() {
+        let dir = fixture("stale-stage");
+        let unrelated = dir.join("unrelated");
+        fs::write(&unrelated, "keep").unwrap();
+        let mut staged = Staged::write(&dir.join("target"), "draft").unwrap();
+        // Model a changed path lookup even on systems that deny a directory
+        // rename while the original staged handle is open.
+        let original = std::mem::replace(&mut staged.path, unrelated.clone());
+        let verification = staged.verify("draft");
+        drop(staged);
+        let result = fs::read(&unrelated);
+        fs::remove_file(original).unwrap();
+        if result.is_ok() {
+            fs::remove_file(unrelated).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(result.unwrap(), b"keep");
+        assert!(matches!(verification, Err(FileError::ChangedTemporaryFile)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_swapped_symlink_to_the_same_file_cannot_become_an_anchor() {
+        let dir = fixture("anchor-symlink");
+        let target = dir.join("note");
+        let original = dir.join("moved");
+        fs::write(&target, "base").unwrap();
+        let disk = DiskFile::read(&target).unwrap();
+        fs::rename(&target, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &target).unwrap();
+        let anchor = disk.anchor(&target);
+        fs::remove_file(target).unwrap();
+        fs::remove_file(original).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(matches!(anchor, Err(FileError::NotRegular)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_as_requires_private_and_reopenable_staging_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture("save-as-mode");
+        let target = dir.join("copy");
+        for mode in [0o644, 0o200, 0o400, 0o000, 0o700] {
+            let staged = Staged::write(&target, "draft").unwrap();
+            fs::set_permissions(&staged.path, fs::Permissions::from_mode(mode)).unwrap();
+            let result = staged.publish_new(&target, "draft", None);
+            let published = target.exists();
+            if published {
+                fs::remove_file(&target).unwrap();
+            }
+            assert!(matches!(result, Err(FileError::UnsupportedMetadata)));
+            assert!(!published);
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_refuses_mode_drift_after_metadata_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture("mode-drift");
+        let target = dir.join("file");
+        for change_source in [true, false] {
+            fs::write(&target, "base").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+            let disk = DiskFile::for_replacement(&target).unwrap();
+            let stage = Staged::write(&target, "draft").unwrap();
+            let file = stage.handle.as_ref().unwrap();
+            let anchor = Anchor::checked(&stage.path, file).unwrap();
+            preserve_metadata(&disk.handle, file).unwrap();
+            file.sync_all().unwrap();
+            if change_source {
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            } else {
+                file.set_permissions(fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
+            let result = stage.publish_replacement(&target, &disk, "draft", None, anchor);
+            assert!(matches!(result, Err(FileError::UnsupportedMetadata)));
+            assert_eq!(fs::read(&target).unwrap(), b"base");
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+                if change_source { 0o600 } else { 0o640 }
+            );
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn replacement_refuses_changed_creation_time_after_metadata_copy() {
+        use std::os::windows::fs::FileTimesExt;
+        let dir = fixture("creation-drift");
+        let target = dir.join("file");
+        fs::write(&target, "base").unwrap();
+        let disk = DiskFile::for_replacement(&target).unwrap();
+        let stage = Staged::write(&target, "draft").unwrap();
+        let file = stage.handle.as_ref().unwrap();
+        let anchor = Anchor::checked(&stage.path, file).unwrap();
+        preserve_metadata(&disk.handle, file).unwrap();
+        file.set_times(fs::FileTimes::new().set_created(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
+        file.sync_all().unwrap();
+        let result = stage.publish_replacement(&target, &disk, "draft", None, anchor);
+        drop(disk);
+        let bytes = fs::read(&target).unwrap();
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(matches!(result, Err(FileError::UnsupportedMetadata)));
+        assert_eq!(bytes, b"base");
+    }
+
+    #[test]
+    fn replacement_rechecks_staged_bytes_after_the_first_verification() {
+        let dir = fixture("late-stage");
+        let target = dir.join("source");
+        fs::write(&target, "base").unwrap();
+        let stage = Staged::write(&target, "draft").unwrap();
+        stage.verify("draft").unwrap();
+        let disk = DiskFile::for_replacement(&target).unwrap();
+        // Simulate a late same-length change even on systems that exclude
+        // other writers while the staging handle is held.
+        let mut writer = stage.handle.as_ref().unwrap();
+        writer.rewind().unwrap();
+        writer.write_all(b"other").unwrap();
+        let result = stage.replace(&target, &disk, "draft", None);
+        drop(disk);
+        let contents = fs::read(&target).unwrap();
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(matches!(result, Err(FileError::ChangedTemporaryFile)));
+        assert_eq!(contents, b"base");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_noncooperating_writer_after_comparison_keeps_its_bytes() {
+        let dir = fixture("late-external");
+        let target = dir.join("source");
+        fs::write(&target, "base").unwrap();
+        let stage = Staged::write(&target, "draft").unwrap();
+        let disk = DiskFile::for_replacement(&target).unwrap();
+        fs::write(&target, "late").unwrap();
+        let result = stage.replace(&target, &disk, "draft", None);
+        let contents = fs::read(&target).unwrap();
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(matches!(result, Err(FileError::StaleSave)));
+        assert_eq!(contents, b"late");
+    }
+
+    #[test]
+    fn staged_verification_checks_the_tail_even_at_equal_length() {
+        let dir = fixture("verify");
+        let target = dir.join("source");
+        let prefix = "x".repeat(8192);
+        let stage = Staged::write(&target, &format!("{prefix}a")).unwrap();
+        assert!(matches!(
+            stage.verify(&format!("{prefix}b")),
+            Err(FileError::ChangedTemporaryFile)
+        ));
+        drop(stage);
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_and_unsynced_writes_remove_only_the_staged_name() {
+        let dir = fixture("failed-write");
+        let target = dir.join("source");
+        fs::write(&target, b"original").unwrap();
+        for (bytes, reason) in [
+            (&b"par"[..], io::ErrorKind::StorageFull),
+            (&b"complete but unsynced"[..], io::ErrorKind::Other),
+        ] {
+            let result = Staged::write_with(&target, |file| {
+                file.write_all(bytes)?;
+                Err(reason.into())
+            });
+            assert!(matches!(result, Err(FileError::Io(e)) if e.kind() == reason));
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}

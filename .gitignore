@@ -1,2 +1,3 @@
 # Cargo builds and generated documentation
 /target/
+/prototypes/*/target/

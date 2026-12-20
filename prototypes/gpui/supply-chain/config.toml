@@ -1,0 +1,69 @@
+
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[policy.gpui]
+audit-as-crates-io = true
+
+[policy.gpui-macros]
+audit-as-crates-io = true
+
+[policy.gpui_derive_refineable]
+audit-as-crates-io = true
+
+[policy.gpui_http_client]
+audit-as-crates-io = true
+
+[policy.gpui_platform]
+audit-as-crates-io = true
+
+[policy.gpui_platform_apple]
+audit-as-crates-io = true
+
+[policy.gpui_platform_ios]
+audit-as-crates-io = true
+
+[policy.gpui_platform_linux]
+audit-as-crates-io = true
+
+[policy.gpui_platform_macos]
+audit-as-crates-io = true
+
+[policy.gpui_platform_web]
+audit-as-crates-io = true
+
+[policy.gpui_platform_windows]
+audit-as-crates-io = true
+
+[policy.gpui_refineable]
+audit-as-crates-io = true
+
+[policy.gpui_renderer_d3d11]
+audit-as-crates-io = true
+
+[policy.gpui_renderer_metal]
+audit-as-crates-io = true
+
+[policy.gpui_renderer_wgpu]
+audit-as-crates-io = true
+
+[policy.gpui_scheduler]
+audit-as-crates-io = true
+
+[policy.gpui_shared_string]
+audit-as-crates-io = true
+
+[policy.gpui_sum_tree]
+audit-as-crates-io = true
+
+[policy.gpui_util]
+audit-as-crates-io = true
+
+[policy.rustide-gpui-probe]
+criteria = "safe-to-deploy"
+dev-criteria = "safe-to-run"
+
+[policy.zed-font-kit]
+audit-as-crates-io = true
