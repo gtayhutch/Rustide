@@ -139,6 +139,19 @@ impl Session {
         Ok(i)
     }
 
+    /// Capture the active buffer, including unsaved changes, for explicit
+    /// off-worker analysis. No file read, interpolation or tool invocation.
+    pub fn compose_input(&self, tab: &Tab) -> Result<crate::compose::Input, FileError> {
+        let item = &self.open[self.command_target(tab)?];
+        let path = item
+            .file
+            .path()
+            .strip_prefix(self.explorer.root())
+            .map_err(|_| FileError::OutsideWorkspace)?;
+        crate::compose::Input::new(path, &item.file.document().snapshot())
+            .map_err(FileError::ComposePath)
+    }
+
     /// Reject invalid or stale input without changing selection or scroll.
     pub fn set_view(&mut self, tab: &Tab, view: ViewState) -> Result<(), FileError> {
         let i = self.current_view(tab)?;

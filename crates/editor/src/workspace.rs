@@ -65,6 +65,8 @@ pub enum FileError {
     Edit(EditError),
     /// A find could not start or the supplied search input was invalid.
     Find(crate::FindError),
+    /// The selected file cannot be represented as a relative analysis source.
+    ComposePath(crate::compose::InvalidPath),
     /// The requested operation failed before publication.
     Io(io::Error),
     /// The path is outside the supported set of ordinary local files.
@@ -171,6 +173,7 @@ impl fmt::Display for FileError {
             Self::OutsideWorkspace => {
                 "Choose a relative path inside the open folder without links."
             }
+            Self::ComposePath(error) => return error.fmt(f),
             Self::ScanLimit => "The folder search reached its limit. Choose a smaller folder.",
             Self::IdentityUnavailable => "A stable file identity is unavailable here.",
             Self::MultipleLinks => "This file has hard links. Save a copy under a new name.",

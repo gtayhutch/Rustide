@@ -252,7 +252,9 @@ impl RecoveryJournal {
             }
         };
         let slot = &mut self.slots[index];
-        let (target, generation) = match slot.latest()? {
+        // Validate both records as for inspection. Only the generation and
+        // bank number are needed here, so retain no copies of either text.
+        let (target, generation) = match slot.latest_with(|_| ())? {
             Some((i, previous, _)) => (
                 1 - i,
                 previous.generation.checked_add(1).ok_or(InvalidJournal)?,
@@ -410,9 +412,19 @@ impl Slot {
     }
 
     fn latest(&mut self) -> Result<Option<(usize, Record, bool)>, FileError> {
+        self.latest_with(str::to_owned)
+    }
+
+    fn latest_with<T>(
+        &mut self,
+        retain: impl Fn(&str) -> T,
+    ) -> Result<Option<(usize, Record<T>, bool)>, FileError> {
         use Bank::{Damaged, Empty, Valid};
         let [a, b] = &mut self.banks;
-        match (read_bank(a)?, read_bank(b)?) {
+        let mut scratch = Vec::new();
+        let a = read_bank_with(a, &mut scratch, &retain)?;
+        let b = read_bank_with(b, &mut scratch, &retain)?;
+        match (a, b) {
             (Empty, Empty) => Ok(None),
             (Valid(a), Valid(b)) if a.generation > b.generation => Ok(Some((0, a, false))),
             (Valid(a), Valid(b)) if b.generation > a.generation => Ok(Some((1, b, false))),
@@ -425,27 +437,46 @@ impl Slot {
     }
 }
 
-enum Bank {
+enum Bank<T = String> {
     Empty,
     Damaged,
-    Valid(Record),
+    Valid(Record<T>),
 }
 
 fn read_bank(file: &mut File) -> Result<Bank, FileError> {
+    read_bank_with(file, &mut Vec::new(), str::to_owned)
+}
+
+// Reuse one bounded buffer across the pair. Avoid geometric growth and
+// expose only the current length if the second bank is smaller.
+fn prepare_read(data: &mut Vec<u8>, len: usize) {
+    if data.is_empty() {
+        *data = vec![0; len];
+    } else {
+        data.reserve_exact(len.saturating_sub(data.len()));
+        data.resize(len, 0);
+    }
+}
+
+fn read_bank_with<T>(
+    file: &mut File,
+    data: &mut Vec<u8>,
+    retain: impl Fn(&str) -> T,
+) -> Result<Bank<T>, FileError> {
     let len = file.metadata()?.len();
     if len > record::LIMIT as u64 {
         return Ok(Bank::Damaged);
     }
     file.rewind()?;
-    let mut data = vec![0; len as usize];
-    file.read_exact(&mut data)?;
+    prepare_read(data, len as usize);
+    file.read_exact(data)?;
     if file.metadata()?.len() != len {
         return Err(InvalidJournal);
     }
-    Ok(if data == EMPTY {
+    Ok(if data.as_slice() == EMPTY {
         Bank::Empty
     } else {
-        record::decode(&data).map_or(Bank::Damaged, Bank::Valid)
+        record::decode(data, retain).map_or(Bank::Damaged, Bank::Valid)
     })
 }
 
@@ -547,6 +578,100 @@ fn reopening_after_drop_does_not_wait_for_a_duplicated_descriptor() {
     result.unwrap();
 }
 
+#[test]
+fn a_checkpoint_rechecks_the_text_even_with_valid_checksums() {
+    let root = std::env::temp_dir();
+    #[cfg(unix)]
+    let root = root.canonicalize().unwrap();
+    let root = root.join(format!("rustide-bank-text-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("file");
+    fs::write(&path, "base").unwrap();
+    let mut file = FileBuffer::open(&path).unwrap();
+    let mut journal = RecoveryJournal::create(root.join("private")).unwrap();
+    file.replace(0..4, "one").unwrap();
+    journal.checkpoint(&file).unwrap();
+    file.replace(0..3, "second").unwrap();
+    journal.checkpoint(&file).unwrap();
+    let damaged = |file: &FileBuffer, offset: usize, byte: u8| {
+        let mut data = record::encode(file, 99).unwrap();
+        let end = data.len() - 4;
+        data[end - offset] = byte;
+        let sum = record::crc32(&data[..end]);
+        data[end..].copy_from_slice(&sum.to_le_bytes());
+        data
+    };
+    let bad_local = damaged(&file, 1, 0xff);
+    write_synced(&mut journal.slots[0].banks[1], &bad_local).unwrap();
+    // Recovery must ignore the higher generation with invalid UTF-8.
+    // Make bank B shorter than A so the next scan also tests shrinking.
+    file.replace(0..6, "3").unwrap();
+    journal.checkpoint(&file).unwrap();
+    let preview = journal.inspect(0).unwrap().unwrap();
+    assert_eq!(preview.record.generation, 2);
+    assert_eq!(preview.text(), "3");
+    assert!(!preview.has_damage());
+
+    let bad_saved = damaged(&file, file.document.text().len() + 1, 0);
+    write_synced(&mut journal.slots[0].banks[0], &bad_saved).unwrap();
+    write_synced(&mut journal.slots[0].banks[1], &bad_local).unwrap();
+    assert!(matches!(journal.checkpoint(&file), Err(InvalidJournal)));
+    for (bank, expected) in journal.slots[0]
+        .banks
+        .iter_mut()
+        .zip([bad_saved, bad_local])
+    {
+        bank.rewind().unwrap();
+        let mut bytes = Vec::new();
+        bank.read_to_end(&mut bytes).unwrap();
+        assert!(bytes == expected);
+    }
+    drop((file, journal));
+    fs::remove_dir_all(root).unwrap();
+}
+
+// Repeat warm reads on the actual bank handles. Separate text ownership
+// from decoding so the cost of retaining the two previews is visible.
+#[cfg(test)]
+fn profile_bank_reads(slot: &mut Slot, draft: &FileBuffer) {
+    use std::time::{Duration, Instant};
+
+    let [mut allocate, mut read, mut decode, mut copy] = [Duration::ZERO; 4];
+    let mut data = Vec::new();
+    for (file, generation) in slot.banks.iter_mut().zip([3, 2]) {
+        let len = file.metadata().unwrap().len();
+        assert!(len <= record::LIMIT as u64);
+        file.rewind().unwrap();
+        let start = Instant::now();
+        prepare_read(&mut data, len as usize);
+        allocate += start.elapsed();
+        let start = Instant::now();
+        file.read_exact(&mut data).unwrap();
+        read += start.elapsed();
+        assert_eq!(file.metadata().unwrap().len(), len);
+        let start = Instant::now();
+        let record = record::decode(&data, |text| text).unwrap();
+        decode += start.elapsed();
+        let start = Instant::now();
+        let saved = std::hint::black_box(record.saved.to_owned());
+        let local = std::hint::black_box(record.local.to_owned());
+        copy += start.elapsed();
+        assert_eq!(record.generation, generation);
+        assert!(saved == record.saved && local == record.local);
+        assert!(saved == draft.document.saved.text());
+        if generation == 3 {
+            assert!(local == draft.document.text());
+        }
+    }
+    eprintln!(
+        "prepare_us={} read_us={} decode_us={} copy_us={}",
+        allocate.as_micros(),
+        read.as_micros(),
+        decode.as_micros(),
+        copy.as_micros()
+    );
+}
+
 // Time the real third checkpoint, then repeat its expensive stages separately
 // on warm files. The stage samples overlap and are not a breakdown by sum.
 #[test]
@@ -579,11 +704,10 @@ fn large_checkpoint_stages() {
 
     let start = Instant::now();
     let slot = &mut journal.slots[0];
-    let (bank, latest, damaged) = slot.latest().unwrap().unwrap();
+    let (bank, latest, damaged) = slot.latest_with(|_| ()).unwrap().unwrap();
     let validation = start.elapsed();
     assert_eq!((bank, latest.generation, damaged), (0, 3, false));
-    assert!(latest.local == file.document.text() && latest.saved == file.document.saved.text());
-    drop(latest);
+    profile_bank_reads(slot, &file);
 
     let start = Instant::now();
     let bytes = record::encode(&file, 3).unwrap();
@@ -597,6 +721,7 @@ fn large_checkpoint_stages() {
     let start = Instant::now();
     write_synced(&mut slot.banks[bank], &bytes).unwrap();
     let write = start.elapsed();
+    drop(bytes);
     drop(journal);
     let mut reopened = RecoveryJournal::open(&store).unwrap();
     let preview = reopened.inspect(0).unwrap().unwrap();

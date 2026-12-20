@@ -10,12 +10,12 @@ const OVERHEAD: usize = 8 + 8 + 16 + 12 + 4;
 pub(super) const LIMIT: usize = OVERHEAD + PATH_LIMIT + 2 * MAX_FILE_BYTES;
 
 #[derive(PartialEq)]
-pub(super) struct Record {
+pub(super) struct Record<T = String> {
     pub generation: u64,
     pub id: [u8; 16],
     pub path: PathBuf,
-    pub saved: String,
-    pub local: String,
+    pub saved: T,
+    pub local: T,
 }
 
 #[cfg(windows)]
@@ -91,13 +91,14 @@ fn take<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
     Some(*chunk)
 }
 
-fn text(data: &[u8]) -> Option<String> {
+fn text(data: &[u8]) -> Option<&str> {
     let s = std::str::from_utf8(data).ok()?;
     validate(s).ok()?;
-    Some(s.to_owned())
+    Some(s)
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Option<Record> {
+// Validate both slices before deciding what text the caller needs to retain.
+pub(super) fn decode<'a, T>(bytes: &'a [u8], retain: impl Fn(&'a str) -> T) -> Option<Record<T>> {
     if !(OVERHEAD..=LIMIT).contains(&bytes.len()) {
         return None;
     }
@@ -122,12 +123,14 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Record> {
     if !path.is_absolute() || path.file_name().is_none() || saved == local {
         return None;
     }
+    let saved = text(saved)?;
+    let local = text(local)?;
     Some(Record {
         generation,
         id,
         path,
-        saved: text(saved)?,
-        local: text(local)?,
+        saved: retain(saved),
+        local: retain(local),
     })
 }
 
@@ -206,11 +209,11 @@ fn checksum_matches_the_bitwise_format_at_every_byte_offset_and_tail_length() {
 fn checksum_reference_and_short_or_hostile_headers() {
     assert_eq!(crc32(b"123456789"), 0xcbf43926);
     for size in 0..OVERHEAD {
-        assert!(decode(&[0; OVERHEAD][..size]).is_none());
+        assert!(decode(&[0; OVERHEAD][..size], str::to_owned).is_none());
     }
     let mut header = [0xff; OVERHEAD];
     header[..8].copy_from_slice(MAGIC);
     let crc = crc32(&header[..OVERHEAD - 4]);
     header[OVERHEAD - 4..].copy_from_slice(&crc.to_le_bytes());
-    assert!(decode(&header).is_none());
+    assert!(decode(&header, str::to_owned).is_none());
 }

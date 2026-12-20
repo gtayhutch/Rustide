@@ -6,6 +6,7 @@
 //! positions before submitting a group of edits against a snapshot.
 
 pub mod agent;
+pub mod compose;
 mod find;
 #[cfg(feature = "local-files")]
 pub mod planning;
