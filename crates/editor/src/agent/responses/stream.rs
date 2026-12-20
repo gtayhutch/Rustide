@@ -69,7 +69,7 @@ impl Stream {
     ) -> Self {
         if let Some(queue) = &mut delivery.queue {
             queue.progress = run.meter().elapsed;
-            // Simulated byte input always passes the built-in event checks.
+            // All queued input passes the built-in event checks.
             decoder = Some(Box::<JsonDecoder>::default());
         }
         Self {

@@ -2,7 +2,8 @@
 //! A service issues a single send operation. No key, header, refresh token
 //! or raw service error is part of the editor interface.
 use super::{
-    Access, Broker, Delivery, Dispatch, Error, Revocation, payload, transport::SimulatedBroker,
+    Access, Broker, Delivery, Dispatch, Error, Revocation, http, payload,
+    transport::{self, SimulatedBroker},
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -67,6 +68,27 @@ pub struct Permit {
 }
 
 impl Permit {
+    /// Reserve one strict HTTP exchange. Submit the approved request and
+    /// response sink without blocking. Close must wake pending host I/O
+    /// without waiting or joining, including on cancellation before submit.
+    pub fn http(
+        settings: http::Settings,
+        close: impl Fn() + Send + Sync + 'static,
+        submit: impl FnOnce(Dispatch<'_>, http::Response) -> Result<(), Access> + Send + 'static,
+    ) -> Result<Self, Access> {
+        settings.check()?;
+        let (queue, output) = transport::http_channel(Box::new(close));
+        let stop = Some(queue.stop_signal());
+        Ok(Self {
+            send: Box::new(move |dispatch| {
+                let delivery = queue.activate(&dispatch)?;
+                submit(dispatch, http::Response::new(output, settings.header_limit))?;
+                Ok(delivery)
+            }),
+            stop,
+        })
+    }
+
     pub fn new(
         send: impl FnOnce(Dispatch<'_>) -> Result<Delivery, Access> + Send + 'static,
     ) -> Self {
@@ -268,8 +290,16 @@ impl Broker for CredentialBroker {
         Ok(())
     }
 
-    fn start(self, dispatch: Dispatch<'_>) -> Result<Delivery, Access> {
+    fn start(self, mut dispatch: Dispatch<'_>) -> Result<Delivery, Access> {
         let permit = self.permit.ok_or(Access::Denied)?;
+        let login = self.lease.login.upgrade().ok_or(Access::Denied)?;
+        let remaining = login
+            .expires
+            .saturating_sub(login.last.load(Ordering::Acquire));
+        if remaining == 0 {
+            return Err(Access::Expired);
+        }
+        dispatch.remaining = dispatch.remaining.min(Duration::from_nanos(remaining));
         if !self.lease.signal.owns(dispatch.authority) {
             return Err(Access::Denied);
         }

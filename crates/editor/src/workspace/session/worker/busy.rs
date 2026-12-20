@@ -259,7 +259,7 @@ fn run(case: Case, parallel: bool) {
         Case::Edit | Case::DuringEdit => "4",
         _ => "3",
     };
-    verify_restart(&project, &home, first_mark);
+    verify_restart(&project, &home, first_mark, None);
     fs::remove_dir_all(root).unwrap();
     eprintln!(
         "busy case={case:?} parallel={parallel} queue_us={} nav_us={} trip_us={} overlap_us={} sync_us={} all_us={} stall_us={}",
@@ -308,7 +308,7 @@ fn settle(
     all
 }
 
-fn verify_restart(project: &Path, home: &Path, first_mark: &str) {
+fn verify_restart(project: &Path, home: &Path, first_mark: &str, mut changed: Option<&[u8]>) {
     let mut reopened = Session::new(project, home).unwrap();
     for slot in 0..RECOVERY_SLOTS {
         let preview = reopened.inspect(slot).unwrap().unwrap();
@@ -319,7 +319,7 @@ fn verify_restart(project: &Path, home: &Path, first_mark: &str) {
         assert!(preview.original_path() == path);
         assert!(preview.saved_text() == base);
         assert!(preview.text().strip_prefix(mark) == Some(&base[1..]));
-        assert!(fs::read(path).unwrap() == base.as_bytes());
+        assert!(fs::read(path).unwrap() == changed.take().unwrap_or(base.as_bytes()));
     }
 }
 

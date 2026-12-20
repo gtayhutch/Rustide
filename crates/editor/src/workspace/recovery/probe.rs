@@ -1,4 +1,5 @@
 //! One-shot test rendezvous on the worker thread that owns this journal.
+use crate::workspace::{FileError, SearchResults};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -60,6 +61,16 @@ struct ProjectRead {
     path: PathBuf,
     edges: SyncSender<Instant>,
     resume: Receiver<()>,
+    chunks: Option<ChunkChecks>,
+}
+
+pub(in crate::workspace) const CHUNK: usize = 64 * 1024;
+pub(in crate::workspace) const PREFIX: usize = 4096;
+
+pub(in crate::workspace) struct ChunkChecks {
+    pub results: SearchResults,
+    pub pause_after: usize,
+    pub consumed: SyncSender<usize>,
 }
 
 pub(in crate::workspace) fn block_project_read(
@@ -67,12 +78,14 @@ pub(in crate::workspace) fn block_project_read(
     edges: SyncSender<Instant>,
     resume: Receiver<()>,
     decoded: SyncSender<()>,
+    chunks: Option<ChunkChecks>,
 ) {
     ARMED.with_borrow_mut(|armed| armed.as_mut().unwrap().decoded = Some(decoded));
     let read = ProjectRead {
         path,
         edges,
         resume,
+        chunks,
     };
     assert!(PROJECT.replace(Some(read)).is_none());
 }
@@ -84,16 +97,39 @@ pub(in crate::workspace) fn project_read(
     replacing: bool,
     reader: &mut io::Take<&File>,
     bytes: &mut Vec<u8>,
-) -> io::Result<()> {
-    if let Some(read) = PROJECT.take() {
-        assert!(!replacing && path == read.path && bytes.is_empty());
-        bytes.resize(4096, 0);
-        reader.read_exact(bytes)?;
-        read.edges.try_send(Instant::now()).unwrap();
-        read.resume.recv_timeout(TIMEOUT).unwrap();
-        read.edges.try_send(Instant::now()).unwrap();
+) -> Result<(), FileError> {
+    let Some(read) = PROJECT.take() else {
+        return Ok(());
+    };
+    assert!(!replacing && path == read.path && bytes.is_empty());
+    bytes.resize(PREFIX, 0);
+    reader.read_exact(bytes)?;
+    let pause_after = read.chunks.as_ref().map_or(0, |check| check.pause_after);
+    let mut completed = 0;
+    loop {
+        if completed == pause_after {
+            read.edges.try_send(Instant::now()).unwrap();
+            read.resume.recv_timeout(TIMEOUT).unwrap();
+            read.edges.try_send(Instant::now()).unwrap();
+        }
+        let Some(check) = &read.chunks else {
+            return Ok(());
+        };
+        // A cancelled prefix must never be treated as a complete file.
+        if let Err(error) = check.results.page() {
+            check.consumed.try_send(bytes.len()).unwrap();
+            return Err(error);
+        }
+        let n = reader.by_ref().take(CHUNK as u64).read_to_end(bytes)?;
+        if n < CHUNK {
+            // EOF or the original size cap. The caller still checks size,
+            // handle, name and saved bytes before accepting the result.
+            reader.set_limit(0);
+            check.consumed.try_send(bytes.len()).unwrap();
+            return Ok(());
+        }
+        completed += 1;
     }
-    Ok(())
 }
 
 pub(in crate::workspace) fn slow_second_read(delayed: SyncSender<(Instant, Instant)>) {

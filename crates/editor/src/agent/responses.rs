@@ -3,6 +3,7 @@
 pub mod credentials;
 mod envelope;
 pub mod framing;
+pub mod http;
 mod payload;
 mod permission;
 mod stream;
@@ -117,9 +118,15 @@ pub struct Dispatch<'a> {
     turn: TurnId,
     body: &'a str,
     authority: &'a Revocation,
+    remaining: Duration,
 }
 
 impl<'a> Dispatch<'a> {
+    /// Upper bound at handoff. Include queueing and connection setup in it.
+    pub fn remaining(&self) -> Duration {
+        self.remaining
+    }
+
     pub fn endpoint(&self) -> &'static str {
         ENDPOINT
     }
@@ -349,6 +356,10 @@ impl<B: Broker> Authorized<B> {
         if prompt.broker.account() != prompt.account {
             return Err(Error::Account);
         }
+        let remaining = prompt
+            .limits()
+            .elapsed
+            .saturating_sub(prompt.run.meter().elapsed);
         prompt.grant.dispatch()?;
         let delivery = prompt
             .broker
@@ -356,6 +367,7 @@ impl<B: Broker> Authorized<B> {
                 turn,
                 body: &prompt.body,
                 authority: &prompt.grant.handle(),
+                remaining,
             })
             .map_err(Error::Access)?;
         Ok(Stream::new(

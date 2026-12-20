@@ -5,6 +5,8 @@
 mod credentials;
 #[path = "support/envelopes.rs"]
 mod envelopes;
+#[path = "disclosure/http.rs"]
+mod http;
 #[path = "disclosure/scheduler.rs"]
 mod scheduler;
 mod support;

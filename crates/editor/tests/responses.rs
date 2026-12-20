@@ -6,6 +6,8 @@ mod credentials;
 mod envelope;
 #[path = "support/envelopes.rs"]
 mod envelopes;
+#[path = "responses/http.rs"]
+mod http;
 #[path = "responses/transport.rs"]
 mod transport;
 
