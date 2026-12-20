@@ -271,7 +271,7 @@ impl RecoveryJournal {
         preview: &Recovery,
         selected: impl AsRef<Path>,
     ) -> Result<FileBuffer, FileError> {
-        let (slot, _) = self.reviewed(preview)?;
+        self.reviewed(preview)?;
         let path = storage::local_path(selected.as_ref())?;
         if path.as_os_str() != preview.original_path().as_os_str() {
             return Err(FileError::RecoveryMismatch);
@@ -314,7 +314,19 @@ impl RecoveryJournal {
             }
             Err(_) => return Err(InvalidJournal),
         }
-        slot.owner = Some(doc.id());
+        self.finish_restore(preview, file)
+    }
+
+    fn finish_restore(
+        &mut self,
+        preview: &Recovery,
+        file: FileBuffer,
+    ) -> Result<FileBuffer, FileError> {
+        // Preparing a large undo group can take time. Only mark the new
+        // document protected while both halves of the comparison still hold.
+        file.check_disk()?;
+        let (slot, _) = self.reviewed(preview)?;
+        slot.owner = Some(file.document.id());
         Ok(file)
     }
 
@@ -487,6 +499,51 @@ fn journal_file(path: &Path, create: bool) -> Result<File, FileError> {
         return Err(InvalidJournal);
     }
     Ok(f)
+}
+
+#[test]
+fn restore_rechecks_the_disk_and_draft_before_claiming_the_slot() {
+    let root = std::env::temp_dir();
+    #[cfg(unix)]
+    let root = root.canonicalize().unwrap();
+    let root = root.join(format!("rustide-restore-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("draft");
+    fs::write(&path, "base").unwrap();
+    let prepared = || {
+        let mut file = FileBuffer::open(&path).unwrap();
+        file.replace(0..4, "mine").unwrap();
+        file
+    };
+    let store = root.join("private");
+    let mut journal = RecoveryJournal::create(&store).unwrap();
+    let index = journal.checkpoint(&prepared()).unwrap();
+    drop(journal);
+    let mut journal = RecoveryJournal::open(&store).unwrap();
+    let preview = journal.inspect(index).unwrap().unwrap();
+
+    // Change the original after reading the baseline for the undo group.
+    let file = prepared();
+    fs::write(&path, "disk").unwrap();
+    let disk = journal.finish_restore(&preview, file);
+    let after_disk = journal.owner(&preview);
+    fs::write(&path, "base").unwrap();
+
+    // A same-size, valid replacement can also arrive in the same bank.
+    let file = prepared();
+    let mut other = prepared();
+    other.replace(0..4, "next").unwrap();
+    let (slot, i) = journal.reviewed(&preview).unwrap();
+    write_synced(&mut slot.banks[i], &record::encode(&other, 1).unwrap()).unwrap();
+    let draft = journal.finish_restore(&preview, file);
+    let after_draft = journal.owner(&preview);
+    let current = journal.inspect(index).unwrap().unwrap();
+    drop((journal, other));
+    fs::remove_dir_all(root).unwrap();
+    assert!(matches!(disk, Err(FileError::Conflict(_))));
+    assert!(matches!(draft, Err(FileError::StaleRecovery)));
+    assert!(after_disk.is_none() && after_draft.is_none());
+    assert_eq!(current.text(), "next");
 }
 
 #[test]

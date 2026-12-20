@@ -238,6 +238,58 @@ fn damaged_review_records_never_block_draft_recovery_or_authorize_a_run() {
 }
 
 #[test]
+fn a_short_second_copy_is_read_only_until_the_next_explicit_decision() {
+    let dir = Fixture::new();
+    let mut worker = dir.worker();
+    let number = run(&worker, |s| {
+        let id = s.open_tab("file").unwrap();
+        let review = propose(s, id, "preview");
+        finish(s, review);
+        s.interrupt_review(review).unwrap();
+        s.close(s.request_close(id).unwrap(), CloseChoice::Discard)
+            .unwrap();
+        review.run.attempt_number().unwrap()
+    });
+    worker.shutdown().unwrap();
+    let path = log_path(&dir);
+    let full = fs::read(&path).unwrap();
+    let half = full.len() / 2;
+    for len in [0, half - 1, half, half + 1, full.len() - 1, full.len() + 1] {
+        let mut bytes = full.clone();
+        bytes.resize(len, 0);
+        fs::write(&path, &bytes).unwrap();
+        let mut worker = dir.worker();
+        let result = run(&worker, |s| s.interrupted_reviews());
+        worker.shutdown().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        if (half..full.len()).contains(&len) {
+            let notices = result.unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].attempt_number(), number);
+            assert_eq!(notices[0].phase(), InterruptedPhase::Reviewing);
+        } else {
+            assert!(matches!(result, Err(FileError::InvalidJournal)));
+        }
+    }
+    fs::write(&path, &full[..half]).unwrap();
+    let mut worker = dir.worker();
+    run(&worker, move |s| {
+        let notices = s.interrupted_reviews().unwrap();
+        s.acknowledge_interruption(&notices[0]).unwrap();
+        let id = s.open_tab("file").unwrap();
+        let fresh = propose(s, id, "new");
+        assert!(fresh.run.attempt_number().unwrap() > number);
+        s.cancel_review(fresh).unwrap();
+        s.close(s.request_close(id).unwrap(), CloseChoice::Discard)
+            .unwrap();
+    });
+    worker.shutdown().unwrap();
+    let repaired = fs::read(&path).unwrap();
+    assert_eq!(repaired.len(), full.len());
+    assert_eq!(repaired[..half], repaired[half..]);
+}
+
+#[test]
 fn restart_selects_the_newer_copy_but_rejects_a_replaced_log() {
     let dir = Fixture::new();
     let leave_notice = || {
@@ -364,27 +416,44 @@ fn losing_privacy_blocks_approval_and_surfaces_failed_cleanup() {
     worker.shutdown().unwrap();
 }
 
+pub(super) fn start_child(files: &[(&str, &str)]) -> RecoveryWorker {
+    let root = std::env::current_dir().unwrap();
+    // A stray flag must never run against existing files or a real home.
+    fs::create_dir(root.join("project")).unwrap();
+    fs::create_dir(root.join("private")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for &(name, text) in files {
+        use std::io::Write;
+        fs::File::create_new(root.join("project").join(name))
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+    RecoveryWorker::start(root.join("project"), root.join("private")).unwrap()
+}
+
+pub(super) fn exit_fixture(dir: &Fixture, flag: &str, test: &str) -> std::path::PathBuf {
+    let root = dir.root.join("crash");
+    fs::create_dir(&root).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(&root)
+        .args(["--exact", test])
+        .env(flag, "1")
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(29));
+    root
+}
+
 #[test]
 fn process_exit_leaves_only_inert_review_metadata() {
     const CHILD: &str = "RUSTIDE_REVIEW_EXIT_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let root = std::env::current_dir().unwrap();
-        // A stray flag must never run against existing files or a real home.
-        fs::create_dir(root.join("project")).unwrap();
-        fs::create_dir(root.join("private")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(root.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        for name in ["file", "stream"] {
-            use std::io::Write;
-            fs::File::create_new(root.join("project").join(name))
-                .unwrap()
-                .write_all(b"private original")
-                .unwrap();
-        }
-        let worker = RecoveryWorker::start(root.join("project"), root.join("private")).unwrap();
+        let worker = start_child(&[("file", "private original"), ("stream", "private original")]);
         let _prompt = run(&worker, |s| {
             let other = s.open_tab("stream").unwrap();
             let running = propose(s, other, "partial replacement");
@@ -406,18 +475,11 @@ fn process_exit_leaves_only_inert_review_metadata() {
         std::process::exit(29);
     }
     let dir = Fixture::new();
-    let root = dir.root.join("crash");
-    fs::create_dir(&root).unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .current_dir(&root)
-        .args([
-            "--exact",
-            "restart::process_exit_leaves_only_inert_review_metadata",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    assert_eq!(child.status.code(), Some(29));
+    let root = exit_fixture(
+        &dir,
+        CHILD,
+        "restart::process_exit_leaves_only_inert_review_metadata",
+    );
     let project = root.join("project");
     let home = root.join("private");
     let path = fs::read_dir(&home)

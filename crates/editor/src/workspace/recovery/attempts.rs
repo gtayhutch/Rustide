@@ -78,14 +78,23 @@ impl Record {
         bytes
     }
 
-    fn decode(bytes: &[u8], project: FileId, id: FileId) -> Option<Self> {
-        let (data, sum) = bytes.split_last_chunk::<4>()?;
-        if bytes.len() != SIZE
-            || crc32(data) != u32::from_le_bytes(*sum)
-            || &data[..8] != MAGIC
-            || data[8..24] != project.encoded()
-            || data[24..40] != id.encoded()
-        {
+    fn read_copy(bytes: &[u8], project: FileId, id: FileId) -> Result<Option<Self>, FileError> {
+        if bytes.len() != SIZE {
+            return Ok(None);
+        }
+        let (data, sum) = bytes.split_last_chunk::<4>().ok_or(InvalidJournal)?;
+        if crc32(data) != u32::from_le_bytes(*sum) {
+            return Ok(None);
+        }
+        // A complete, checksummed foreign or unsupported record is not a
+        // torn write. Never authorize overwriting it via its sibling.
+        Self::decode(data, project, id)
+            .map(Some)
+            .ok_or(InvalidJournal)
+    }
+
+    fn decode(data: &[u8], project: FileId, id: FileId) -> Option<Self> {
+        if &data[..8] != MAGIC || data[8..24] != project.encoded() || data[24..40] != id.encoded() {
             return None;
         }
         let sequence = u64::from_le_bytes(data[40..48].try_into().ok()?);
@@ -127,15 +136,19 @@ pub(super) struct Log {
 // Sync both copies before granting a new identity to a live attempt. A
 // process exit between writes can leave one newer or torn copy. Always
 // replace the damaged/older one first, preserving the last readable state.
-fn read(file: &mut File, project: FileId, id: FileId) -> Result<(Record, usize), FileError> {
-    if file.metadata()?.len() != (2 * SIZE) as u64 {
+fn read(
+    file: &mut (impl Read + Seek),
+    project: FileId,
+    id: FileId,
+) -> Result<(Record, usize), FileError> {
+    file.rewind()?;
+    let mut bytes = Vec::with_capacity(2 * SIZE + 1);
+    file.take((2 * SIZE + 1) as u64).read_to_end(&mut bytes)?;
+    if !(SIZE..=2 * SIZE).contains(&bytes.len()) {
         return Err(InvalidJournal);
     }
-    file.rewind()?;
-    let mut bytes = [0; SIZE * 2];
-    file.read_exact(&mut bytes)?;
-    let a = Record::decode(&bytes[..SIZE], project, id);
-    let b = Record::decode(&bytes[SIZE..], project, id);
+    let a = Record::read_copy(&bytes[..SIZE], project, id)?;
+    let b = Record::read_copy(&bytes[SIZE..], project, id)?;
     match (a, b) {
         (Some(a), Some(b)) if a == b => Ok((a, 0)),
         (Some(a), Some(b)) if a.sequence.checked_sub(b.sequence) == Some(1) => Ok((a, 1)),
@@ -191,6 +204,18 @@ impl RecoveryJournal {
         create: bool,
         change: impl FnOnce(&mut Record, &Arc<()>) -> Result<T, FileError>,
     ) -> Result<(FileId, T), FileError> {
+        self.update_with(create, change, |file, bytes| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+    }
+
+    fn update_with<T>(
+        &mut self,
+        create: bool,
+        change: impl FnOnce(&mut Record, &Arc<()>) -> Result<T, FileError>,
+        mut write_copy: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<(FileId, T), FileError> {
         let (mut record, first, id) = self.attempts(create)?.ok_or(InvalidJournal)?;
         let log = self.attempts.as_ref().ok_or(InvalidJournal)?;
         record.sequence = record.sequence.checked_add(1).ok_or(InvalidJournal)?;
@@ -204,8 +229,7 @@ impl RecoveryJournal {
                 return Err(InvalidJournal);
             }
             log.file.seek(SeekFrom::Start((index * SIZE) as u64))?;
-            log.file.write_all(&bytes)?;
-            log.file.sync_all()?;
+            write_copy(&mut log.file, &bytes)?;
             log.file.seek(SeekFrom::Start((index * SIZE) as u64))?;
             let mut found = [0; SIZE];
             log.file.read_exact(&mut found)?;
@@ -286,5 +310,169 @@ impl RecoveryJournal {
             Ok(())
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> FileId {
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        super::super::Info::of(&file).unwrap().id
+    }
+
+    #[test]
+    fn restart_at_every_byte_of_creation_and_both_overwrites() {
+        let id = identity();
+        let recover = |bytes: &[u8]| read(&mut io::Cursor::new(bytes), id, id);
+        let mut old = Record::default();
+        let empty = old.encode(id, id).repeat(2);
+        for len in 0..=empty.len() {
+            let result = recover(&empty[..len]);
+            if len < SIZE {
+                assert!(matches!(result, Err(InvalidJournal)));
+            } else {
+                let (record, first) = result.unwrap();
+                assert!(record == old);
+                assert_eq!(first, usize::from(len < empty.len()));
+            }
+        }
+
+        let entry = |number, phase| Entry {
+            number,
+            phase,
+            revision: 18,
+            file: id.encoded(),
+        };
+        let other = entry(1, InterruptedPhase::Running);
+        let running = entry(2, InterruptedPhase::Running);
+        let ready = entry(2, InterruptedPhase::Reviewing);
+        for entries in [
+            vec![other],
+            vec![other, running],
+            vec![other, ready],
+            vec![ready],
+            vec![],
+        ] {
+            let next = Record {
+                sequence: old.sequence + 1,
+                entries,
+            };
+            let before = old.encode(id, id);
+            let after = next.encode(id, id);
+            // Simulate a short overwrite, including the unwritten old tail.
+            // After the first sync even a torn second write must retain next.
+            for first in [0, 1] {
+                let mut image = before.repeat(2);
+                for index in [first, 1 - first] {
+                    for count in 0..=SIZE {
+                        let offset = index * SIZE;
+                        image[offset..offset + count].copy_from_slice(&after[..count]);
+                        let (found, repair) = recover(&image).unwrap();
+                        if index == first && image[offset..offset + SIZE] != after {
+                            assert!(found == old);
+                        } else {
+                            assert!(found == next);
+                        }
+                        if image[..SIZE] != image[SIZE..] {
+                            let preserved = (1 - repair) * SIZE;
+                            assert_eq!(image[preserved..preserved + SIZE], found.encode(id, id));
+                        }
+                    }
+                }
+            }
+            old = next;
+        }
+    }
+
+    #[test]
+    fn a_failed_write_never_returns_a_live_attempt_even_if_one_copy_survives() {
+        use crate::workspace::Anchor;
+        let temp = std::env::temp_dir();
+        #[cfg(unix)]
+        let temp = temp.canonicalize().unwrap();
+        let parent = temp.join(format!("rustide-attempts-{}", std::process::id()));
+        let builder = &mut fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&parent).unwrap();
+        let project = identity();
+        let bind = |journal: RecoveryJournal| {
+            journal
+                .bind_home(Anchor::open(&parent).unwrap(), project)
+                .unwrap()
+        };
+        for failed in [1, 2] {
+            for written in [0, 48, SIZE - 1, SIZE] {
+                let store = parent.join(format!("{failed}-{written}"));
+                let mut journal = bind(RecoveryJournal::create(&store).unwrap());
+                let (_, other) = journal.start_attempt(project, 17).unwrap();
+                let mut writes = 0;
+                let result = journal.update_with(
+                    true,
+                    |record, _| {
+                        record.entries.push(Entry {
+                            number: record.sequence,
+                            file: project.encoded(),
+                            revision: 18,
+                            phase: InterruptedPhase::Running,
+                        });
+                        Ok(record.sequence)
+                    },
+                    |file, bytes| {
+                        writes += 1;
+                        if writes == failed {
+                            file.write_all(&bytes[..written])?;
+                            return Err(io::Error::other("injected write or sync failure"));
+                        }
+                        file.write_all(bytes)?;
+                        file.sync_all()
+                    },
+                );
+                assert!(matches!(result, Err(FileError::Io(_))));
+                assert_eq!(writes, failed);
+                let published = failed == 2 || written == SIZE;
+                if published {
+                    // The live worker cannot silently adopt an uncertain result.
+                    assert!(matches!(journal.notices(), Err(InvalidJournal)));
+                }
+                drop(journal);
+                let mut reopened = bind(RecoveryJournal::open(&store).unwrap());
+                let notices = reopened.notices().unwrap();
+                assert_eq!(notices.len(), 1 + usize::from(published));
+                assert_eq!(notices[0].attempt_number(), other);
+                let (_, fresh) = reopened.start_attempt(project, 19).unwrap();
+                assert!(notices.iter().all(|n| n.attempt_number() < fresh));
+                drop(reopened);
+                let bytes = fs::read(store.join("attempts")).unwrap();
+                assert_eq!(bytes[..SIZE], bytes[SIZE..]);
+            }
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn a_valid_sibling_cannot_authorize_overwriting_an_incompatible_record() {
+        let id = identity();
+        let valid = Record::default().encode(id, id);
+        for index in [0, 8, 24, 48] {
+            let mut incompatible = valid.clone();
+            incompatible[index] ^= 1;
+            let sum = crc32(&incompatible[..SIZE - 4]);
+            incompatible[SIZE - 4..].copy_from_slice(&sum.to_le_bytes());
+            for image in [
+                [&valid[..], &incompatible[..]],
+                [&incompatible[..], &valid[..]],
+            ] {
+                assert!(matches!(
+                    read(&mut io::Cursor::new(image.concat()), id, id),
+                    Err(InvalidJournal)
+                ));
+            }
+        }
     }
 }

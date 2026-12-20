@@ -4,6 +4,8 @@
 #[path = "review/restart.rs"]
 mod restart;
 mod support;
+#[path = "review/walkthrough.rs"]
+mod walkthrough;
 
 use rustide_editor::DocumentId;
 use rustide_editor::agent::{Call, Failure, Limits, Part, Scripted, State};
