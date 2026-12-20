@@ -56,6 +56,12 @@ jobs:
                           for name, record in review["packages"].items()}
               return sources == expected
 
+          def matches_active_profile(active, review):
+              expected = {(name, "v" + record["version"])
+                          for name, record in review["packages"].items()
+                          if record.get("active", True)}
+              return active == expected and all(name != "dispatch2" for name, _ in active)
+
           def inventory(manifest, *features, review=None):
               # Metadata alone can overcount optional or inactive packages. Check the
               # actual build edges before reporting executable compiler inputs.
@@ -101,6 +107,14 @@ jobs:
                   rows.add(f"{' '.join(key)} | {pkg['license']} | {flags}".rstrip())
               if not active:
                   raise SystemExit("Empty target graph")
+              if review is not None:
+                  # Weak optional edges can keep dispatch2 in metadata and the lock.
+                  # Verify actual build edges independently of refreshed file hashes.
+                  if not matches_active_profile(active, review):
+                      raise SystemExit("Review changed active AppKit dependencies")
+                  if matches_active_profile(active | {("dispatch2", "v0.3.1")}, review):
+                      raise SystemExit("Reactivating dispatch2 passed the modal check")
+                  print("Inactive locked packages", sorted(set(sources) - active))
               print(root, *features, "packages", len(active),
                     "build scripts", len(scripts), "proc macros", len(macros))
               print("Build scripts", sorted(scripts))
@@ -127,7 +141,7 @@ jobs:
               if rows != (profile / "inventory.txt").read_text().splitlines():
                   raise SystemExit("Review the changed AppKit dependency profile")
               if review["decision"] == "blocked":
-                  print("::notice::AppKit inventory verified. Native compilation remains blocked.")
+                  print("::notice::AppKit modal inventory verified. Native compilation remains blocked.")
 
           # Historical comparison only. Never run a toolkit build in this job.
           inventory(Path("prototypes/iced/Cargo.toml"))

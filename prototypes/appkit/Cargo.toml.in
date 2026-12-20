@@ -15,11 +15,9 @@ publish = false
 workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-dispatch2 = { version = "=0.3.1", default-features = false, features = ["std"] }
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "NSRange"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
-    "std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder",
-    "NSRunningApplication", "NSScrollView", "NSText", "NSTextInputClient",
-    "NSTextView", "NSView", "NSViewController", "NSWindow",
+    "std", "NSAlert", "NSApplication", "NSResponder", "NSRunningApplication",
+    "NSText", "NSTextView", "NSView",
 ] }

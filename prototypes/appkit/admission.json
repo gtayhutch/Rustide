@@ -1,17 +1,17 @@
 {
   "date": "2026-12-20",
   "target": "aarch64-apple-darwin",
-  "scope": "One controller-backed window with fixed, selectable, read-only text",
+  "scope": "One synchronous NSAlert with fixed, selectable read-only text and the default OK button",
   "decision": "blocked",
   "criterion": "safe-to-deploy",
   "inputs_sha256": {
-    "Cargo.toml.in": "bb4848badf27958a7179b67a39bb4f2ba65d95b4da9053db795ca28a6a36add4",
-    "Cargo.lock": "04f139dfc0010a834189fea85eb414d09a1c9cc25ea4f855d8603bc688578104",
-    "inventory.txt": "a4903c02fd22bbede68c48e5cd26ebb810c086d4c9d3af55143056528023963e"
+    "Cargo.toml.in": "0202e9c244d18e4caec61b913806c9b23143dabdccfb3d128a93b9b6dd090dfb",
+    "Cargo.lock": "65ac15f736cd602bae93fcddfce0d8f018fd74d7b6d017dd2c7bfe75913adb6f",
+    "inventory.txt": "e259de69fcb2a63b0c16c948f68bcbbf5d53477b0e14a12e8f622e5c1fa092e5"
   },
   "advisory_database": "https://github.com/RustSec/advisory-db/tree/0be408651fa6643acfc833cda80b1c1e54080dc5",
   "strict_audit": "passed",
-  "review_scope": "Static assessment and isolated cargo-vet replay only. No trust grants.",
+  "review_scope": "Static assessment and frozen three-peer comparison. No trust grants. The target tree determines active packages.",
   "peer_records": {
     "firefox": "https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/supply-chain/audits.toml#L5405-L5482",
     "pebble": "https://github.com/Skyline-9/pebble/blob/7d538cad81fc5a2657f886e7075d71503253c528/supply-chain/audits.toml#L70-L74",
@@ -27,9 +27,10 @@
       "version": "0.3.1",
       "source": "https://github.com/madsmtm/objc2/tree/8852b424193ca41602281b3d7540d7c8ed51e49a/crates/dispatch2",
       "generated": "https://github.com/madsmtm/objc2-generated/tree/872de032903eec3d718cfd3b35056b010c02e4cb/Dispatch",
-      "blocker": "Missing deployment review. Four deferred callbacks lack the required lifetime bound in this release.",
+      "blocker": "Lockfile only through the weak dispatch2?/objc2 feature. Missing deployment review. Reject activation of this release.",
       "issue": "https://github.com/madsmtm/objc2/issues/894",
-      "upstream_fix": "https://github.com/madsmtm/objc2/commit/02c77f020208e3c26c5b83cfdf019bf62f34d077"
+      "upstream_fix": "https://github.com/madsmtm/objc2/commit/02c77f020208e3c26c5b83cfdf019bf62f34d077",
+      "active": false
     },
     "objc2": {
       "version": "0.6.5",
@@ -40,7 +41,23 @@
       "version": "0.3.2",
       "source": "https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-app-kit",
       "generated": "https://github.com/madsmtm/objc2-generated/tree/4c2d6fb86d17ed4b4b7e68e80994788b60521987/AppKit",
-      "blocker": "Missing deployment review. The controller-backed window requires explicit retention. Safe close notification and event-loop shutdown remain unproven."
+      "blocker": "No qualifying audit or reviewed delta for this release. NSAlert.runModal returns synchronously without a Rust callback.",
+      "entry_points": [
+        "NSApplication.sharedApplication",
+        "NSApplication.setActivationPolicy",
+        "NSApplication.activate",
+        "NSTextView.initWithFrame",
+        "NSText.setString",
+        "NSTextView.setRichText",
+        "NSTextView.setImportsGraphics",
+        "NSTextView.setAllowsUndo",
+        "NSTextView.setEditable",
+        "NSTextView.setSelectable",
+        "NSAlert.new",
+        "NSAlert.setMessageText",
+        "NSAlert.setAccessoryView",
+        "NSAlert.runModal"
+      ]
     },
     "objc2-core-foundation": {
       "version": "0.3.2",
@@ -57,8 +74,9 @@
       "version": "0.3.2",
       "source": "https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-foundation",
       "generated": "https://github.com/madsmtm/objc2-generated/tree/4c2d6fb86d17ed4b4b7e68e80994788b60521987/Foundation",
-      "evidence": "Firefox 0.3.2 covers the generator. Check exact NSString and geometry contracts independently."
+      "evidence": "Firefox 0.3.2 covers the generator. Use only fixed UTF-8 input. Exclude native string conversion and formatting pending review of issue 904.",
+      "issue": "https://github.com/madsmtm/objc2/issues/904"
     }
   },
-  "recheck": "Require reviewed deployment evidence, removal or repair of affected dispatch callbacks, and a demonstrated safe close path before building."
+  "recheck": "Require deployment evidence for objc2-app-kit, review the exact generated calls and string restrictions, and reconfirm dispatch2 is inactive before building."
 }
