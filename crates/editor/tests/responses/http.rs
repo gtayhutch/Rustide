@@ -1,3 +1,6 @@
+#[path = "http/h2.rs"]
+mod h2;
+
 use super::*;
 use rustide_editor::agent::responses::{
     DeliveryStep,
@@ -33,6 +36,10 @@ fn replay() -> Replay {
 }
 
 fn configured(settings: Settings) -> Replay {
+    with_wake(settings, || {})
+}
+
+fn with_wake(settings: Settings, wake: impl Fn() + Send + Sync + Clone + 'static) -> Replay {
     let mut host = CredentialHost::with_clock(|| Duration::ZERO);
     let (tx, rx) = sync_channel(1);
     let closed = Arc::new(AtomicU64::new(0));
@@ -43,10 +50,12 @@ fn configured(settings: Settings) -> Replay {
         move |_| {
             let tx = tx.clone();
             let count = count.clone();
+            let wake = wake.clone();
             Permit::http(
                 settings,
                 move || {
                     count.fetch_add(1, Ordering::AcqRel);
+                    wake();
                 },
                 move |request, response| {
                     assert_eq!(request.endpoint(), ENDPOINT);

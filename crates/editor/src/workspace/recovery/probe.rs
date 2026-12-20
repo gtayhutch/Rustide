@@ -11,6 +11,39 @@ thread_local! {
     // Stays on the session thread while the journal probe moves to its helper.
     static PROJECT: RefCell<Option<ProjectRead>> = const { RefCell::new(None) };
     static CONSUMED: Cell<Option<usize>> = const { Cell::new(None) };
+    static NAVIGATION: RefCell<Option<Vec<(Stage, Instant)>>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::workspace) enum Stage {
+    Opened,
+    Read,
+    Validated,
+    Compared,
+    Resolved,
+}
+
+pub(in crate::workspace) fn stage(stage: Stage) {
+    NAVIGATION.with_borrow_mut(|slot| {
+        if let Some(times) = slot {
+            assert!(times.len() < 5);
+            times.push((stage, Instant::now()));
+        }
+    });
+}
+
+pub(in crate::workspace) fn profile_navigation<T>(run: impl FnOnce() -> T) -> (T, [Instant; 5]) {
+    assert!(NAVIGATION.replace(Some(Vec::with_capacity(5))).is_none());
+    let result = run();
+    let trace = NAVIGATION.take().unwrap();
+    let mut steps = trace.into_iter();
+    use Stage::*;
+    let times = [Opened, Read, Validated, Compared, Resolved].map(|expected| {
+        let (actual, time) = steps.next().unwrap();
+        assert_eq!(actual, expected);
+        time
+    });
+    (result, times)
 }
 
 pub(in crate::workspace) fn consumed() -> Option<usize> {
@@ -84,6 +117,9 @@ pub(in crate::workspace) enum Point {
 }
 
 pub(in crate::workspace) fn pause_at(point: Point) {
+    if point == Point::BeforeCommit {
+        stage(Stage::Resolved);
+    }
     if PROJECT.with_borrow(|probe| probe.as_ref().is_some_and(|p| p.point == point)) {
         let read = PROJECT.take().unwrap();
         read.edges.try_send(Instant::now()).unwrap();

@@ -284,6 +284,8 @@ impl FileBuffer {
                 file.observe_links(&self.anchor);
                 if file.id == self.file_id() && file.bytes == self.document.saved.text().as_bytes()
                 {
+                    #[cfg(test)]
+                    recovery::probe::stage(recovery::probe::Stage::Compared);
                     return Ok(file);
                 }
                 (Some(file.bytes), Some(file.id))

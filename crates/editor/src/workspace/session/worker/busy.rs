@@ -2,6 +2,7 @@
 mod admission;
 mod blocked;
 mod ordinary;
+mod profile;
 use super::{
     FileError, RECOVERY_SLOTS, RecoveryWorker, Session, State, overlap, workspace_fixture,
 };

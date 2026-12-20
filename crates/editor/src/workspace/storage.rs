@@ -192,6 +192,8 @@ impl DiskFile {
         if let Access::Navigate(check) = access {
             check()?;
         }
+        #[cfg(test)]
+        super::recovery::probe::stage(super::recovery::probe::Stage::Opened);
         let mut bytes = Vec::with_capacity(info.len() as usize);
         let mut reader = (&handle).take(MAX_FILE_BYTES as u64 + 1);
         #[cfg(test)]
@@ -214,6 +216,8 @@ impl DiskFile {
         }
         #[cfg(test)]
         super::recovery::probe::progress(bytes.len());
+        #[cfg(test)]
+        super::recovery::probe::stage(super::recovery::probe::Stage::Read);
         if bytes.len() > MAX_FILE_BYTES {
             return Err(FileError::TooLarge);
         }
@@ -222,6 +226,8 @@ impl DiskFile {
         if named.id != held.id {
             return Err(FileError::StaleSave);
         }
+        #[cfg(test)]
+        super::recovery::probe::stage(super::recovery::probe::Stage::Validated);
         Ok(Self {
             handle,
             id: held.id,
