@@ -1,11 +1,16 @@
 //! Headless, in-memory proposal review. The host alone owns the live document.
 //! No path, workspace handle, save or command capability crosses this boundary.
+mod context;
+mod meter;
 mod provider;
+pub use context::{Change, History, MAX_INSTRUCTION_BYTES, MAX_INSTRUCTIONS, MAX_SUMMARY_BYTES};
+pub use meter::{Limits, MAX_CONTEXT_BYTES, Meter, Pause, Price, Source, Usage};
 pub use provider::{Call, Frame, Part, Provider, Request, Scripted};
 
 use crate::{Document, Edit, EditError, Snapshot};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub const MAX_TURNS: usize = 8;
 pub const MAX_FRAMES: usize = 1024;
@@ -58,6 +63,12 @@ pub struct Preview<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
     InvalidGoal,
+    InvalidInstruction,
+    TurnInProgress,
+    InvalidHistory,
+    InvalidLimits,
+    InvalidUsage,
+    InvalidClock,
     InvalidRange,
     StaleDocument,
     OutOfScope,
@@ -82,6 +93,12 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::InvalidGoal => "Enter a nonempty goal without NUL bytes.",
+            Self::InvalidInstruction => "Enter a nonempty instruction without NUL bytes.",
+            Self::TurnInProgress => "Send instructions between requests.",
+            Self::InvalidHistory => "Only one complete, visible exchange can change per turn.",
+            Self::InvalidLimits => "The requested limits exceed the harness bounds.",
+            Self::InvalidUsage => "The adapter supplied invalid or duplicate usage.",
+            Self::InvalidClock => "The run clock moved backwards.",
             Self::InvalidRange => "Select a valid UTF-8 range without NUL bytes.",
             Self::StaleDocument => "The document or revision changed. Start a new review.",
             Self::OutOfScope => "The proposed change exceeds the approved selection.",
@@ -109,6 +126,7 @@ impl std::error::Error for Failure {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Running,
+    Paused(Pause),
     Reviewing,
     Explained,
     Accepted,
@@ -121,6 +139,8 @@ pub enum State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
     Requested(TurnId),
+    Paused(Pause),
+    Usage,
     Text,
     Receiving,
     Ignored,
@@ -148,6 +168,9 @@ pub struct Run<P> {
     base: Snapshot,
     range: Range<usize>,
     goal: String,
+    context: context::Context,
+    budget: meter::Budget,
+    text_start: usize,
     provider: P,
     state: State,
     turns: usize,
@@ -168,7 +191,23 @@ impl<P: Provider> Run<P> {
         goal: &str,
         provider: P,
     ) -> Result<Self, Failure> {
+        let start = Instant::now();
+        Self::with_limits(base, range, goal, provider, Limits::default(), move || {
+            start.elapsed()
+        })
+    }
+
+    /// The host supplies a monotonic elapsed time measured from this run's start.
+    pub fn with_limits(
+        base: &Snapshot,
+        range: Range<usize>,
+        goal: &str,
+        provider: P,
+        limits: Limits,
+        clock: impl Fn() -> Duration + 'static,
+    ) -> Result<Self, Failure> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        let budget = meter::Budget::new(limits, clock)?;
         if goal.len() > MAX_GOAL_BYTES
             || base.text().len() > MAX_DOCUMENT_BYTES
             || range.len() > MAX_SELECTION_BYTES
@@ -193,6 +232,9 @@ impl<P: Provider> Run<P> {
             base: base.clone(),
             range,
             goal: goal.to_owned(),
+            context: context::Context::default(),
+            budget,
+            text_start: 0,
             provider,
             state: State::Running,
             turns: 0,
@@ -223,6 +265,38 @@ impl<P: Provider> Run<P> {
         &self.text
     }
 
+    /// Host action at a request boundary. Instructions are append-only.
+    pub fn instruct(&mut self, instruction: &str) -> Result<(), Failure> {
+        if self.state != State::Running {
+            return Err(Failure::NotRunning);
+        }
+        if self.next_sequence.is_some() {
+            return Err(Failure::TurnInProgress);
+        }
+        self.context.instruct(instruction)
+    }
+
+    pub fn instructions(&self) -> &[String] {
+        &self.context.instructions
+    }
+    pub fn history(&self) -> &[History] {
+        &self.context.history
+    }
+    pub fn changes(&self) -> &[Change] {
+        &self.context.changes
+    }
+    pub fn meter(&self) -> Meter {
+        self.budget.meter
+    }
+    pub fn context_bytes(&self) -> usize {
+        self.goal.len() + self.range.len() + self.context.bytes()
+    }
+
+    fn pause(&mut self, reason: Pause) -> Event {
+        self.finish(State::Paused(reason));
+        Event::Paused(reason)
+    }
+
     /// Pull one bounded event. Check the current host snapshot between pulls.
     pub fn advance(&mut self, live: &Snapshot) -> Result<Event, Failure> {
         if self.state != State::Running {
@@ -247,33 +321,64 @@ impl<P: Provider> Run<P> {
         Ok(self.state)
     }
 
+    fn request(&mut self) -> Result<Event, Failure> {
+        if self.turns == self.budget.limits.turns {
+            return Err(Failure::TurnLimit);
+        }
+        let context_bytes = self.context_bytes();
+        if context_bytes > self.budget.limits.context_bytes {
+            return Ok(self.pause(Pause::ContextLimit));
+        }
+        let turn = TurnId {
+            run: self.id,
+            number: self.turns + 1,
+        };
+        let price = self.provider.price(turn);
+        if self.budget.expired()? {
+            return Ok(self.pause(Pause::TimeLimit));
+        }
+        if let Err(reason) = self.budget.reserve(price) {
+            return Ok(self.pause(reason));
+        }
+        self.turns += 1;
+        self.text_start = self.text.len();
+        self.provider.begin(Request {
+            turn,
+            goal: &self.goal,
+            instructions: &self.context.instructions,
+            history: &self.context.history,
+            limits: self.budget.limits,
+            meter: self.budget.meter,
+            context_bytes,
+            document: self.base.id(),
+            revision: self.base.revision(),
+            range: self.range.clone(),
+            selection: &self.base.text()[self.range.clone()],
+            previous: self.previous,
+        });
+        self.next_sequence = Some(0);
+        if self.budget.expired()? {
+            return Ok(self.pause(Pause::TimeLimit));
+        }
+        Ok(Event::Requested(turn))
+    }
+
     fn step(&mut self) -> Result<Event, Failure> {
+        if self.budget.expired()? {
+            return Ok(self.pause(Pause::TimeLimit));
+        }
         if self.frames == MAX_FRAMES {
             return Err(Failure::FrameLimit);
         }
         let Some(sequence) = self.next_sequence else {
-            if self.turns == MAX_TURNS {
-                return Err(Failure::TurnLimit);
-            }
-            self.turns += 1;
-            let turn = TurnId {
-                run: self.id,
-                number: self.turns,
-            };
-            self.provider.begin(Request {
-                turn,
-                goal: &self.goal,
-                document: self.base.id(),
-                revision: self.base.revision(),
-                range: self.range.clone(),
-                selection: &self.base.text()[self.range.clone()],
-                previous: self.previous,
-            });
-            self.next_sequence = Some(0);
-            return Ok(Event::Requested(turn));
+            return self.request();
         };
         self.frames += 1;
-        let frame = self.provider.pull().ok_or(Failure::Interrupted)?;
+        let frame = self.provider.pull();
+        if self.budget.expired()? {
+            return Ok(self.pause(Pause::TimeLimit));
+        }
+        let frame = frame.ok_or(Failure::Interrupted)?;
         if frame.turn.run != self.id || frame.turn.number < self.turns {
             return Ok(Event::Ignored);
         }
@@ -306,7 +411,24 @@ impl<P: Provider> Run<P> {
                 text.push_str(&chunk);
                 Ok(Event::Receiving)
             }
-            Part::Complete => self.complete(),
+            Part::Revise { turn, summary } => {
+                self.context.stage(turn, summary)?;
+                Ok(Event::Receiving)
+            }
+            Part::Usage(usage) => {
+                self.budget.report(usage)?;
+                if let (Some(spent), Some(cap)) =
+                    (self.meter().cost_micros, self.budget.limits.cost_micros)
+                    && spent > cap
+                {
+                    return Ok(self.pause(Pause::CostLimit));
+                }
+                Ok(Event::Usage)
+            }
+            Part::Complete => {
+                self.budget.settle();
+                self.complete(frame.turn)
+            }
             Part::Interrupted => Err(Failure::Interrupted),
             Part::Refused => Err(Failure::Refused),
             Part::UnsupportedAction => Err(Failure::UnsupportedAction),
@@ -336,15 +458,20 @@ impl<P: Provider> Run<P> {
         Ok(())
     }
 
-    fn complete(&mut self) -> Result<Event, Failure> {
+    fn complete(&mut self, turn: TurnId) -> Result<Event, Failure> {
         self.next_sequence = None;
+        // The protected prefix fit before dispatch and cannot change mid-turn.
+        let remaining = self.budget.limits.context_bytes - self.goal.len() - self.range.len();
         let Some(edit) = self.pending.take() else {
+            if self.completed.is_empty() && self.text.trim().is_empty() {
+                return Err(Failure::Incomplete);
+            }
+            if !self.context.commit(None, remaining) {
+                return Ok(self.pause(Pause::ContextLimit));
+            }
             if let Some(candidate) = self.completed.last() {
                 self.state = State::Reviewing;
                 return Ok(Event::Reviewing(candidate.receipt.proposal));
-            }
-            if self.text.trim().is_empty() {
-                return Err(Failure::Incomplete);
             }
             self.state = State::Explained;
             return Ok(Event::Explained);
@@ -354,31 +481,44 @@ impl<P: Provider> Run<P> {
         if text.len() != call.bytes {
             return Err(Failure::Incomplete);
         }
-        if let Some(old) = self
+        let existing = self
             .completed
             .iter()
-            .find(|old| old.receipt.call == call.id)
-        {
+            .find(|old| old.receipt.call == call.id);
+        let receipt = if let Some(old) = existing {
             if call != old.call || text != old.text {
                 return Err(Failure::ReusedCallId);
             }
-            self.previous = Some(old.receipt);
-            return Ok(Event::Reused(old.receipt));
+            old.receipt
+        } else {
+            if self.base.text()[call.range.clone()] == text {
+                return Err(Failure::NoChange);
+            }
+            Receipt {
+                call: call.id,
+                proposal: ProposalId(self.id, self.proposals + 1),
+            }
+        };
+        let exchange = History::Exchange {
+            turn,
+            text: self.text[self.text_start..].to_owned(),
+            call: call.clone(),
+            replacement: text.clone(),
+            receipt,
+        };
+        if !self.context.commit(Some(exchange), remaining) {
+            return Ok(self.pause(Pause::ContextLimit));
         }
-        if self.base.text()[call.range.clone()] == text {
-            return Err(Failure::NoChange);
+        self.previous = Some(receipt);
+        if existing.is_some() {
+            return Ok(Event::Reused(receipt));
         }
         self.proposals += 1;
-        let receipt = Receipt {
-            call: call.id,
-            proposal: ProposalId(self.id, self.proposals),
-        };
         self.completed.push(Completed {
             call,
             text,
             receipt,
         });
-        self.previous = Some(receipt);
         Ok(Event::Proposed(receipt))
     }
 
@@ -436,6 +576,7 @@ impl<P: Provider> Run<P> {
     }
 
     fn finish(&mut self, state: State) {
+        self.budget.settle();
         self.pending = None;
         self.completed.clear();
         self.previous = None;

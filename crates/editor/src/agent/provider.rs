@@ -1,14 +1,20 @@
 //! Typed, pull-based provider boundary. Content-bearing inputs deliberately
 //! have no Debug implementation. A provider never receives a whole snapshot.
 
-use super::{Receipt, TurnId};
+use super::{History, Limits, Meter, Price, Receipt, TurnId, Usage};
 use crate::DocumentId;
 use std::ops::Range;
 
 /// One host-authorized turn. All offsets refer to the captured document.
+#[derive(Clone)]
 pub struct Request<'a> {
     pub turn: TurnId,
     pub goal: &'a str,
+    pub instructions: &'a [String],
+    pub history: &'a [History],
+    pub limits: Limits,
+    pub meter: Meter,
+    pub context_bytes: usize,
     pub document: DocumentId,
     pub revision: u64,
     pub range: Range<usize>,
@@ -33,6 +39,13 @@ pub enum Part {
     Text(String),
     ProposeEdit(Call),
     Replacement(String),
+    /// Replace a whole visible exchange with untrusted text, or prune it.
+    Revise {
+        turn: TurnId,
+        summary: Option<String>,
+    },
+    /// Trusted adapter metadata only. Never parse usage from model text.
+    Usage(Usage),
     Complete,
     Refused,
     UnsupportedAction,
@@ -49,6 +62,11 @@ pub struct Frame {
 /// Trusted host adapter for bounded, synchronous offline fixtures. Each pull
 /// produces at most one fragment. End of input implies interruption.
 pub trait Provider {
+    /// Local, side-effect-free estimate. A missing quote fails closed under a cap.
+    fn price(&self, _turn: TurnId) -> Price {
+        Price::Unknown
+    }
+
     fn begin(&mut self, request: Request<'_>);
     fn pull(&mut self) -> Option<Frame>;
 }
@@ -71,6 +89,10 @@ impl<I: Iterator<Item = Part>> Scripted<I> {
 }
 
 impl<I: Iterator<Item = Part>> Provider for Scripted<I> {
+    fn price(&self, _turn: TurnId) -> Price {
+        Price::Free
+    }
+
     fn begin(&mut self, request: Request<'_>) {
         self.turn = Some(request.turn);
         self.sequence = 0;

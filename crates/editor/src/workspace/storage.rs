@@ -210,6 +210,7 @@ impl DiskFile {
 
 pub(super) struct Staged {
     path: PathBuf,
+    parent: Explorer,
     handle: Option<File>,
     published_by_rename: bool,
 }
@@ -217,7 +218,7 @@ pub(super) struct Staged {
 impl Staged {
     fn create(target: &Path) -> Result<Self, FileError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        check_parents(target)?;
+        let parent = Explorer::open(target.parent().ok_or(FileError::NotRegular)?)?;
         let mut options = OpenOptions::new();
         options.create_new(true).read(true).write(true);
         // Deny ordinary readers as well as writers until we release the
@@ -240,6 +241,7 @@ impl Staged {
                 Ok(file) => {
                     return Ok(Self {
                         path,
+                        parent,
                         handle: Some(file),
                         published_by_rename: false,
                     });
@@ -263,12 +265,21 @@ impl Staged {
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> Result<Self, FileError> {
         let mut staged = Self::create(target)?;
-        write(staged.handle.as_mut().expect("newly created file"))?;
+        if !staged.owns_name() {
+            return Err(FileError::ChangedTemporaryFile);
+        }
+        let file = staged.handle.as_mut().expect("newly created file");
+        if Info::of(file)?.links != 1 {
+            return Err(FileError::MultipleLinks);
+        }
+        write(file)?;
         Ok(staged)
     }
 
     fn owns_name(&self) -> bool {
-        if check_parents(&self.path).is_err() {
+        // Even the original inode can be moved into a different directory
+        // that has taken over the same path. Keep the parent pinned as well.
+        if self.parent.validate_path(&self.path).is_err() {
             return false;
         }
         let Some(held) = self.handle.as_ref().and_then(|f| Info::of(f).ok()) else {
@@ -303,6 +314,9 @@ impl Staged {
         workspace: Option<&Explorer>,
     ) -> Result<Anchor, FileError> {
         disk.check_replacement(target)?;
+        if target.parent() != Some(self.parent.root()) || !self.owns_name() {
+            return Err(FileError::ChangedTemporaryFile);
+        }
         let file = self.handle.as_ref().expect("staged file");
         if Info::of(file)?.links != 1 {
             return Err(FileError::MultipleLinks);
@@ -366,7 +380,11 @@ impl Staged {
         }
         check_copy_permissions(file)?;
         let named = Info::named_file(&self.path)?;
-        if named.id != anchor.id || named.links != 1 {
+        if target.parent() != Some(self.parent.root())
+            || named.id != anchor.id
+            || named.links != 1
+            || !self.owns_name()
+        {
             return Err(FileError::ChangedTemporaryFile);
         }
         // Link the fully written file under a fresh name. Never fall back to
@@ -505,6 +523,54 @@ mod tests {
         #[cfg(unix)]
         let dir = dir.canonicalize().unwrap();
         dir
+    }
+
+    #[test]
+    fn a_staged_copy_can_only_be_published_in_its_original_directory() {
+        let dir = fixture("stage-sibling");
+        let other = dir.join("other");
+        fs::create_dir(&other).unwrap();
+        let target = other.join("copy");
+        let stage = Staged::write(&dir.join("copy"), "draft").unwrap();
+        let path = stage.path.clone();
+        assert!(matches!(
+            stage.publish_new(&target, "draft", None),
+            Err(FileError::ChangedTemporaryFile)
+        ));
+        assert!(!target.exists());
+        assert!(!path.exists());
+        fs::remove_dir(other).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn returning_the_same_staged_inode_to_a_replaced_parent_is_not_ownership() {
+        let root = fixture("replaced-parent");
+        let dir = root.join("chosen");
+        let old = root.join("old");
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("copy");
+        let staged = Staged::write(&target, "draft").unwrap();
+        let path = staged.path.clone();
+        fs::rename(&dir, &old).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::rename(old.join(path.file_name().unwrap()), &path).unwrap();
+        let result = staged.publish_new(&target, "draft", None);
+        let published = target.exists();
+        let remaining = fs::read(&path);
+        if published {
+            fs::remove_file(target).unwrap();
+        }
+        if remaining.is_ok() {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(old).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+        assert!(matches!(result, Err(FileError::ChangedTemporaryFile)));
+        assert!(!published);
+        assert_eq!(remaining.unwrap(), b"draft");
     }
 
     #[test]
