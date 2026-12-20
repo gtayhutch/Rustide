@@ -556,6 +556,7 @@ fn four_dirty_tabs_at_idle() {
     };
     const NEEDLE: &str = "tail-hit";
     const IDLE: Duration = Duration::from_secs(1);
+    const TIMEOUT: Duration = Duration::from_secs(15);
     let dir = Fixture::new();
     let names = ["file", "second", "third", "fourth"];
     for name in &names[..3] {
@@ -568,16 +569,25 @@ fn four_dirty_tabs_at_idle() {
     let ids = run(&worker, move |s| {
         names.map(|name| s.open_tab(name).unwrap())
     });
+    let protected = move |s: &rustide_editor::workspace::Session| {
+        ids.map(|id| match s.status(id).unwrap() {
+            CheckpointState::Pending => false,
+            CheckpointState::Protected => true,
+            _ => panic!("missing checkpoint or checkpoint failure"),
+        })
+    };
 
     for (phase, mark) in [
         ("early", "0"),
         ("across", "1"),
         ("after", "2"),
         ("large_first", "3"),
+        ("queued_small", "4"),
+        ("queued_large", "5"),
     ] {
         let (before, after, ticket) = run(&worker, move |s| {
             let mut edit_order = ids;
-            if phase == "large_first" {
+            if matches!(phase, "large_first" | "queued_large") {
                 edit_order.rotate_right(1);
             }
             // One worker request, four real deadlines. Measure their spread.
@@ -592,56 +602,82 @@ fn four_dirty_tabs_at_idle() {
         let page = finish(&ticket).unwrap();
         assert_eq!(page.page().unwrap().hits.len(), 1);
         let aim = before + IDLE - Duration::from_millis(2);
+        // The ordinary +2 ms requests can beat the worker's timer. For the
+        // last two phases, briefly hold a test command across the deadline.
+        // Release it only after navigation has entered the real FIFO queue.
+        let gate = if matches!(phase, "queued_small" | "queued_large") {
+            let arm = before + IDLE - Duration::from_millis(25);
+            std::thread::sleep(arm.saturating_duration_since(Instant::now()));
+            let (resume, wait) = std::sync::mpsc::sync_channel(1);
+            let state = worker
+                .submit(move |s| {
+                    wait.recv_timeout(TIMEOUT).unwrap();
+                    (protected(s), Instant::now())
+                })
+                .unwrap();
+            Some((resume, state))
+        } else {
+            None
+        };
         let at = match phase {
             "early" => Instant::now(),
             "across" => aim,
             _ => after + IDLE + Duration::from_millis(2),
         };
         std::thread::sleep(at.saturating_duration_since(Instant::now()));
-        let count = move |s: &rustide_editor::workspace::Session| {
-            ids.iter()
-                .filter(|&&id| match s.status(id).unwrap() {
-                    CheckpointState::Pending => false,
-                    CheckpointState::Protected => true,
-                    _ => panic!("missing checkpoint or checkpoint failure"),
-                })
-                .count()
-        };
         let submitted = Instant::now();
-        let (received, ready, start, end) = run(&worker, move |s| {
-            let received = Instant::now();
-            let ready = count(s);
-            let controls = s.controls(Platform::Windows).unwrap();
-            let start = Instant::now();
-            let hit = s.open_search_result(&controls, &page, 0).unwrap();
-            let end = Instant::now();
-            assert!(matches!(hit,CommandResult::SearchHit{id,..} if id==ids[3]));
-            let view = s.tab(ids[3]).unwrap().view();
-            assert_eq!(
-                view.anchor..view.cursor,
-                (MAX_FILE_BYTES - NEEDLE.len())..MAX_FILE_BYTES
-            );
-            assert_eq!(s.tabs().len(), 4);
-            (received, ready, start, end)
+        let reply = worker
+            .submit(move |s| {
+                let received = Instant::now();
+                let state = protected(s);
+                let controls = s.controls(Platform::Windows).unwrap();
+                let start = Instant::now();
+                let hit = s.open_search_result(&controls, &page, 0).unwrap();
+                let end = Instant::now();
+                assert!(matches!(hit,CommandResult::SearchHit{id,..} if id==ids[3]));
+                let view = s.tab(ids[3]).unwrap().view();
+                assert_eq!(
+                    view.anchor..view.cursor,
+                    (MAX_FILE_BYTES - NEEDLE.len())..MAX_FILE_BYTES
+                );
+                assert_eq!(s.tabs().len(), 4);
+                (received, state, start, end)
+            })
+            .unwrap();
+        let gate = gate.map(|(resume, state)| {
+            resume.send(()).unwrap();
+            state.recv_timeout(TIMEOUT).unwrap()
         });
+        let (received, state, start, end) = reply.recv_timeout(TIMEOUT).unwrap();
         let elapsed = submitted.elapsed();
+        let ready = state.iter().filter(|&&done| done).count();
+        // A ready count alone cannot prove the write occurred during the
+        // queue wait. Observe pending -> protected around the same request.
+        let (waited_for, service_us) = match gate {
+            Some(([false, false, false, false], released)) if released >= after + IDLE => {
+                assert_eq!(ready, 1, "one due write before the queued command");
+                let size = if state[3] { "large" } else { "small" };
+                (size, (received - released).as_micros())
+            }
+            _ => ("unconfirmed", 0),
+        };
         let observed = if ready == ids.len() {
             received
         } else {
             std::thread::sleep(aim.saturating_duration_since(Instant::now()));
             loop {
-                if let Some(time) =
-                    run(&worker, move |s| (count(s) == ids.len()).then(Instant::now))
-                {
+                if let Some(time) = run(&worker, move |s| {
+                    protected(s).iter().all(|&done| done).then(Instant::now)
+                }) {
                     break time;
                 }
-                assert!(Instant::now() < after + IDLE + Duration::from_secs(15));
+                assert!(Instant::now() < after + IDLE + TIMEOUT);
                 std::thread::sleep(Duration::from_micros(250));
             }
         };
         let crossed = start <= before + IDLE && end >= after + IDLE;
         eprintln!(
-            "phase={phase} crossed={crossed} ready={ready} queue_us={} nav_us={} round_trip_us={} checkpoint_observed_us={} edit_bracket_us={}",
+            "phase={phase} crossed={crossed} ready={ready} queue_us={} nav_us={} round_trip_us={} checkpoint_observed_us={} edit_bracket_us={} waited_for={waited_for} service_us={service_us}",
             (received - submitted).as_micros(),
             (end - start).as_micros(),
             elapsed.as_micros(),

@@ -43,7 +43,7 @@ impl NodeDrag {
 }
 
 impl MapPosition {
-    fn validate(self) -> Result<(), PlanError> {
+    pub(super) fn validate(self) -> Result<(), PlanError> {
         let range = -MAX_COORDINATE..=MAX_COORDINATE;
         if range.contains(&self.x) && range.contains(&self.y) {
             Ok(())

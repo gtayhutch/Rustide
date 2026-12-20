@@ -94,7 +94,7 @@ pub(super) fn decode(bytes: &[u8], store: [u8; 16], tasks: &[Task]) -> Result<Mi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planning::codec::{self, CURRENT, decode_tasks};
+    use crate::planning::codec::{self, decode_tasks};
 
     const STORE: [u8; 16] = [4; 16];
 
@@ -212,8 +212,9 @@ mod tests {
     fn every_v4_prefix_and_incorrect_board_length_is_refused() {
         let (tasks, map) = fixture();
         let order = [tasks[0].id()];
-        let mut bytes = codec::encode(&tasks, &order, &map, STORE).unwrap();
-        let read = |bytes: &[u8]| codec::decode(bytes, CURRENT, STORE);
+        let v5 = codec::encode(&tasks, &order, &map, &[], STORE).unwrap();
+        let mut bytes = codec::split_section(&v5).unwrap().0.to_vec();
+        let read = |bytes: &[u8]| codec::decode(bytes, 4, STORE);
         assert!(read(&bytes).unwrap().map == map);
         for end in 0..bytes.len() {
             assert!(matches!(read(&bytes[..end]), Err(Damaged)));

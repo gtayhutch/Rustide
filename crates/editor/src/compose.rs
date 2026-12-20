@@ -20,7 +20,7 @@ pub const MAX_NAME_BYTES: usize = 128;
 pub const MAX_LIST_ITEMS: usize = 256;
 
 /// One host-selected file in the current workspace. No filesystem authority.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Source {
     path: PathBuf,
     document: DocumentId,
@@ -59,23 +59,36 @@ impl fmt::Display for InvalidPath {
 }
 impl std::error::Error for InvalidPath {}
 
+pub(crate) fn valid_source_path(path: &Path) -> bool {
+    let Some(value) = path.to_str() else {
+        return false;
+    };
+    value.len() <= 4096
+        && !value.chars().any(char::is_control)
+        && !value.contains(':')
+        && !value
+            .split(std::path::is_separator)
+            .any(|s| matches!(s, "" | "." | ".."))
+        && (cfg!(windows) || !value.contains('\\'))
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+pub(crate) fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl Input {
     /// Supply a workspace-relative label and the exact editor snapshot.
     /// The module never opens that path or resolves it against a directory.
     pub fn new(path: impl AsRef<Path>, snapshot: &Snapshot) -> Result<Self, InvalidPath> {
         let path = path.as_ref();
-        let value = path.to_str().ok_or(InvalidPath)?;
-        if value.len() > 4096
-            || value.chars().any(char::is_control)
-            || value.contains(':')
-            || value
-                .split(std::path::is_separator)
-                .any(|s| matches!(s, "" | "." | ".."))
-            || (!cfg!(windows) && value.contains('\\'))
-            || !path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-        {
+        if !valid_source_path(path) {
             return Err(InvalidPath);
         }
         Ok(Self {

@@ -15,6 +15,7 @@ pub use recovery::attempts::{InterruptedPhase, InterruptedReview};
 pub(crate) use recovery::plans::PlanOrigin;
 pub use recovery::{RECOVERY_SLOTS, Recovery, RecoveryJournal};
 pub use session::controls;
+pub use session::diagram;
 pub use session::review::{
     DiffKind, DiffLine, DiffRow, ReviewDiff, ReviewError, ReviewId, ReviewPanel,
 };

@@ -27,6 +27,28 @@ fn v3() -> Vec<u8> {
     payload
 }
 
+// Independent v4 fixture. A note points to the node bound to card A.
+fn v4() -> Vec<u8> {
+    let board = v3();
+    let mut payload = (board.len() as u32).to_le_bytes().to_vec();
+    payload.extend(board);
+    payload.extend(2u16.to_le_bytes());
+    for n in [-8i32, 12, 0, 0] {
+        payload.extend(n.to_le_bytes());
+    }
+    payload.extend(40u64.to_le_bytes());
+    payload.extend([0, 1, 0, b'N', 0, 0]);
+    payload.extend(41u64.to_le_bytes());
+    payload.push(1);
+    payload.extend(1u64.to_le_bytes());
+    payload.extend(11u64.to_le_bytes());
+    payload.extend(1u16.to_le_bytes());
+    payload.extend(40u64.to_le_bytes());
+    payload.extend(41u64.to_le_bytes());
+    payload.extend([1, 0, b'L']);
+    payload
+}
+
 struct Store {
     parent: PathBuf,
     project: PathBuf,
@@ -102,7 +124,14 @@ fn every_unpublished_migration_prefix_is_inert() {
         store: [2; 16],
     };
     let legacy = codec::decode(V1, 1, binding.store).unwrap();
-    let payload = codec::encode(&legacy.tasks, &legacy.order, &legacy.map, binding.store).unwrap();
+    let payload = codec::encode(
+        &legacy.tasks,
+        &legacy.order,
+        &legacy.map,
+        &legacy.annotations,
+        binding.store,
+    )
+    .unwrap();
     let complete = binding.prepare([3; 16], 1, 2, CURRENT, &payload);
     for len in 0..=complete.bytes.len() {
         let partial = Image {
@@ -197,8 +226,8 @@ fn v2_migration_retries_after_a_torn_order_and_preserves_ids_across_reordering()
     // Stop after two of the four order bytes, before the CRC or commit.
     let epoch = preview.board_epoch.clone();
     let result = journal.publish_with(&mut preview, |file, bytes| {
-        // The v4 payload begins with a four-byte board length.
-        let start = OVERHEAD - 4 + 4 + v2().len();
+        // V5 prefixes the board with the v4 and v3 section lengths.
+        let start = OVERHEAD - 4 + 8 + v2().len();
         write_synced(file, &bytes[..start + 2])?;
         Err(io::Error::other("interrupted order write").into())
     });
@@ -264,9 +293,9 @@ fn interrupted_v3_migration_keeps_the_exact_board_until_confirmed_on_a_fresh_wor
     assert!(preview.needs_migration());
     assert!(preview.map == MindMap::default());
     assert!(!target.exists());
-    // Leave the last byte of the empty map and the CRC unwritten.
+    // Leave the last byte of the empty map, annotation count and CRC unwritten.
     let error = journal.publish_with(&mut preview, |file, bytes| {
-        write_synced(file, &bytes[..bytes.len() - 5])?;
+        write_synced(file, &bytes[..bytes.len() - 7])?;
         Err(io::Error::other("interrupted map migration").into())
     });
     assert!(matches!(error, Err(PlanError::Storage(FileError::Io(_)))));
@@ -306,6 +335,81 @@ fn interrupted_v3_migration_keeps_the_exact_board_until_confirmed_on_a_fresh_wor
 }
 
 #[test]
+fn v4_migration_keeps_the_board_and_map_after_a_torn_annotation_write() {
+    let dir = Store::new();
+    let bytes = v4();
+    let original = dir.install(4, &bytes);
+    let mut journal = dir.journal();
+    let mut preview = journal.read_plan().unwrap();
+    assert!(preview.needs_migration());
+    assert!(preview.service_annotations().is_empty());
+    assert!(matches!(
+        preview.set_service_annotation(Path::new("compose.yaml"), "api", None, "wait"),
+        Err(PlanError::MigrationRequired)
+    ));
+    assert!(!dir.root.join(NAMES[1]).exists());
+    // Stop between the two bytes of the empty annotation count.
+    let failed = journal.publish_with(&mut preview, |file, image| {
+        write_synced(file, &image[..image.len() - 5])?;
+        Err(io::Error::other("interrupted annotation migration").into())
+    });
+    assert!(matches!(failed, Err(PlanError::Storage(FileError::Io(_)))));
+    assert_eq!(preview.generation(), 1);
+    drop(journal);
+    let mut worker = RecoveryWorker::start(&dir.project, &dir.home).unwrap();
+    worker
+        .submit(|s| {
+            let mut p = s.plan().unwrap();
+            assert!(p.needs_migration() && p.has_interrupted_write());
+            assert!(matches!(
+                s.save_plan(&mut p),
+                Err(PlanError::MigrationRequired)
+            ));
+            s.migrate_plan(&mut p).unwrap();
+            assert!(!p.needs_migration() && !p.has_interrupted_write());
+        })
+        .unwrap()
+        .recv()
+        .unwrap();
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(dir.root.join(NAMES[0])).unwrap(), original);
+    let migrated = fs::read(dir.root.join(NAMES[1])).unwrap();
+    assert_eq!(&migrated[OVERHEAD..migrated.len() - 6], bytes);
+    let restored = dir.journal().read_plan().unwrap();
+    assert_eq!(restored.generation(), 2);
+    assert!(restored.tasks() == preview.tasks());
+    assert_eq!(restored.order, preview.order);
+    assert!(restored.map == preview.map);
+    assert!(restored.service_annotations().is_empty());
+}
+
+#[test]
+fn malformed_annotations_block_publication_even_with_a_valid_checksum() {
+    let dir = Store::new();
+    let mut journal = dir.journal();
+    let mut draft = journal.read_plan().unwrap();
+    let payload = v4();
+    let mut bytes = (payload.len() as u32).to_le_bytes().to_vec();
+    bytes.extend(payload);
+    // One annotation with neither a position nor a note.
+    bytes.extend([1, 0, 1, 0, b'p', 1, 0, b's', 0, 0, 0]);
+    let path = dir.root.join(NAMES[0]);
+    let mut file = journal_file(&path, true).unwrap();
+    let id = named_id(&path, &file).unwrap().encoded();
+    let mut image = journal
+        .plan_binding()
+        .unwrap()
+        .prepare(id, 0, 1, CURRENT, &bytes);
+    image.bytes[0] = COMMITTED;
+    write_synced(&mut file, &image.bytes).unwrap();
+    drop(file);
+    assert!(matches!(journal.read_plan(), Err(Damaged)));
+    assert!(matches!(journal.publish_plan(&mut draft), Err(Damaged)));
+    assert_eq!(fs::read(path).unwrap(), image.bytes);
+    assert!(!dir.root.join(NAMES[1]).exists());
+}
+
+#[test]
 fn a_checksummed_map_with_a_missing_endpoint_cannot_replace_a_valid_board() {
     let dir = Store::new();
     let original = dir.install(3, &v3());
@@ -322,7 +426,7 @@ fn a_checksummed_map_with_a_missing_endpoint_cannot_replace_a_valid_board() {
     payload.extend(1u64.to_le_bytes());
     payload.extend(2u64.to_le_bytes());
     payload.extend([1, 0, b'L']);
-    let mut bad = binding.prepare(id, 1, 2, CURRENT, &payload);
+    let mut bad = binding.prepare(id, 1, 2, 4, &payload);
     bad.bytes[0] = COMMITTED;
     write_synced(&mut file, &bad.bytes).unwrap();
     drop(file);
@@ -343,7 +447,7 @@ fn reject_checksummed_invalid_order_and_oversized_legacy_staging() {
     assert!(!dir.root.join(NAMES[1]).exists());
 
     let binding = dir.journal().plan_binding().unwrap();
-    for version in [1, 2, 3] {
+    for version in [1, 2, 3, 4] {
         let mut image = binding.prepare([3; 16], 1, 2, version, &[]);
         image
             .bytes

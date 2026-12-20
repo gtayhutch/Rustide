@@ -1,5 +1,104 @@
 use super::*;
 use rustide_editor::planning::{MAX_CHECKS, MAX_PAYLOAD, MAX_TEXT};
+use std::path::Path;
+
+#[test]
+fn service_annotations_are_exact_and_survive_concurrent_edits_and_restart() {
+    use rustide_editor::planning::{MAX_COORDINATE, MapPosition};
+    let dir = Fixture::new();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        let mut p = s.plan().unwrap();
+        let one = Path::new("one/compose.yaml");
+        let two = Path::new("two/compose.yaml");
+        let point = Some(MapPosition { x: -42, y: 100 });
+        p.set_service_annotation(one, "api", point, "remove")
+            .unwrap();
+        p.set_service_annotation(two, "api", None, "keep 🧭")
+            .unwrap();
+        p.set_service_annotation(one, "API", point, "").unwrap();
+        s.save_plan(&mut p).unwrap();
+        let mut stale = s.plan().unwrap();
+        stale.set_service_annotation(two, "api", None, "").unwrap();
+        p.set_service_annotation(one, "api", None, "").unwrap();
+        p.set_service_annotation(one, "api", None, "").unwrap();
+        p.set_service_annotation(one, "API", point, "update")
+            .unwrap();
+        for (path, service, pos, note) in [
+            (Path::new("../compose.yaml"), "api", point, ""),
+            (Path::new("a//b"), "api", point, ""),
+            (one, "a/b", point, ""),
+            (
+                one,
+                "API",
+                Some(MapPosition {
+                    x: MAX_COORDINATE + 1,
+                    y: 0,
+                }),
+                "",
+            ),
+            (one, "API", point, " "),
+            (one, "API", point, "x\0y"),
+        ] {
+            assert!(p.set_service_annotation(path, service, pos, note).is_err());
+        }
+        assert!(matches!(
+            p.set_service_annotation(one, "API", point, &"x".repeat(MAX_TEXT + 1)),
+            Err(PlanError::Limit)
+        ));
+        s.save_plan(&mut p).unwrap();
+        assert!(matches!(s.save_plan(&mut stale), Err(PlanError::Stale)));
+        assert_eq!(stale.service_annotations().len(), 2);
+        assert!(s.active_tab().is_none());
+    });
+    worker.shutdown().unwrap();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        let p = s.plan().unwrap();
+        let entries = p.service_annotations();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path(), Path::new("two/compose.yaml"));
+        assert_eq!(entries[0].service(), "api");
+        assert_eq!(entries[0].note(), "keep 🧭");
+        assert_eq!(entries[0].position(), None);
+        assert_eq!(entries[1].path(), Path::new("one/compose.yaml"));
+        assert_eq!(entries[1].service(), "API");
+        assert_eq!(entries[1].note(), "update");
+        assert_eq!(entries[1].position(), Some(MapPosition { x: -42, y: 100 }));
+    });
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn a_full_annotation_list_allows_replacement_and_explicit_removal() {
+    use rustide_editor::planning::MAX_SERVICE_ANNOTATIONS;
+    let dir = Fixture::new();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        let mut p = s.plan().unwrap();
+        let path = Path::new("compose.yaml");
+        for i in 0..MAX_SERVICE_ANNOTATIONS {
+            p.set_service_annotation(path, &format!("db{i}"), None, "keep")
+                .unwrap();
+        }
+        assert!(matches!(
+            p.set_service_annotation(path, "new", None, "extra"),
+            Err(PlanError::Limit)
+        ));
+        p.set_service_annotation(path, "db0", None, "replace")
+            .unwrap();
+        p.set_service_annotation(path, "db1", None, "").unwrap();
+        p.set_service_annotation(path, "new", None, "extra")
+            .unwrap();
+        s.save_plan(&mut p).unwrap();
+        let reloaded = s.plan().unwrap();
+        let entries = reloaded.service_annotations();
+        assert_eq!(entries.len(), MAX_SERVICE_ANNOTATIONS);
+        assert_eq!(entries[0].note(), "replace");
+        assert_eq!(entries.last().unwrap().service(), "new");
+    });
+    worker.shutdown().unwrap();
+}
 
 #[test]
 fn losing_a_save_race_never_redirects_a_provisional_task_id() {

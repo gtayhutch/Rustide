@@ -57,13 +57,7 @@ fn name(token: Token<'_>) -> Result<(), Error> {
     if token.text.len() > MAX_NAME_BYTES {
         return Err(token.error(Limit));
     }
-    if !token.is_string()
-        || token.text.is_empty()
-        || !token
-            .text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
+    if !token.is_string() || !super::valid_service_name(token.text) {
         return Err(token.error(InvalidName));
     }
     Ok(())

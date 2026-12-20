@@ -217,6 +217,7 @@ impl RecoveryJournal {
             tasks: latest.payload.tasks,
             order: latest.payload.order,
             map: latest.payload.map,
+            annotations: latest.payload.annotations,
             board_epoch: Arc::new(()),
         })
     }
@@ -240,10 +241,20 @@ impl RecoveryJournal {
         let slot = (plan.origin.generation % 2) as usize;
         let target = self.root.join(NAMES[slot]);
         let source = self.root.join(NAMES[1 - slot]);
-        let payload = codec::encode(&plan.tasks, &plan.order, &plan.map, binding.store)?;
+        let payload = codec::encode(
+            &plan.tasks,
+            &plan.order,
+            &plan.map,
+            &plan.annotations,
+            binding.store,
+        )?;
         // Recheck stable IDs and all bounds before touching either file.
         let decoded = codec::decode(&payload, CURRENT, binding.store)?;
-        if decoded.tasks != plan.tasks || decoded.order != plan.order || decoded.map != plan.map {
+        if decoded.tasks != plan.tasks
+            || decoded.order != plan.order
+            || decoded.map != plan.map
+            || decoded.annotations != plan.annotations
+        {
             return Err(Damaged);
         }
         drop(decoded);

@@ -5,6 +5,7 @@ mod card_history;
 mod card_run;
 mod commands;
 pub mod controls;
+pub mod diagram;
 mod home;
 mod planning;
 pub mod review;
@@ -107,6 +108,7 @@ pub enum CloseChoice {
 
 struct OpenFile {
     file: FileBuffer,
+    diagram: Option<diagram::Diagram>,
     review: Option<review::TabRun>,
     card: Option<card_run::Binding>,
     view: ViewState,
@@ -198,6 +200,7 @@ impl Session {
         let id = file.document().id();
         self.open.push(OpenFile {
             file,
+            diagram: None,
             review: None,
             card: None,
             view: ViewState::default(),
@@ -355,6 +358,7 @@ impl Session {
         let path = self.explorer.resolve(relative.as_ref(), false)?;
         self.check_available(&path, None)?;
         self.open[i].file.save_as(path)?;
+        self.open[i].diagram = None;
         self.changed(i);
         self.invalidate_search();
         Ok(())
@@ -371,6 +375,7 @@ impl Session {
         self.check_available(&path, Some(id))?;
         self.explorer
             .follow_rename(&mut self.open[i].file, relative)?;
+        self.open[i].diagram = None;
         self.changed(i);
         self.invalidate_search();
         Ok(())

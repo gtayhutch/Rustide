@@ -1,9 +1,11 @@
 //! Developer-owned planning content. A plan is a detached working copy.
 //! Use [Session::save_plan](crate::workspace::Session::save_plan) to publish it.
 //! Links and historical attempts are descriptive and carry no authority.
+mod annotations;
 mod board;
 pub(crate) mod codec;
 pub(crate) mod map;
+pub use annotations::{MAX_SERVICE_ANNOTATIONS, ServiceAnnotation};
 pub use board::{CardFocus, CardMove, CardStatus, Completion, MoveKey, MoveResult, Position};
 pub(crate) use map::MindMap;
 pub use map::{
@@ -35,6 +37,7 @@ pub enum PlanError {
     InvalidCheck,
     InvalidDrop,
     InvalidPosition,
+    InvalidService,
     InvalidMapLink,
     UnknownNode,
     NotNote,
@@ -60,6 +63,7 @@ impl fmt::Display for PlanError {
             Self::InvalidCheck => "Select an existing acceptance check.",
             Self::InvalidDrop => "Choose a gap between cards or either end of the column.",
             Self::InvalidPosition => "Choose a position within the map bounds.",
+            Self::InvalidService => "Choose a workspace-relative Compose path and service name.",
             Self::InvalidMapLink => "Choose a distinct node and a unique labeled connection.",
             Self::UnknownNode => "Select an existing map node.",
             Self::NotNote => "Select a note. Edit a task through its card.",
@@ -450,6 +454,7 @@ pub struct Plan {
     pub(crate) tasks: Vec<Task>,
     pub(crate) order: Vec<TaskId>,
     pub(crate) map: MindMap,
+    pub(crate) annotations: Vec<ServiceAnnotation>,
     pub(crate) board_epoch: Arc<()>,
 }
 
