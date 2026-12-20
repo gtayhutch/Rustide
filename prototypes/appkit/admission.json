@@ -1,0 +1,64 @@
+{
+  "date": "2026-12-20",
+  "target": "aarch64-apple-darwin",
+  "scope": "One controller-backed window with fixed, selectable, read-only text",
+  "decision": "blocked",
+  "criterion": "safe-to-deploy",
+  "inputs_sha256": {
+    "Cargo.toml.in": "bb4848badf27958a7179b67a39bb4f2ba65d95b4da9053db795ca28a6a36add4",
+    "Cargo.lock": "04f139dfc0010a834189fea85eb414d09a1c9cc25ea4f855d8603bc688578104",
+    "inventory.txt": "a4903c02fd22bbede68c48e5cd26ebb810c086d4c9d3af55143056528023963e"
+  },
+  "advisory_database": "https://github.com/RustSec/advisory-db/tree/0be408651fa6643acfc833cda80b1c1e54080dc5",
+  "strict_audit": "passed",
+  "review_scope": "Static assessment and isolated cargo-vet replay only. No trust grants.",
+  "peer_records": {
+    "firefox": "https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/supply-chain/audits.toml#L5405-L5482",
+    "pebble": "https://github.com/Skyline-9/pebble/blob/7d538cad81fc5a2657f886e7075d71503253c528/supply-chain/audits.toml#L70-L74",
+    "uffs": "https://github.com/skyllc-ai/UltraFastFileSearch/blob/435f13068866692356b9dc11fd1408337b62ab8d/supply-chain/audits.toml#L100-L106"
+  },
+  "packages": {
+    "bitflags": {
+      "version": "2.13.2",
+      "source": "https://github.com/bitflags/bitflags/tree/80ce9b545acb0bd42150695fc351889cac1d8eb4",
+      "evidence": "Pebble 2.13.1 and UFFS delta to 2.13.2. Only std enabled."
+    },
+    "dispatch2": {
+      "version": "0.3.1",
+      "source": "https://github.com/madsmtm/objc2/tree/8852b424193ca41602281b3d7540d7c8ed51e49a/crates/dispatch2",
+      "generated": "https://github.com/madsmtm/objc2-generated/tree/872de032903eec3d718cfd3b35056b010c02e4cb/Dispatch",
+      "blocker": "Missing deployment review. Four deferred callbacks lack the required lifetime bound in this release.",
+      "issue": "https://github.com/madsmtm/objc2/issues/894",
+      "upstream_fix": "https://github.com/madsmtm/objc2/commit/02c77f020208e3c26c5b83cfdf019bf62f34d077"
+    },
+    "objc2": {
+      "version": "0.6.5",
+      "source": "https://github.com/madsmtm/objc2/tree/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/crates/objc2",
+      "evidence": "Firefox 0.6.3 and delta to 0.6.5. The only build script reads Cargo target values and emits cfg directives."
+    },
+    "objc2-app-kit": {
+      "version": "0.3.2",
+      "source": "https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-app-kit",
+      "generated": "https://github.com/madsmtm/objc2-generated/tree/4c2d6fb86d17ed4b4b7e68e80994788b60521987/AppKit",
+      "blocker": "Missing deployment review. The controller-backed window requires explicit retention. Safe close notification and event-loop shutdown remain unproven."
+    },
+    "objc2-core-foundation": {
+      "version": "0.3.2",
+      "source": "https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-core-foundation",
+      "generated": "https://github.com/madsmtm/objc2-generated/tree/4c2d6fb86d17ed4b4b7e68e80994788b60521987/CoreFoundation",
+      "evidence": "Firefox 0.3.2 covers the generator. Check bounds and ownership for the exact generated calls."
+    },
+    "objc2-encode": {
+      "version": "4.1.0",
+      "source": "https://github.com/madsmtm/objc2/tree/8d214f5477365ffcbcbb7de058c86ed9a518efb7/crates/objc2-encode",
+      "evidence": "Firefox 4.1.0. Unsafe expressions in tests are outside the active library."
+    },
+    "objc2-foundation": {
+      "version": "0.3.2",
+      "source": "https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-foundation",
+      "generated": "https://github.com/madsmtm/objc2-generated/tree/4c2d6fb86d17ed4b4b7e68e80994788b60521987/Foundation",
+      "evidence": "Firefox 0.3.2 covers the generator. Check exact NSString and geometry contracts independently."
+    }
+  },
+  "recheck": "Require reviewed deployment evidence, removal or repair of affected dispatch callbacks, and a demonstrated safe close path before building."
+}

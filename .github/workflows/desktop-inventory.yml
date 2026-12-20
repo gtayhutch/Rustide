@@ -41,6 +41,7 @@ jobs:
         run: |
           export CARGO_HOME="$RUNNER_TEMP/desktop-inventory"
           python3 - <<'PY'
+          import hashlib
           import json
           import shutil
           import subprocess
@@ -49,7 +50,13 @@ jobs:
 
           target = "aarch64-apple-darwin"
 
-          def inventory(manifest, *features):
+          def matches_review(sources, review):
+              registry = "registry+https://github.com/rust-lang/crates.io-index"
+              expected = {(name, "v" + record["version"]): registry
+                          for name, record in review["packages"].items()}
+              return sources == expected
+
+          def inventory(manifest, *features, review=None):
               # Metadata alone can overcount optional or inactive packages. Check the
               # actual build edges before reporting executable compiler inputs.
               args = ["--manifest-path", str(manifest), "--locked", *features]
@@ -70,6 +77,16 @@ jobs:
                   packages[key] = pkg
               if not tree or tree[0].split()[0] != root:
                   raise SystemExit("Expected a single probe root")
+              if review is not None:
+                  sources = {key: pkg["source"] for key, pkg in packages.items()
+                             if pkg["id"] != data["resolve"]["root"]}
+                  if not sources or not matches_review(sources, review):
+                      raise SystemExit("Review the changed AppKit package sources")
+                  # A local override keeps the registry version and features but loses its source ID.
+                  local = sources.copy()
+                  local[next(iter(local))] = None
+                  if matches_review(local, review):
+                      raise SystemExit("A same-version path override passed the AppKit source check")
               scripts, macros, active, rows = set(), set(), set(), set()
               for entry in tree[1:]:
                   package, flags = entry.removesuffix(" (*)").split("|", 1)
@@ -91,18 +108,26 @@ jobs:
               return sorted(rows), scripts, macros
 
           profile = Path("prototypes/appkit")
+          review = json.loads((profile / "admission.json").read_text())
+          if review["target"] != target:
+              raise SystemExit("Review the changed AppKit target")
+          for name in ("Cargo.toml.in", "Cargo.lock", "inventory.txt"):
+              if hashlib.sha256((profile / name).read_bytes()).hexdigest() != review["inputs_sha256"][name]:
+                  raise SystemExit(f"Review the changed AppKit input {name}")
           with tempfile.TemporaryDirectory() as temp:
               probe = Path(temp)
               shutil.copyfile(profile / "Cargo.toml.in", probe / "Cargo.toml")
               shutil.copyfile(profile / "Cargo.lock", probe / "Cargo.lock")
               (probe / "src").mkdir()
               (probe / "src/lib.rs").write_text("#![forbid(unsafe_code)]\n")
-              rows, scripts, macros = inventory(probe / "Cargo.toml")
+              rows, scripts, macros = inventory(probe / "Cargo.toml", review=review)
               print(*rows, sep="\n")
               if scripts != {("objc2", "v0.6.5")} or macros:
                   raise SystemExit("Review new executable compiler inputs")
               if rows != (profile / "inventory.txt").read_text().splitlines():
                   raise SystemExit("Review the changed AppKit dependency profile")
+              if review["decision"] == "blocked":
+                  print("::notice::AppKit inventory verified. Native compilation remains blocked.")
 
           # Historical comparison only. Never run a toolkit build in this job.
           inventory(Path("prototypes/iced/Cargo.toml"))
