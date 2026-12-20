@@ -3,7 +3,13 @@
 //! Links and historical attempts are descriptive and carry no authority.
 mod board;
 pub(crate) mod codec;
+pub(crate) mod map;
 pub use board::{CardFocus, CardMove, CardStatus, Completion, MoveKey, MoveResult, Position};
+pub(crate) use map::MindMap;
+pub use map::{
+    MAX_COORDINATE, MAX_LABEL, MAX_MAP_LINKS, MAX_NODES, MapLink, MapPosition, NodeDrag, NodeId,
+    NodeView, Outline, OutlineKey, OutlineRow,
+};
 
 use crate::workspace::{FileError, MAX_FILE_BYTES, PlanOrigin};
 use std::fmt;
@@ -28,6 +34,12 @@ pub enum PlanError {
     InvalidLink,
     InvalidCheck,
     InvalidDrop,
+    InvalidPosition,
+    InvalidMapLink,
+    UnknownNode,
+    NotNote,
+    AlreadyMapped,
+    LinkedNode,
     Limit,
     UnknownTask,
     ReviewUnavailable,
@@ -47,6 +59,12 @@ impl fmt::Display for PlanError {
             Self::InvalidLink => "Select a current workspace file and a unique link.",
             Self::InvalidCheck => "Select an existing acceptance check.",
             Self::InvalidDrop => "Choose a gap between cards or either end of the column.",
+            Self::InvalidPosition => "Choose a position within the map bounds.",
+            Self::InvalidMapLink => "Choose a distinct node and a unique labeled connection.",
+            Self::UnknownNode => "Select an existing map node.",
+            Self::NotNote => "Select a note. Edit a task through its card.",
+            Self::AlreadyMapped => "This task already has a node on the map.",
+            Self::LinkedNode => "Remove the connections before removing this node.",
             Self::Limit => "The planning limit was reached. No records were evicted.",
             Self::UnknownTask => "Select a task in this workspace.",
             Self::ReviewUnavailable => "Select a finished attempt still attached to its tab.",
@@ -400,6 +418,7 @@ pub struct Plan {
     pub(crate) origin: PlanOrigin,
     pub(crate) tasks: Vec<Task>,
     pub(crate) order: Vec<TaskId>,
+    pub(crate) map: MindMap,
     pub(crate) board_epoch: Arc<()>,
 }
 
@@ -447,6 +466,15 @@ impl Plan {
 
     /// IDs use insertion order. Moving a card must never reorder this list.
     pub fn create(&mut self, title: &str, goal: &str) -> Result<TaskId, PlanError> {
+        self.insert_task(title, goal, false)
+    }
+
+    fn insert_task(
+        &mut self,
+        title: &str,
+        goal: &str,
+        converting: bool,
+    ) -> Result<TaskId, PlanError> {
         self.editable()?;
         validate_text(title, MAX_TITLE)?;
         validate_text(goal, MAX_TEXT)?;
@@ -459,8 +487,6 @@ impl Plan {
             creation: next_creation()?,
         };
         let row = self.column(Stage::Backlog).len();
-        self.order.insert(row, id);
-        self.board_epoch = Arc::new(());
         self.tasks.push(Task {
             id,
             title: title.to_owned(),
@@ -471,6 +497,14 @@ impl Plan {
             links: Vec::new(),
             attempts: Vec::new(),
         });
+        // A converted note moves into the smaller task budget. Refuse before
+        // changing its contents, board order or any outstanding selection.
+        if converting && let Err(error) = codec::encode_tasks(&self.tasks) {
+            self.tasks.pop();
+            return Err(error);
+        }
+        self.order.insert(row, id);
+        self.cancel_board_action();
         Ok(id)
     }
 

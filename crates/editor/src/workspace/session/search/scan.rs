@@ -185,7 +185,7 @@ impl Scan<'_> {
             return Ok(());
         }
         match Anchor::checked(&path, &handle) {
-            Ok(anchor) if !anchor.multiple_links => {
+            Ok(anchor) if !anchor.has_multiple_links() => {
                 self.disk_matches.push(DiskMatch { anchor, bytes })
             }
             // Never deliver a row without its matching identity and bytes.

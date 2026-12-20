@@ -1,5 +1,5 @@
 use super::*;
-use crate::planning::{CheckState, MoveKey, MoveResult, Stage};
+use crate::planning::{CheckState, MindMap, MoveKey, MoveResult, Stage};
 use crate::workspace::{Anchor, RecoveryWorker};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +17,13 @@ fn v2() -> Vec<u8> {
         task[6] = stage;
         payload.extend(task);
     }
+    payload
+}
+
+fn v3() -> Vec<u8> {
+    let mut payload = v2();
+    // B, C, A, D. The two cards in progress are deliberately reversed.
+    payload.extend([1, 2, 0, 3]);
     payload
 }
 
@@ -94,8 +101,8 @@ fn every_unpublished_migration_prefix_is_inert() {
         project: [1; 16],
         store: [2; 16],
     };
-    let (tasks, order) = codec::decode(V1, 1, binding.store).unwrap();
-    let payload = codec::encode(&tasks, &order).unwrap();
+    let legacy = codec::decode(V1, 1, binding.store).unwrap();
+    let payload = codec::encode(&legacy.tasks, &legacy.order, &legacy.map, binding.store).unwrap();
     let complete = binding.prepare([3; 16], 1, 2, CURRENT, &payload);
     for len in 0..=complete.bytes.len() {
         let partial = Image {
@@ -190,7 +197,9 @@ fn v2_migration_retries_after_a_torn_order_and_preserves_ids_across_reordering()
     // Stop after two of the four order bytes, before the CRC or commit.
     let epoch = preview.board_epoch.clone();
     let result = journal.publish_with(&mut preview, |file, bytes| {
-        write_synced(file, &bytes[..bytes.len() - 6])?;
+        // The v4 payload begins with a four-byte board length.
+        let start = OVERHEAD - 4 + 4 + v2().len();
+        write_synced(file, &bytes[..start + 2])?;
         Err(io::Error::other("interrupted order write").into())
     });
     assert!(matches!(result, Err(PlanError::Storage(FileError::Io(_)))));
@@ -242,21 +251,103 @@ fn v2_migration_retries_after_a_torn_order_and_preserves_ids_across_reordering()
 }
 
 #[test]
+fn interrupted_v3_migration_keeps_the_exact_board_until_confirmed_on_a_fresh_worker() {
+    let dir = Store::new();
+    let original = dir.install(3, &v3());
+    let source = dir.root.join(NAMES[0]);
+    let target = dir.root.join(NAMES[1]);
+    let mut journal = dir.journal();
+    let mut preview = journal.read_plan().unwrap();
+    let ids = preview.tasks().iter().map(Task::id).collect::<Vec<_>>();
+    let expected = [ids[1], ids[2], ids[0], ids[3]];
+    assert_eq!(preview.order, expected);
+    assert!(preview.needs_migration());
+    assert!(preview.map == MindMap::default());
+    assert!(!target.exists());
+    // Leave the last byte of the empty map and the CRC unwritten.
+    let error = journal.publish_with(&mut preview, |file, bytes| {
+        write_synced(file, &bytes[..bytes.len() - 5])?;
+        Err(io::Error::other("interrupted map migration").into())
+    });
+    assert!(matches!(error, Err(PlanError::Storage(FileError::Io(_)))));
+    assert_eq!(preview.generation(), 1);
+    drop(journal);
+
+    let partial = fs::read(&target).unwrap();
+    let mut worker = RecoveryWorker::start(&dir.project, &dir.home).unwrap();
+    worker
+        .submit(move |s| {
+            let mut plan = s.plan().unwrap();
+            assert!(plan.needs_migration() && plan.has_interrupted_write());
+            assert_eq!(plan.order, expected);
+            assert!(matches!(
+                s.save_plan(&mut plan),
+                Err(PlanError::MigrationRequired)
+            ));
+            assert!(matches!(
+                s.recover_plan(&mut plan),
+                Err(PlanError::MigrationRequired)
+            ));
+            assert_eq!(fs::read(&target).unwrap(), partial);
+            s.migrate_plan(&mut plan).unwrap();
+            assert_eq!(plan.generation(), 2);
+            assert!(!plan.needs_migration() && !plan.has_interrupted_write());
+        })
+        .unwrap()
+        .recv()
+        .unwrap();
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(&source).unwrap(), original);
+    let restored = dir.journal().read_plan().unwrap();
+    assert_eq!(restored.origin.version, CURRENT);
+    assert_eq!(restored.order, expected);
+    assert!(restored.tasks() == preview.tasks());
+    assert!(restored.map == MindMap::default());
+}
+
+#[test]
+fn a_checksummed_map_with_a_missing_endpoint_cannot_replace_a_valid_board() {
+    let dir = Store::new();
+    let original = dir.install(3, &v3());
+    let mut journal = dir.journal();
+    let mut preview = journal.read_plan().unwrap();
+    let binding = journal.plan_binding().unwrap();
+    let target = dir.root.join(NAMES[1]);
+    let mut file = journal_file(&target, true).unwrap();
+    let id = named_id(&target, &file).unwrap().encoded();
+    let board = v3();
+    let mut payload = (board.len() as u32).to_le_bytes().to_vec();
+    payload.extend(board);
+    payload.extend([0, 0, 1, 0]); // No nodes, one directed link.
+    payload.extend(1u64.to_le_bytes());
+    payload.extend(2u64.to_le_bytes());
+    payload.extend([1, 0, b'L']);
+    let mut bad = binding.prepare(id, 1, 2, CURRENT, &payload);
+    bad.bytes[0] = COMMITTED;
+    write_synced(&mut file, &bad.bytes).unwrap();
+    drop(file);
+    assert!(matches!(journal.read_plan(), Err(Damaged)));
+    assert!(matches!(journal.publish_plan(&mut preview), Err(Damaged)));
+    assert_eq!(fs::read(dir.root.join(NAMES[0])).unwrap(), original);
+    assert_eq!(fs::read(target).unwrap(), bad.bytes);
+}
+
+#[test]
 fn reject_checksummed_invalid_order_and_oversized_legacy_staging() {
     let dir = Store::new();
     let mut payload = v2();
     payload.extend([1, 2, 2, 3]);
-    let original = dir.install(CURRENT, &payload);
+    let original = dir.install(3, &payload);
     assert!(matches!(dir.journal().read_plan(), Err(Damaged)));
     assert_eq!(fs::read(dir.root.join(NAMES[0])).unwrap(), original);
     assert!(!dir.root.join(NAMES[1]).exists());
 
     let binding = dir.journal().plan_binding().unwrap();
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let mut image = binding.prepare([3; 16], 1, 2, version, &[]);
         image
             .bytes
-            .resize(OVERHEAD + crate::planning::MAX_PAYLOAD + 1, 0);
+            .resize(OVERHEAD + codec::payload_limit(version).unwrap() + 1, 0);
         assert!(matches!(binding.inspect(1, &image), Err(Damaged)));
     }
 }

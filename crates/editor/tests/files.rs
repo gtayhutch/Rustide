@@ -5,7 +5,7 @@
 mod support;
 
 use rustide_editor::workspace::{
-    CloseChoice, EntryKind, Explorer, FileBuffer, FileError, Location, MAX_FILE_BYTES,
+    CloseChoice, EntryKind, Explorer, FileBuffer, FileError, Location, MAX_FILE_BYTES, PendingSave,
 };
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -501,6 +501,97 @@ fn a_surviving_alias_is_not_proof_of_a_move() {
     fs::remove_file(original).unwrap();
     assert_eq!(explorer.locate(&file).unwrap(), Location::Ambiguous);
     assert!(explorer.follow_rename(&mut file, "alternate").is_err());
+}
+
+fn check_late_alias(observe: impl FnOnce(&Explorer, &mut FileBuffer, PendingSave)) {
+    let dir = Fixture::new();
+    let original = dir.file(b"base");
+    let alias = dir.0.join("alternate");
+    let explorer = Explorer::open(&dir.0).unwrap();
+    let mut file = explorer.open_file(original.file_name().unwrap()).unwrap();
+    file.replace(0..4, "mine").unwrap();
+    let pending = file.prepare_save().unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+    observe(&explorer, &mut file, pending);
+    fs::remove_file(&original).unwrap();
+
+    assert_eq!(explorer.locate(&file).unwrap(), Location::Ambiguous);
+    assert!(matches!(
+        explorer.follow_rename(&mut file, "alternate"),
+        Err(FileError::UnconfirmedRename)
+    ));
+    assert_eq!(file.path(), original);
+    assert!(file.document().is_dirty());
+    assert_eq!(fs::read(&alias).unwrap(), b"base");
+
+    // Save As binds a different identity with its own rename history.
+    file.save_as(dir.0.join("copy")).unwrap();
+    fs::rename(file.path(), dir.0.join("renamed")).unwrap();
+    explorer.follow_rename(&mut file, "renamed").unwrap();
+    assert_eq!(fs::read(file.path()).unwrap(), b"mine");
+    assert_eq!(fs::read(alias).unwrap(), b"base");
+}
+
+#[test]
+fn late_alias_seen_by_move_scan_stays_ambiguous() {
+    check_late_alias(|explorer, file, _| {
+        assert_eq!(explorer.locate(file).unwrap(), Location::Ambiguous);
+    });
+}
+
+#[test]
+fn late_alias_seen_by_disk_check_stays_ambiguous() {
+    check_late_alias(|_, file, _| file.check_disk().unwrap());
+}
+
+#[test]
+fn late_alias_seen_by_save_stays_ambiguous() {
+    check_late_alias(|_, file, _| {
+        assert!(matches!(file.save(), Err(FileError::MultipleLinks)));
+    });
+}
+
+#[test]
+fn late_alias_seen_by_commit_stays_ambiguous() {
+    check_late_alias(|_, file, pending| {
+        assert!(matches!(
+            pending.commit(file),
+            Err(FileError::MultipleLinks)
+        ));
+    });
+}
+
+#[test]
+fn removing_the_extra_link_allows_saving_the_original_and_tracking_its_replacement() {
+    let dir = Fixture::new();
+    let original = dir.file(b"base");
+    let alias = dir.0.join("alternate");
+    let explorer = Explorer::open(&dir.0).unwrap();
+    let mut file = FileBuffer::open(&original).unwrap();
+    let old = file.file_id();
+    file.replace(0..4, "mine").unwrap();
+    fs::hard_link(&original, &alias).unwrap();
+    assert!(matches!(file.save(), Err(FileError::MultipleLinks)));
+    fs::remove_file(alias).unwrap();
+    file.save().unwrap();
+    assert_ne!(file.file_id(), old);
+    fs::rename(&original, dir.0.join("moved")).unwrap();
+    explorer.follow_rename(&mut file, "moved").unwrap();
+    assert_eq!(fs::read(file.path()).unwrap(), b"mine");
+}
+
+#[test]
+fn links_on_an_unrelated_replacement_do_not_hide_a_real_move() {
+    let dir = Fixture::new();
+    let original = dir.file(b"base");
+    let explorer = Explorer::open(&dir.0).unwrap();
+    let mut file = FileBuffer::open(&original).unwrap();
+    fs::rename(&original, dir.0.join("moved")).unwrap();
+    fs::write(&original, "base").unwrap();
+    fs::hard_link(&original, dir.0.join("alternate")).unwrap();
+    assert!(matches!(file.check_disk(), Err(FileError::Conflict(_))));
+    explorer.follow_rename(&mut file, "moved").unwrap();
+    file.check_disk().unwrap();
 }
 
 #[test]

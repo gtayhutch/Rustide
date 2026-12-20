@@ -1,15 +1,19 @@
 //! Versioned planning payload. The workspace owns the outer record and checksum.
+mod map;
 use super::*;
 use PlanError::{Damaged, Limit};
 use std::collections::BTreeSet;
 
-pub(crate) const CURRENT: u8 = 3;
-pub(crate) const MAX_ORDERED_PAYLOAD: usize = MAX_PAYLOAD + MAX_TASKS;
+pub(crate) const CURRENT: u8 = 4;
+const MAX_ORDERED_PAYLOAD: usize = MAX_PAYLOAD + MAX_TASKS;
+const MAX_MAP_PAYLOAD: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_PLAN_PAYLOAD: usize = 4 + MAX_ORDERED_PAYLOAD + MAX_MAP_PAYLOAD;
 
 pub(crate) fn payload_limit(version: u8) -> Result<usize, PlanError> {
     match version {
         1 | 2 => Ok(MAX_PAYLOAD),
-        CURRENT => Ok(MAX_ORDERED_PAYLOAD),
+        3 => Ok(MAX_ORDERED_PAYLOAD),
+        CURRENT => Ok(MAX_PLAN_PAYLOAD),
         _ => Err(PlanError::UnsupportedVersion),
     }
 }
@@ -25,11 +29,11 @@ const OUTCOMES: &[Outcome] = &[
     Outcome::Explained,
 ];
 
-struct Writer(Vec<u8>);
+struct Writer<const MAX: usize>(Vec<u8>);
 
-impl Writer {
+impl<const MAX: usize> Writer<MAX> {
     fn put(&mut self, bytes: &[u8]) -> Result<(), PlanError> {
-        if bytes.len() > MAX_PAYLOAD - self.0.len() {
+        if bytes.len() > MAX - self.0.len() {
             return Err(Limit);
         }
         self.0.extend_from_slice(bytes);
@@ -51,9 +55,54 @@ impl Writer {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Payload {
+    pub(crate) tasks: Vec<Task>,
+    pub(crate) order: Vec<TaskId>,
+    pub(crate) map: MindMap,
+}
+
+/// V4 contains a length-delimited v3 board followed by the map. Each
+/// section retains its own budget, even when the other section is empty.
+pub(crate) fn encode(
+    tasks: &[Task],
+    order: &[TaskId],
+    map: &MindMap,
+    store: [u8; 16],
+) -> Result<Vec<u8>, PlanError> {
+    let board = encode_board(tasks, order)?;
+    let layout = map::encode(map, store, tasks)?;
+    let mut payload = Vec::with_capacity(4 + board.len() + layout.len());
+    payload.extend(u32::try_from(board.len()).map_err(|_| Limit)?.to_le_bytes());
+    payload.extend_from_slice(&board);
+    payload.extend_from_slice(&layout);
+    Ok(payload)
+}
+
+pub(crate) fn decode(bytes: &[u8], version: u8, store: [u8; 16]) -> Result<Payload, PlanError> {
+    if bytes.len() > payload_limit(version)? {
+        return Err(Damaged);
+    }
+    if version < CURRENT {
+        let (tasks, order) = decode_board(bytes, version, store)?;
+        return Ok(Payload {
+            tasks,
+            order,
+            map: MindMap::default(),
+        });
+    }
+    let (length, rest) = bytes.split_first_chunk().ok_or(Damaged)?;
+    let (board, layout) = rest
+        .split_at_checked(u32::from_le_bytes(*length) as usize)
+        .ok_or(Damaged)?;
+    let (tasks, order) = decode_board(board, 3, store)?;
+    let map = map::decode(layout, store, &tasks)?;
+    Ok(Payload { tasks, order, map })
+}
+
 /// V3 keeps the entire v2 task payload followed by one insertion index per
 /// card. The suffix has its own budget so even a full v2 plan can migrate.
-pub(crate) fn encode(tasks: &[Task], order: &[TaskId]) -> Result<Vec<u8>, PlanError> {
+fn encode_board(tasks: &[Task], order: &[TaskId]) -> Result<Vec<u8>, PlanError> {
     if tasks.len() > MAX_TASKS || order.len() != tasks.len() {
         return Err(Damaged);
     }
@@ -91,7 +140,7 @@ fn expand_order(tasks: &[Task], indices: &[u8]) -> Result<Vec<TaskId>, PlanError
     Ok(order)
 }
 
-pub(crate) fn decode(
+fn decode_board(
     bytes: &[u8],
     version: u8,
     store: [u8; 16],
@@ -99,7 +148,7 @@ pub(crate) fn decode(
     if bytes.len() > payload_limit(version)? {
         return Err(Damaged);
     }
-    if version == CURRENT {
+    if version == 3 {
         let count = Reader(bytes).count(MAX_TASKS)?;
         let end = bytes.len().checked_sub(count).ok_or(Damaged)?;
         let (content, indices) = bytes.split_at(end);
@@ -115,8 +164,8 @@ pub(crate) fn decode(
     Ok((tasks, order))
 }
 
-fn encode_tasks(tasks: &[Task]) -> Result<Vec<u8>, PlanError> {
-    let mut out = Writer(Vec::new());
+pub(super) fn encode_tasks(tasks: &[Task]) -> Result<Vec<u8>, PlanError> {
+    let mut out = Writer::<MAX_PAYLOAD>(Vec::new());
     out.count(tasks.len())?;
     for (index, task) in tasks.iter().enumerate() {
         // The ordinal remains part of the ID. Reordering would silently relink cards.
@@ -312,15 +361,15 @@ mod tests {
             legacy.extend(&V1[2..]);
             legacy[start + 6] = stage;
         }
-        let (tasks, fallback) = decode(&legacy, 1, STORE).unwrap();
+        let (tasks, fallback) = decode_board(&legacy, 1, STORE).unwrap();
         let [first, second, third] = [tasks[0].id, tasks[1].id, tasks[2].id];
         assert_eq!(fallback, [first, third, second]);
         let v2 = encode_tasks(&tasks).unwrap();
-        assert_eq!(decode(&v2, 2, STORE).unwrap().1, fallback);
+        assert_eq!(decode_board(&v2, 2, STORE).unwrap().1, fallback);
         let order = [third, first, second];
-        let bytes = encode(&tasks, &order).unwrap();
+        let bytes = encode_board(&tasks, &order).unwrap();
         assert_eq!(bytes, [&v2[..], &[2, 0, 1]].concat());
-        let (loaded, restored) = decode(&bytes, CURRENT, STORE).unwrap();
+        let (loaded, restored) = decode_board(&bytes, 3, STORE).unwrap();
         assert!(loaded == tasks);
         assert_eq!(restored, order);
 
@@ -333,7 +382,7 @@ mod tests {
             &[0, 1, 2],
         ] {
             let corrupt = [&v2[..], indices].concat();
-            assert!(matches!(decode(&corrupt, CURRENT, STORE), Err(Damaged)));
+            assert!(matches!(decode_board(&corrupt, 3, STORE), Err(Damaged)));
         }
         let wrong = TaskId {
             store: [2; 16],
@@ -344,9 +393,9 @@ mod tests {
             [third, third, second],
             [wrong, third, second],
         ] {
-            assert!(matches!(encode(&tasks, &invalid), Err(Damaged)));
+            assert!(matches!(encode_board(&tasks, &invalid), Err(Damaged)));
         }
-        assert!(matches!(encode(&tasks, &order[..2]), Err(Damaged)));
+        assert!(matches!(encode_board(&tasks, &order[..2]), Err(Damaged)));
     }
 
     #[test]
@@ -362,17 +411,17 @@ mod tests {
         }
         let v2 = encode_tasks(&tasks).unwrap();
         assert_eq!(v2.len(), MAX_PAYLOAD);
-        let (original, mut order) = decode(&v2, 2, STORE).unwrap();
+        let (original, mut order) = decode_board(&v2, 2, STORE).unwrap();
         order.reverse();
-        let mut bytes = encode(&original, &order).unwrap();
+        let mut bytes = encode_board(&original, &order).unwrap();
         assert_eq!(bytes.len(), MAX_PAYLOAD + 256);
         assert_eq!(&bytes[..MAX_PAYLOAD], &v2);
         assert_eq!(bytes[MAX_PAYLOAD], 255);
-        let (loaded, actual) = decode(&bytes, CURRENT, STORE).unwrap();
+        let (loaded, actual) = decode_board(&bytes, 3, STORE).unwrap();
         assert!(loaded == tasks);
         assert_eq!(actual, order);
         bytes.push(0);
-        assert!(matches!(decode(&bytes, CURRENT, STORE), Err(Damaged)));
+        assert!(matches!(decode_board(&bytes, 3, STORE), Err(Damaged)));
     }
 
     #[test]

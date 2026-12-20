@@ -264,13 +264,14 @@ impl FileBuffer {
 
     fn compare(&self, observed: Result<DiskFile, FileError>) -> Result<DiskFile, FileError> {
         let (disk, disk_id) = match observed {
-            Ok(file)
-                if file.id == self.file_id()
-                    && file.bytes == self.document.saved.text().as_bytes() =>
-            {
-                return Ok(file);
+            Ok(file) => {
+                file.observe_links(&self.anchor);
+                if file.id == self.file_id() && file.bytes == self.document.saved.text().as_bytes()
+                {
+                    return Ok(file);
+                }
+                (Some(file.bytes), Some(file.id))
             }
-            Ok(file) => (Some(file.bytes), Some(file.id)),
             Err(FileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => (None, None),
             Err(e) => return Err(e),
         };
@@ -302,7 +303,7 @@ impl FileBuffer {
         let written = self.document.snapshot();
         validate(written.text())?;
         self.compare(DiskFile::read(&self.path))?
-            .check_replacement(&self.path)?;
+            .check_replacement(self)?;
         self.check_workspace(&self.path)?;
         let staged = Staged::write(&self.path, written.text())?;
         Ok(PendingSave {
@@ -365,12 +366,7 @@ impl PendingSave {
         file.check_workspace(&self.path)?;
         self.staged.verify(self.written.text())?;
         let disk = file.compare(DiskFile::for_replacement(&self.path))?;
-        file.anchor = match self.staged.replace(
-            &self.path,
-            &disk,
-            self.written.text(),
-            file.workspace.as_ref(),
-        ) {
+        file.anchor = match self.staged.replace(file, &disk, self.written.text()) {
             Err(FileError::StaleSave) => {
                 // Surface a late external edit through the normal comparison
                 // workflow. Even if the bytes changed back, require a retry.

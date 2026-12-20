@@ -1,6 +1,6 @@
 //! Filesystem operations for the workspace. No in-place writes to user files.
 
-use super::{Anchor, Explorer, FileError, FileId, MAX_FILE_BYTES, identity::Info};
+use super::{Anchor, Explorer, FileBuffer, FileError, FileId, MAX_FILE_BYTES, identity::Info};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -155,6 +155,7 @@ pub(super) struct DiskFile {
     // pass their final comparison against the same file.
     handle: File,
     pub(super) id: FileId,
+    multiple_links: bool,
     pub(super) bytes: Vec<u8>,
 }
 
@@ -176,11 +177,17 @@ impl DiskFile {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(FileError::TooLarge);
         }
-        let id = Info::of(&handle)?.id;
-        if Info::named_file(path)?.id != id {
+        let held = Info::of(&handle)?;
+        let named = Info::named_file(path)?;
+        if named.id != held.id {
             return Err(FileError::StaleSave);
         }
-        Ok(Self { handle, id, bytes })
+        Ok(Self {
+            handle,
+            id: held.id,
+            multiple_links: held.links != 1 || named.links != 1,
+            bytes,
+        })
     }
 
     pub(super) fn search_handle(path: &Path) -> Result<(File, fs::Metadata), FileError> {
@@ -214,11 +221,23 @@ impl DiskFile {
     }
 
     pub(super) fn anchor(&self, path: &Path) -> Result<Anchor, FileError> {
-        Anchor::checked(path, &self.handle)
+        let anchor = Anchor::checked(path, &self.handle)?;
+        self.observe_links(&anchor);
+        Ok(anchor)
     }
 
-    pub(super) fn check_replacement(&self, path: &Path) -> Result<(), FileError> {
-        if Info::of(&self.handle)?.links != 1 {
+    pub(super) fn observe_links(&self, anchor: &Anchor) {
+        if self.id == anchor.id && self.multiple_links {
+            anchor.record_multiple_links();
+        }
+    }
+
+    pub(super) fn check_replacement(&self, binding: &FileBuffer) -> Result<(), FileError> {
+        if self.id != binding.file_id() {
+            return Err(FileError::StaleSave);
+        }
+        if self.multiple_links || Info::of(&self.handle)?.links != 1 {
+            binding.anchor.record_multiple_links();
             return Err(FileError::MultipleLinks);
         }
         let meta = self.handle.metadata()?;
@@ -227,9 +246,7 @@ impl DiskFile {
         }
         check_metadata(&meta)?;
         #[cfg(windows)]
-        check_zone_marker(path)?;
-        #[cfg(not(windows))]
-        let _ = path;
+        check_zone_marker(binding.path())?;
         Ok(())
     }
 }
@@ -334,13 +351,12 @@ impl Staged {
 
     pub(super) fn replace(
         self,
-        target: &Path,
+        binding: &FileBuffer,
         disk: &DiskFile,
         text: &str,
-        workspace: Option<&Explorer>,
     ) -> Result<Anchor, FileError> {
-        disk.check_replacement(target)?;
-        if target.parent() != Some(self.parent.root()) || !self.owns_name() {
+        disk.check_replacement(binding)?;
+        if binding.path().parent() != Some(self.parent.root()) || !self.owns_name() {
             return Err(FileError::ChangedTemporaryFile);
         }
         let file = self.handle.as_ref().expect("staged file");
@@ -350,15 +366,14 @@ impl Staged {
         let anchor = Anchor::checked(&self.path, file)?;
         preserve_metadata(&disk.handle, file)?;
         file.sync_all()?;
-        self.publish_replacement(target, disk, text, workspace, anchor)
+        self.publish_replacement(binding, disk, text, anchor)
     }
 
     fn publish_replacement(
         mut self,
-        target: &Path,
+        binding: &FileBuffer,
         disk: &DiskFile,
         text: &str,
-        workspace: Option<&Explorer>,
         anchor: Anchor,
     ) -> Result<Anchor, FileError> {
         // Comparison and metadata sync can take time. Recheck both held
@@ -368,13 +383,17 @@ impl Staged {
         if !matches_bytes(&disk.handle, &disk.bytes)? {
             return Err(FileError::StaleSave);
         }
-        if let Some(workspace) = workspace {
-            workspace.validate_path(target)?;
-        }
-        if Info::named_file(target)?.id != disk.id {
+        let target = binding.path();
+        binding.check_workspace(target)?;
+        let named = Info::named_file(target)?;
+        if named.id != disk.id || named.id != binding.file_id() {
             return Err(FileError::StaleSave);
         }
-        disk.check_replacement(target)?;
+        if named.links != 1 {
+            binding.anchor.record_multiple_links();
+            return Err(FileError::MultipleLinks);
+        }
+        disk.check_replacement(binding)?;
         let staged = self.handle.as_ref().expect("staged file");
         verify_metadata(&disk.handle.metadata()?, &staged.metadata()?)?;
         if !self.owns_name() || Info::of(staged)?.links != 1 {
@@ -733,6 +752,7 @@ mod tests {
         for change_source in [true, false] {
             fs::write(&target, "base").unwrap();
             fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+            let binding = FileBuffer::open(&target).unwrap();
             let disk = DiskFile::for_replacement(&target).unwrap();
             let stage = Staged::write(&target, "draft").unwrap();
             let file = stage.handle.as_ref().unwrap();
@@ -745,7 +765,7 @@ mod tests {
                 file.set_permissions(fs::Permissions::from_mode(0o644))
                     .unwrap();
             }
-            let result = stage.publish_replacement(&target, &disk, "draft", None, anchor);
+            let result = stage.publish_replacement(&binding, &disk, "draft", anchor);
             assert!(matches!(result, Err(FileError::UnsupportedMetadata)));
             assert_eq!(fs::read(&target).unwrap(), b"base");
             assert_eq!(
@@ -765,6 +785,7 @@ mod tests {
         let dir = fixture("creation-drift");
         let target = dir.join("file");
         fs::write(&target, "base").unwrap();
+        let binding = FileBuffer::open(&target).unwrap();
         let disk = DiskFile::for_replacement(&target).unwrap();
         let stage = Staged::write(&target, "draft").unwrap();
         let file = stage.handle.as_ref().unwrap();
@@ -773,8 +794,9 @@ mod tests {
         file.set_times(fs::FileTimes::new().set_created(std::time::SystemTime::UNIX_EPOCH))
             .unwrap();
         file.sync_all().unwrap();
-        let result = stage.publish_replacement(&target, &disk, "draft", None, anchor);
+        let result = stage.publish_replacement(&binding, &disk, "draft", anchor);
         drop(disk);
+        drop(binding);
         let bytes = fs::read(&target).unwrap();
         fs::remove_file(target).unwrap();
         fs::remove_dir(dir).unwrap();
@@ -783,10 +805,39 @@ mod tests {
     }
 
     #[test]
+    fn a_target_link_first_seen_at_publication_prevents_later_move_confirmation() {
+        let dir = fixture("late-target-link");
+        let target = dir.join("source");
+        let alias = dir.join("other");
+        fs::write(&target, "base").unwrap();
+        let mut binding = FileBuffer::open(&target).unwrap();
+        let disk = DiskFile::for_replacement(&target).unwrap();
+        let stage = Staged::write(&target, "draft").unwrap();
+        let file = stage.handle.as_ref().unwrap();
+        let anchor = Anchor::checked(&stage.path, file).unwrap();
+        preserve_metadata(&disk.handle, file).unwrap();
+        file.sync_all().unwrap();
+        fs::hard_link(&target, &alias).unwrap();
+        let result = stage.publish_replacement(&binding, &disk, "draft", anchor);
+        drop(disk);
+        fs::remove_file(&target).unwrap();
+        let explorer = Explorer::open(&dir).unwrap();
+        let follow = explorer.follow_rename(&mut binding, "other");
+        let bytes = fs::read(&alias).unwrap();
+        drop((explorer, binding));
+        fs::remove_file(alias).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(matches!(result, Err(FileError::MultipleLinks)));
+        assert!(matches!(follow, Err(FileError::UnconfirmedRename)));
+        assert_eq!(bytes, b"base");
+    }
+
+    #[test]
     fn replacement_rechecks_staged_bytes_after_the_first_verification() {
         let dir = fixture("late-stage");
         let target = dir.join("source");
         fs::write(&target, "base").unwrap();
+        let binding = FileBuffer::open(&target).unwrap();
         let stage = Staged::write(&target, "draft").unwrap();
         stage.verify("draft").unwrap();
         let disk = DiskFile::for_replacement(&target).unwrap();
@@ -795,8 +846,9 @@ mod tests {
         let mut writer = stage.handle.as_ref().unwrap();
         writer.rewind().unwrap();
         writer.write_all(b"other").unwrap();
-        let result = stage.replace(&target, &disk, "draft", None);
+        let result = stage.replace(&binding, &disk, "draft");
         drop(disk);
+        drop(binding);
         let contents = fs::read(&target).unwrap();
         fs::remove_file(target).unwrap();
         fs::remove_dir(dir).unwrap();
@@ -810,10 +862,11 @@ mod tests {
         let dir = fixture("late-external");
         let target = dir.join("source");
         fs::write(&target, "base").unwrap();
+        let binding = FileBuffer::open(&target).unwrap();
         let stage = Staged::write(&target, "draft").unwrap();
         let disk = DiskFile::for_replacement(&target).unwrap();
         fs::write(&target, "late").unwrap();
-        let result = stage.replace(&target, &disk, "draft", None);
+        let result = stage.replace(&binding, &disk, "draft");
         let contents = fs::read(&target).unwrap();
         fs::remove_file(target).unwrap();
         fs::remove_dir(dir).unwrap();

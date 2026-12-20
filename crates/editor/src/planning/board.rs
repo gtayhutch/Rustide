@@ -171,7 +171,8 @@ impl Plan {
         })
     }
 
-    /// Call on Escape, loss of focus or pointer capture, or board dismissal.
+    /// Call on Escape, loss of focus or pointer capture, or dismissal. This
+    /// also retires outline selections, pending connections and map gestures.
     pub fn cancel_board_action(&mut self) {
         self.board_epoch = Arc::new(());
     }

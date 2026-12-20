@@ -185,7 +185,10 @@ impl Explorer {
                 if entry.kind == EntryKind::Directory {
                     folders.push(entry.path);
                 } else if entry.kind == EntryKind::File && entry.id == Some(file.file_id()) {
-                    if file.anchor.multiple_links || entry.multiple_links || candidate.is_some() {
+                    if entry.multiple_links || candidate.is_some() {
+                        file.anchor.record_multiple_links();
+                    }
+                    if file.anchor.has_multiple_links() {
                         return Ok(Location::Ambiguous);
                     }
                     candidate = Some(entry.path);
@@ -217,7 +220,11 @@ impl Explorer {
             return Err(FileError::UnconfirmedRename);
         }
         let info = Info::at(&path, &meta)?;
-        if info.id != file.file_id() || info.links != 1 {
+        if info.id != file.file_id() {
+            return Err(FileError::UnconfirmedRename);
+        }
+        if info.links != 1 {
+            file.anchor.record_multiple_links();
             return Err(FileError::UnconfirmedRename);
         }
         file.path = path;

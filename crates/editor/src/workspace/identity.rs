@@ -4,6 +4,7 @@
 use super::FileError;
 use std::fs::{self, File};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Platform identity of a disk object. Aliases share it and replacing a file
 /// changes it. Use the document ID for edit history across replacement saves.
@@ -117,11 +118,21 @@ fn open_identity(path: &Path) -> Result<File, FileError> {
 /// number of disk search results pin it.
 pub(super) struct Anchor {
     pub id: FileId,
-    pub multiple_links: bool,
+    multiple_links: AtomicBool,
     _held: File,
 }
 
 impl Anchor {
+    // A later single name could be a surviving alias. Remember the evidence
+    // for this identity's lifetime, including checks made through &FileBuffer.
+    pub(super) fn record_multiple_links(&self) {
+        self.multiple_links.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn has_multiple_links(&self) -> bool {
+        self.multiple_links.load(Ordering::Relaxed)
+    }
+
     #[cfg(windows)]
     pub(super) fn clone_handle(&self) -> Result<File, FileError> {
         Ok(self._held.try_clone()?)
@@ -132,19 +143,24 @@ impl Anchor {
         let info = Info::of(&held)?;
         Ok(Self {
             id: info.id,
-            multiple_links: info.links != 1,
+            multiple_links: AtomicBool::new(info.links != 1),
             _held: held,
         })
     }
 
     pub fn checked(path: &Path, handle: &File) -> Result<Self, FileError> {
-        let expected = Info::of(handle)?.id;
-        if Info::named_file(path)?.id != expected {
+        let expected = Info::of(handle)?;
+        let before = Info::named_file(path)?;
+        if before.id != expected.id {
             return Err(FileError::StaleSave);
         }
         let anchor = Self::open(path)?;
-        if anchor.id != expected || Info::named_file(path)?.id != expected {
+        let after = Info::named_file(path)?;
+        if anchor.id != expected.id || after.id != expected.id {
             return Err(FileError::StaleSave);
+        }
+        if expected.links != 1 || before.links != 1 || after.links != 1 {
+            anchor.record_multiple_links();
         }
         Ok(anchor)
     }

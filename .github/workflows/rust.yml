@@ -20,3 +20,53 @@ jobs:
       run: cargo build --verbose
     - name: Run tests
       run: cargo test --verbose
+
+  macos-editor:
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Record the native editor environment
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --show-sdk-version
+          rustc -vV
+          cargo -V
+          test "$(uname -m)" = arm64
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+      - name: Verify the macOS editor graph before compiling
+        shell: bash
+        run: |
+          for mode in "" "--no-default-features"; do
+            cargo metadata --locked --format-version 1 --filter-platform aarch64-apple-darwin $mode > "$RUNNER_TEMP/editor.json"
+            python3 - "$RUNNER_TEMP/editor.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as stream:
+              packages = json.load(stream)["packages"]
+          if len(packages) != 1 or packages[0]["name"] != "rustide-editor":
+              sys.exit("Review the changed macOS dependency graph before building")
+          for target in packages[0]["targets"]:
+              if set(target["kind"]) - {"lib", "test", "example"}:
+                  sys.exit("Review the new target before building")
+          PY
+            cargo tree --locked --offline --workspace --edges normal,build,dev,features $mode
+          done
+      - name: Check and replay the offline editor
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          for mode in "" "--no-default-features"; do
+            cargo check --locked --offline --workspace --all-targets $mode
+            cargo clippy --locked --offline --workspace --all-targets $mode -- -D warnings
+            cargo test --locked --offline --workspace --all-targets $mode
+            cargo test --locked --offline --workspace --all-targets --release $mode
+          done
+      - name: Record release search and checkpoint timings
+        run: |
+          cargo test --locked --offline --release --test search -- --exact --nocapture --test-threads=1 four_mib_search_fixture navigation_alongside_checkpoints four_dirty_tabs_at_idle

@@ -5,6 +5,8 @@
 mod board;
 #[path = "planning/consistency.rs"]
 mod consistency;
+#[path = "planning/map.rs"]
+mod map;
 mod support;
 
 use rustide_editor::agent::{Call, Event, Limits, Part, Scripted};
@@ -191,18 +193,30 @@ fn a_widened_permission_blocks_both_loading_and_publishing() {
 
 #[test]
 fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
+    use rustide_editor::planning::MapPosition;
     let dir = Fixture::new();
     let path = dir.project.join("file");
     fs::write(&path, "condition: service_started").unwrap();
     let mut worker = dir.worker();
-    let task = run(&worker, |s| {
+    let (task, idea, risk) = run(&worker, |s| {
         let mut plan = s.plan().unwrap();
-        let task = plan
-            .create(
+        let mut map = plan.outline();
+        let risk = map
+            .add_note(&mut plan, "Startup race", "", MapPosition::default())
+            .unwrap();
+        let idea = map
+            .add_note(
+                &mut plan,
                 "Wait for a healthy database",
                 "Keep the worker offline until ready",
+                MapPosition { x: 10, y: 20 },
             )
             .unwrap();
+        plan.focus_node(risk)
+            .unwrap()
+            .connect(&mut plan, idea, "motivates")
+            .unwrap();
+        let task = plan.focus_node(idea).unwrap().convert(&mut plan).unwrap();
         let place = plan.focus_card(task).unwrap().drop_at(Stage::InProgress, 0);
         assert!(matches!(plan.move_card(place), Ok(MoveResult::Moved(_))));
         let mut card = plan.task_mut(task).unwrap();
@@ -279,10 +293,14 @@ fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
         card.set_check(0, CheckState::Verified).unwrap();
         assert_eq!(card.stage(), Stage::InProgress);
         assert_eq!(card.blocker(), Some("Waiting for startup evidence"));
+        plan.focus_node(idea)
+            .unwrap()
+            .move_node(&mut plan, MapPosition { x: -7, y: 56 })
+            .unwrap();
         s.save_plan(&mut plan).unwrap();
         s.close(s.request_close(id).unwrap(), CloseChoice::KeepRecovery)
             .unwrap();
-        task
+        (task, idea, risk)
     });
     worker.shutdown().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"condition: service_started");
@@ -294,6 +312,16 @@ fn one_task_survives_two_real_attempts_a_rename_and_a_missing_link() {
         let card = plan.task(task).unwrap();
         assert_eq!(card.id(), task);
         assert_eq!(card.title(), "Wait for database readiness");
+        let node = plan.node(idea).unwrap();
+        assert_eq!(node.task, Some(task));
+        assert_eq!(node.title, card.title());
+        assert_eq!(node.position, MapPosition { x: -7, y: 56 });
+        assert_eq!(plan.map_links().len(), 1);
+        let edge = &plan.map_links()[0];
+        assert_eq!(
+            (edge.from(), edge.to(), edge.label()),
+            (risk, idea, "motivates")
+        );
         assert_eq!(card.goal(), "Keep the worker offline until ready");
         assert_eq!(card.stage(), Stage::InProgress);
         assert!(card.blocker().is_some());

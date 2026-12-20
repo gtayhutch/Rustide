@@ -4,8 +4,8 @@ use super::{
     FileError, Info, RecoveryJournal, journal_file, named_id, record::crc32, write_synced,
 };
 use crate::planning::{
-    Plan, PlanError, Task, TaskId,
-    codec::{self, CURRENT},
+    Plan, PlanError, Task,
+    codec::{self, CURRENT, Payload},
 };
 use PlanError::{Damaged, Stale};
 use std::fs::{self, File};
@@ -22,7 +22,7 @@ const STAGING: u8 = 0;
 const COMMITTED: u8 = 1;
 // Marker, magic, version, three identities, slot, generation and CRC.
 const OVERHEAD: usize = 1 + MAGIC.len() + 1 + 3 * 16 + 1 + 8 + 4;
-const LIMIT: usize = codec::MAX_ORDERED_PAYLOAD + OVERHEAD;
+const LIMIT: usize = codec::MAX_PLAN_PAYLOAD + OVERHEAD;
 
 impl From<io::Error> for PlanError {
     fn from(value: io::Error) -> Self {
@@ -48,8 +48,7 @@ pub(crate) struct PlanOrigin {
 struct Record {
     generation: u64,
     version: u8,
-    tasks: Vec<Task>,
-    order: Vec<TaskId>,
+    payload: Payload,
 }
 
 fn capture(path: &Path, file: &mut File) -> Result<Image, PlanError> {
@@ -129,12 +128,10 @@ impl Binding {
         if generation == 0 || (generation - 1) % 2 != slot as u64 {
             return Err(Damaged);
         }
-        let (tasks, order) = codec::decode(payload, version, self.store)?;
         Ok(Some(Record {
             generation,
             version,
-            tasks,
-            order,
+            payload: codec::decode(payload, version, self.store)?,
         }))
     }
 }
@@ -181,8 +178,7 @@ impl RecoveryJournal {
         let latest = records.pop().unwrap_or(Record {
             generation: 0,
             version: CURRENT,
-            tasks: Vec::new(),
-            order: Vec::new(),
+            payload: Payload::default(),
         });
         if latest.generation < self.last_plan_generation
             || (latest.generation > 1 && images[1].is_none())
@@ -192,7 +188,7 @@ impl RecoveryJournal {
         if let Some(previous) = records.pop()
             && (latest.generation - previous.generation != 1
                 || latest.version < previous.version
-                || !preserves_history(&previous.tasks, &latest.tasks))
+                || !preserves_history(&previous.payload.tasks, &latest.payload.tasks))
         {
             return Err(Damaged);
         }
@@ -207,8 +203,9 @@ impl RecoveryJournal {
                 images,
                 interrupted,
             },
-            tasks: latest.tasks,
-            order: latest.order,
+            tasks: latest.payload.tasks,
+            order: latest.payload.order,
+            map: latest.payload.map,
             board_epoch: Arc::new(()),
         })
     }
@@ -232,12 +229,13 @@ impl RecoveryJournal {
         let slot = (plan.origin.generation % 2) as usize;
         let target = self.root.join(NAMES[slot]);
         let source = self.root.join(NAMES[1 - slot]);
-        let payload = codec::encode(&plan.tasks, &plan.order)?;
+        let payload = codec::encode(&plan.tasks, &plan.order, &plan.map, binding.store)?;
         // Recheck stable IDs and all bounds before touching either file.
-        let (tasks, order) = codec::decode(&payload, CURRENT, binding.store)?;
-        if tasks != plan.tasks || order != plan.order {
+        let decoded = codec::decode(&payload, CURRENT, binding.store)?;
+        if decoded.tasks != plan.tasks || decoded.order != plan.order || decoded.map != plan.map {
             return Err(Damaged);
         }
+        drop(decoded);
         let current = self.read_plan()?;
         if current.origin.images != plan.origin.images {
             return Err(Stale);
