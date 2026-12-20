@@ -1,5 +1,6 @@
 //! Explicit checkpoints for a private, host-selected directory outside the project.
 //! Each slot owns two files. Only the older generation is reused on checkpoint.
+pub(super) mod attempts;
 mod record;
 
 use super::identity::{Anchor, Info};
@@ -64,7 +65,8 @@ pub struct RecoveryJournal {
     root: PathBuf,
     directory: Anchor,
     // Only the session service verifies and selects the private parent.
-    home: Option<Anchor>,
+    home: Option<(Anchor, super::FileId)>,
+    attempts: Option<attempts::Log>,
     slots: Vec<Slot>,
     // Drop the exclusive lock last, after closing all payload handles.
     lock: File,
@@ -131,6 +133,7 @@ impl RecoveryJournal {
             root: root.to_owned(),
             directory,
             home: None,
+            attempts: None,
             slots,
             lock,
         };
@@ -142,8 +145,12 @@ impl RecoveryJournal {
         Ok(journal)
     }
 
-    pub(super) fn bind_home(mut self, home: Anchor) -> Result<Self, FileError> {
-        self.home = Some(home);
+    pub(super) fn bind_home(
+        mut self,
+        home: Anchor,
+        project: super::FileId,
+    ) -> Result<Self, FileError> {
+        self.home = Some((home, project));
         self.check_binding()?;
         Ok(self)
     }
@@ -165,7 +172,7 @@ impl RecoveryJournal {
 
     fn named_header(&self) -> Result<Vec<u8>, FileError> {
         storage::check_parents(&self.root)?;
-        if let Some(home) = &self.home {
+        if let Some((home, _)) = &self.home {
             let path = self.root.parent().ok_or(InvalidJournal)?;
             let meta = fs::symlink_metadata(path)?;
             check_private(&meta)?;
@@ -178,19 +185,7 @@ impl RecoveryJournal {
         if !meta.is_dir() || Info::at(&self.root, &meta)?.id != self.directory.id {
             return Err(InvalidJournal);
         }
-        let named = |name: &str, file: &File| {
-            let path = self.root.join(name);
-            let meta = fs::symlink_metadata(&path)?;
-            check_private(&meta)?;
-            if !meta.is_file() || meta.permissions().readonly() {
-                return Err(InvalidJournal);
-            }
-            let info = Info::at(&path, &meta)?;
-            if info.links != 1 || info.id != Info::of(file)?.id {
-                return Err(InvalidJournal);
-            }
-            Ok(info.id)
-        };
+        let named = |name: &str, file: &File| named_id(&self.root.join(name), file);
         named("journal", &self.lock)?;
         let mut expected = b"Rustide-journal-01".to_vec();
         for (index, slot) in self.slots.iter().enumerate() {
@@ -329,9 +324,25 @@ impl RecoveryJournal {
         let (slot, i) = self.reviewed(preview)?;
         slot.token = Arc::new(());
         write_synced(&mut slot.banks[1 - i], EMPTY)?;
+        self.finish_discard(preview, i)
+    }
+
+    fn finish_discard(&mut self, preview: &Recovery, i: usize) -> Result<(), FileError> {
+        self.check_binding()?;
+        // Syncing the older bank may take time. Do not erase different
+        // bytes just because the names and file identities still match.
+        let slot = &mut self.slots[preview.slot];
+        if !matches!(read_bank(&mut slot.banks[1 - i])?, Bank::Empty)
+            || !matches!(read_bank(&mut slot.banks[i])?, Bank::Valid(r) if r == preview.record)
+        {
+            return Err(FileError::StaleRecovery);
+        }
         self.check_binding()?;
         write_synced(&mut self.slots[preview.slot].banks[i], EMPTY)?;
         self.check_binding()?;
+        if !self.slots[preview.slot].vacant()? {
+            return Err(FileError::StaleRecovery);
+        }
         self.slots[preview.slot].owner = None;
         Ok(())
     }
@@ -436,6 +447,19 @@ pub(super) fn check_private(meta: &fs::Metadata) -> Result<(), FileError> {
     Ok(())
 }
 
+fn named_id(path: &Path, file: &File) -> Result<super::FileId, FileError> {
+    let meta = fs::symlink_metadata(path)?;
+    check_private(&meta)?;
+    if !meta.is_file() || meta.permissions().readonly() {
+        return Err(InvalidJournal);
+    }
+    let info = Info::at(path, &meta)?;
+    if info.links != 1 || info.id != Info::of(file)?.id {
+        return Err(InvalidJournal);
+    }
+    Ok(info.id)
+}
+
 fn journal_file(path: &Path, create: bool) -> Result<File, FileError> {
     if !create {
         let meta = fs::symlink_metadata(path)?;
@@ -463,4 +487,32 @@ fn journal_file(path: &Path, create: bool) -> Result<File, FileError> {
         return Err(InvalidJournal);
     }
     Ok(f)
+}
+
+#[test]
+fn discard_preserves_a_changed_draft_after_clearing_the_older_bank() {
+    let root = std::env::temp_dir();
+    #[cfg(unix)]
+    let root = root.canonicalize().unwrap();
+    let root = root.join(format!("rustide-discard-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("draft");
+    fs::write(&path, "base").unwrap();
+    let mut file = FileBuffer::open(&path).unwrap();
+    let mut journal = RecoveryJournal::create(root.join("private")).unwrap();
+    file.replace(0..4, "mine").unwrap();
+    let index = journal.checkpoint(&file).unwrap();
+    let preview = journal.inspect(index).unwrap().unwrap();
+    let (slot, i) = journal.reviewed(&preview).unwrap();
+    write_synced(&mut slot.banks[1 - i], EMPTY).unwrap();
+    // Simulate another complete write in the gap between the two syncs.
+    file.replace(0..4, "next").unwrap();
+    write_synced(&mut slot.banks[i], &record::encode(&file, 1).unwrap()).unwrap();
+    let result = journal.finish_discard(&preview, i);
+    let current = journal.inspect(index).unwrap();
+    drop(journal);
+    drop(file);
+    fs::remove_dir_all(root).unwrap();
+    assert!(matches!(result, Err(FileError::StaleRecovery)));
+    assert_eq!(current.unwrap().text(), "next");
 }

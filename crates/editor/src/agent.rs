@@ -20,9 +20,29 @@ pub const MAX_REPLACEMENT_BYTES: usize = 64 * 1024;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 
-/// An attempt in this process. Retries always get a new identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RunId(u64);
+/// In-memory runs use a process counter. Workspace runs also bind the
+/// private store and its durable sequence before any request can start.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RunId {
+    local: u64,
+    #[cfg(feature = "local-files")]
+    attempt: Option<([u8; 16], u64)>,
+}
+
+// Diagnostics must not reveal the identity of a private recovery file.
+impl std::fmt::Debug for RunId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RunId").field(&self.local).finish()
+    }
+}
+
+#[cfg(feature = "local-files")]
+impl RunId {
+    /// Workspace-local label for display. This number grants no authority.
+    pub fn attempt_number(self) -> Option<u64> {
+        self.attempt.map(|(_, number)| number)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TurnId {
@@ -86,6 +106,7 @@ pub enum Failure {
     WrongProposal,
     NotRunning,
     NotReviewing,
+    ApprovalExpired,
     IdExhausted,
 }
 
@@ -116,6 +137,7 @@ impl std::fmt::Display for Failure {
             Self::WrongProposal => "Choose the current proposal for this run.",
             Self::NotRunning => "This run is no longer receiving responses.",
             Self::NotReviewing => "This run has no proposal ready for review.",
+            Self::ApprovalExpired => "The review deadline passed. Start a new attempt.",
             Self::IdExhausted => "A new run or revision identifier is unavailable.",
         })
     }
@@ -246,7 +268,11 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Failure::IdExhausted)?;
         Ok(Self {
-            id: RunId(id),
+            id: RunId {
+                local: id,
+                #[cfg(feature = "local-files")]
+                attempt: None,
+            },
             base: base.clone(),
             range,
             goal: goal.to_owned(),
@@ -268,6 +294,12 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
 
     pub fn id(&self) -> RunId {
         self.id
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(crate) fn bind_attempt(mut self, store: [u8; 16], number: u64) -> Self {
+        self.id.attempt = Some((store, number));
+        self
     }
     pub fn state(&self) -> State {
         self.state
@@ -313,6 +345,11 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
     fn pause(&mut self, reason: Pause) -> Event {
         self.finish(State::Paused(reason));
         Event::Paused(reason)
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(crate) fn needs_request(&self) -> bool {
+        self.state == State::Running && self.next_sequence.is_none()
     }
 
     /// Pull one bounded event. Check the current host snapshot between pulls.
@@ -567,6 +604,19 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
     /// Developer action only. Document::apply checks identity and revision
     /// in the same exclusive borrow as the undoable edit. No save is issued.
     pub fn accept(&mut self, id: ProposalId, document: &mut Document) -> Result<(), Failure> {
+        self.reviewed(id)?;
+        // Include time spent reviewing and checking the disk binding.
+        match self.budget.expired() {
+            Ok(false) => {}
+            Ok(true) => {
+                self.finish(State::Paused(Pause::TimeLimit));
+                return Err(Failure::ApprovalExpired);
+            }
+            Err(reason) => {
+                self.finish(State::Failed(reason));
+                return Err(reason);
+            }
+        }
         let review = self.reviewed(id)?;
         if let Err(error) = document.apply(&self.base, &[Edit::new(review.range, review.after)]) {
             let reason = match error {
@@ -590,6 +640,13 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
     pub fn cancel(&mut self) {
         if matches!(self.state, State::Running | State::Reviewing) {
             self.finish(State::Cancelled);
+        }
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(crate) fn interrupt(&mut self) {
+        if matches!(self.state, State::Running | State::Reviewing) {
+            self.finish(State::Failed(Failure::Interrupted));
         }
     }
 

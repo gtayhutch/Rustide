@@ -11,6 +11,7 @@ mod storage;
 pub use explorer::{Entry, EntryKind, Explorer, Location, MAX_DIRECTORY_ENTRIES, MAX_SCAN_ENTRIES};
 use identity::Anchor;
 pub use identity::FileId;
+pub use recovery::attempts::{InterruptedPhase, InterruptedReview};
 pub use recovery::{RECOVERY_SLOTS, Recovery, RecoveryJournal};
 pub use session::controls;
 pub use session::review::{
@@ -94,6 +95,8 @@ pub enum FileError {
     UnsupportedMetadata,
     /// All journal slots are occupied by other documents.
     JournalFull,
+    /// Interrupted attempts cannot be evicted to start another review.
+    ReviewLogFull,
     /// The private journal or a record cannot be validated.
     InvalidJournal,
     /// This preview has expired or belongs to another journal.
@@ -140,6 +143,7 @@ impl fmt::Display for FileError {
             Self::UnsupportedText => "Only UTF-8 text without NUL bytes is supported.",
             Self::TooLarge => "The file exceeds the 16 MiB editing limit.",
             Self::JournalFull => "Review and discard a recovery before adding another document.",
+            Self::ReviewLogFull => "Acknowledge an interrupted review before starting another.",
             Self::InvalidRecoveryHome => "Choose a verified private directory outside the project.",
             Self::QueueFull => "The workspace queue is full. Keep the request and retry.",
             Self::WorkerStopped => "The workspace worker is unavailable.",

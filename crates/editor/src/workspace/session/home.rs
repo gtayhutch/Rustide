@@ -53,5 +53,5 @@ pub(super) fn open(explorer: &Explorer, home: &Path) -> Result<RecoveryJournal, 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => RecoveryJournal::create(directory),
         Err(e) => Err(e.into()),
     }?;
-    journal.bind_home(parent)
+    journal.bind_home(parent, project)
 }

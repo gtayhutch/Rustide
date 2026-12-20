@@ -110,13 +110,6 @@ struct OpenFile {
 }
 
 impl OpenFile {
-    fn changed(&mut self) {
-        if let Some(run) = &mut self.review {
-            run.invalidate();
-        }
-        self.refresh_checkpoint();
-    }
-
     // Retry and a verified clean save refresh command state without
     // replacing the file binding or changing the reviewed revision.
     fn refresh_checkpoint(&mut self) {
@@ -135,6 +128,7 @@ pub struct Session {
     active: Option<DocumentId>,
     command_epoch: Arc<()>,
     review_focus: Option<controls::ReviewFocus>,
+    review_cleanup_error: Option<FileError>,
     pending_find: Option<Arc<()>>,
     search: Option<search::Worker>,
 }
@@ -150,6 +144,7 @@ impl Session {
             active: None,
             command_epoch: Arc::new(()),
             review_focus: None,
+            review_cleanup_error: None,
             pending_find: None,
             search: None,
         })
@@ -295,7 +290,7 @@ impl Session {
     fn record_edit(&mut self, i: usize, direction: Direction) {
         let item = &mut self.open[i];
         item.view.remap(item.file.document(), direction);
-        item.changed();
+        self.changed(i);
         self.invalidate_search();
     }
 
@@ -327,7 +322,7 @@ impl Session {
     pub fn commit(&mut self, id: DocumentId, save: PendingSave) -> Result<(), FileError> {
         let i = self.index(id)?;
         save.commit(&mut self.open[i].file)?;
-        self.open[i].changed();
+        self.changed(i);
         self.invalidate_search();
         Ok(())
     }
@@ -340,7 +335,7 @@ impl Session {
         if item.file.file_id() == original {
             item.refresh_checkpoint();
         } else {
-            item.changed();
+            self.changed(i);
         }
         self.invalidate_search();
         Ok(())
@@ -351,7 +346,7 @@ impl Session {
         let path = self.explorer.resolve(relative.as_ref(), false)?;
         self.check_available(&path, None)?;
         self.open[i].file.save_as(path)?;
-        self.open[i].changed();
+        self.changed(i);
         self.invalidate_search();
         Ok(())
     }
@@ -367,7 +362,7 @@ impl Session {
         self.check_available(&path, Some(id))?;
         self.explorer
             .follow_rename(&mut self.open[i].file, relative)?;
-        self.open[i].changed();
+        self.changed(i);
         self.invalidate_search();
         Ok(())
     }
@@ -413,6 +408,7 @@ impl Session {
                 self.journal.discard(&preview)?;
             }
         }
+        self.retire_active(i);
         self.remove_tab(i);
         Ok(true)
     }

@@ -121,7 +121,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Record> {
 }
 
 // IEEE CRC-32, reflected. A private directory is still required for trust.
-fn crc32(data: &[u8]) -> u32 {
+pub(super) fn crc32(data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut i = 0;

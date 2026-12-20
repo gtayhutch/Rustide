@@ -7,7 +7,7 @@ use super::{OpenFile, Session, Tab};
 use crate::agent::{
     Change, Event, Failure, Limits, Meter, ProposalId, Provider, Run, RunId, State,
 };
-use crate::workspace::FileError;
+use crate::workspace::{FileError, InterruptedPhase, InterruptedReview};
 use crate::{Direction, DocumentId};
 use std::fmt;
 
@@ -66,6 +66,13 @@ impl fmt::Display for ReviewError {
 impl std::error::Error for ReviewError {}
 
 impl OpenFile {
+    fn active_review(&self) -> Option<RunId> {
+        self.review
+            .as_ref()
+            .filter(|r| matches!(r.state(), State::Running | State::Reviewing))
+            .map(|r| r.id())
+    }
+
     fn run(&self, id: ReviewId) -> Result<&TabRun, ReviewError> {
         self.review
             .as_ref()
@@ -87,6 +94,60 @@ impl OpenFile {
 }
 
 impl Session {
+    /// Inert notices only. Opening or acknowledging one never opens a file,
+    /// restores a provider or recreates a pending approval.
+    pub fn interrupted_reviews(&mut self) -> Result<Vec<InterruptedReview>, FileError> {
+        let mut notices = self.journal.notices()?;
+        notices.retain(|notice| !self.attempt_is_live(notice.attempt_number()));
+        Ok(notices)
+    }
+
+    fn attempt_is_live(&self, number: u64) -> bool {
+        self.open
+            .iter()
+            .filter_map(OpenFile::active_review)
+            .any(|id| id.attempt_number() == Some(number))
+    }
+
+    pub fn acknowledge_interruption(
+        &mut self,
+        notice: &InterruptedReview,
+    ) -> Result<(), FileError> {
+        let number = notice.attempt_number();
+        if self.attempt_is_live(number) {
+            return Err(FileError::StaleRecovery);
+        }
+        self.journal.retire_attempt(number, Some(notice))
+    }
+
+    /// A cleanup error can leave an extra interruption notice. It cannot
+    /// reverse a completed editor operation or restart a provider.
+    pub fn take_review_cleanup_error(&mut self) -> Option<FileError> {
+        self.review_cleanup_error.take()
+    }
+
+    fn retire(&mut self, id: RunId) {
+        if let Some(number) = id.attempt_number()
+            && let Err(error) = self.journal.retire_attempt(number, None)
+        {
+            self.review_cleanup_error = Some(error);
+        }
+    }
+
+    pub(super) fn retire_active(&mut self, i: usize) {
+        if let Some(id) = self.open[i].active_review() {
+            self.retire(id);
+        }
+    }
+
+    pub(super) fn changed(&mut self, i: usize) {
+        self.retire_active(i);
+        if let Some(run) = &mut self.open[i].review {
+            run.invalidate();
+        }
+        self.open[i].refresh_checkpoint();
+    }
+
     /// Capture exactly the selection that the developer saw. The trusted
     /// offline adapter must bound each operation so the worker can yield.
     pub fn start_review(
@@ -98,11 +159,7 @@ impl Session {
     ) -> Result<ReviewId, ReviewError> {
         let i = self.command_target(tab)?;
         let item = &mut self.open[i];
-        if item
-            .review
-            .as_ref()
-            .is_some_and(|r| matches!(r.state(), State::Running | State::Reviewing))
-        {
+        if item.active_review().is_some() {
             return Err(ReviewError::Active);
         }
         let view = tab.view();
@@ -115,6 +172,10 @@ impl Session {
             limits,
         )?;
         item.file.check_disk()?;
+        let (store, number) = self
+            .journal
+            .start_attempt(item.file.file_id(), tab.revision())?;
+        let run = run.bind_attempt(store.encoded(), number);
         let id = ReviewId {
             document: tab.id(),
             run: run.id(),
@@ -162,24 +223,83 @@ impl Session {
         Ok(self.review_mut(id)?.instruct(text)?)
     }
 
+    fn verify_attempt(
+        &mut self,
+        i: usize,
+        id: ReviewId,
+        phase: InterruptedPhase,
+    ) -> Result<(), ReviewError> {
+        let file = &self.open[i].file;
+        if !self.journal.notices()?.iter().any(|r| {
+            Some(r.attempt_number()) == id.run.attempt_number()
+                && r.phase() == phase
+                && r.revision() == file.document().revision()
+                && r.matches_file(file.file_id())
+        }) {
+            return Err(ReviewError::Stale);
+        }
+        Ok(())
+    }
+
     /// One request or fragment per operation. Never activates the tab.
     pub fn advance_review(&mut self, id: ReviewId) -> Result<Event, ReviewError> {
-        let base = self.file(id.document)?.document().snapshot();
-        let event = self.review_mut(id)?.advance(&base)?;
+        let i = self.index(id.document)?;
+        // Recheck once per outbound turn, never for individual text fragments.
+        if self.open[i].run(id)?.needs_request()
+            && let Err(error) = self.verify_attempt(i, id, InterruptedPhase::Running)
+        {
+            self.review_mut(id)?.interrupt();
+            return Err(error);
+        }
+        let base = self.open[i].file.document().snapshot();
+        let event = match self.review_mut(id)?.advance(&base) {
+            Ok(event) => event,
+            Err(reason) => {
+                if !matches!(reason, Failure::Interrupted | Failure::NotRunning) {
+                    self.retire(id.run);
+                }
+                return Err(reason.into());
+            }
+        };
         if matches!(event, Event::Reviewing(_)) {
-            let i = self.index(id.document)?;
-            self.open[i].check_review_disk()?;
+            if let Err(error) = self.open[i].check_review_disk() {
+                self.retire(id.run);
+                return Err(error);
+            }
+            let number = id.run.attempt_number().ok_or(ReviewError::Stale)?;
+            if let Err(error) = self.journal.mark_reviewing(number) {
+                self.review_mut(id)?.interrupt();
+                return Err(error.into());
+            }
+        } else if self.open[i].active_review().is_none() {
+            self.retire(id.run);
         }
         Ok(event)
     }
 
+    /// End dispatch and retain the last durable phase for explicit review.
+    pub fn interrupt_review(&mut self, id: ReviewId) -> Result<(), ReviewError> {
+        let run = self.review_mut(id)?;
+        if !matches!(run.state(), State::Running | State::Reviewing) {
+            return Err(ReviewError::Stale);
+        }
+        run.interrupt();
+        Ok(())
+    }
+
     pub fn cancel_review(&mut self, id: ReviewId) -> Result<(), ReviewError> {
-        self.review_mut(id)?.cancel();
+        let run = self.review_mut(id)?;
+        if matches!(run.state(), State::Running | State::Reviewing) {
+            run.cancel();
+            self.retire(id.run);
+        }
         Ok(())
     }
 
     pub fn reject_review(&mut self, id: ReviewId, proposal: ProposalId) -> Result<(), ReviewError> {
-        Ok(self.review_mut(id)?.reject(proposal)?)
+        self.review_mut(id)?.reject(proposal)?;
+        self.retire(id.run);
+        Ok(())
     }
 
     /// Explicit host approval must name the focused tab, run and exact proposal.
@@ -199,10 +319,14 @@ impl Session {
             return Err(ReviewError::Stale);
         }
         self.invalidate_commands();
+        self.verify_attempt(i, id, InterruptedPhase::Reviewing)?;
         let item = &mut self.open[i];
-        item.check_review_disk()?;
-        let run = item.review.as_mut().ok_or(ReviewError::Stale)?;
-        run.accept(proposal, &mut item.file.document)?;
+        let result = item.check_review_disk().and_then(|()| {
+            let run = item.review.as_mut().ok_or(ReviewError::Stale)?;
+            Ok(run.accept(proposal, &mut item.file.document)?)
+        });
+        self.retire(id.run);
+        result?;
         self.record_edit(i, Direction::Forward);
         Ok(())
     }

@@ -50,6 +50,62 @@ fn proposal(r: &Request<'_>) -> Vec<Part> {
     ]
 }
 
+#[test]
+fn approval_uses_the_original_deadline_even_after_a_timely_preview() {
+    for tick in [9, 10, 11, 0] {
+        let mut doc = Document::new("base");
+        let base = doc.snapshot();
+        let clock = Cell::new(Duration::from_secs(1));
+        let provider = fixture(|r| {
+            if r.turn.number == 1 {
+                proposal(&r)
+            } else {
+                vec![Part::Complete]
+            }
+        });
+        let mut run = Run::with_limits(
+            &base,
+            0..1,
+            "fix",
+            provider,
+            Limits {
+                elapsed: Duration::from_secs(10),
+                ..Limits::default()
+            },
+            || clock.get(),
+        )
+        .unwrap();
+        assert_eq!(run.drive(&base), Ok(State::Reviewing));
+        let id = run.preview().unwrap().id;
+        clock.set(Duration::from_secs(tick));
+        let result = run.accept(id, &mut doc);
+        if tick == 9 {
+            result.unwrap();
+            assert_eq!(doc.text(), "editase");
+        } else {
+            assert_eq!(
+                result,
+                Err(if tick == 0 {
+                    Failure::InvalidClock
+                } else {
+                    Failure::ApprovalExpired
+                })
+            );
+            assert!(run.preview().is_none());
+            assert_eq!(doc.text(), "base");
+            assert_eq!(doc.undo_depth(), 0);
+            assert_eq!(
+                run.state(),
+                if tick == 0 {
+                    State::Failed(Failure::InvalidClock)
+                } else {
+                    State::Paused(Pause::TimeLimit)
+                }
+            );
+        }
+    }
+}
+
 fn report(cost_micros: Option<u64>) -> Usage {
     Usage {
         input_tokens: 10,

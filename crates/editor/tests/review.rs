@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "review/restart.rs"]
+mod restart;
 mod support;
 
 use rustide_editor::DocumentId;
