@@ -1,5 +1,6 @@
 //! Separate waiting for a due checkpoint from successful navigation work.
 use super::*;
+use crate::workspace::performance::report;
 use crate::workspace::recovery::probe::{
     begin_checkpoint, checkpoint_times, consumed, profile_navigation,
 };
@@ -8,13 +9,35 @@ use crate::workspace::recovery::probe::{
 fn four_busy_tabs_navigation_profile() {
     let _exclusive = EXCLUSIVE.lock().unwrap_or_else(|e| e.into_inner());
     // The release timing run also runs on the Apple Silicon editor job.
-    let samples = if cfg!(debug_assertions) { 1 } else { 5 };
-    for sample in 1..=samples {
-        measure(sample);
+    if cfg!(debug_assertions) {
+        assert!(
+            std::env::var_os("RUSTIDE_EDITOR_BUDGETS").is_none(),
+            "measure release builds only"
+        );
+        measure(1);
+        return;
     }
+    let samples: [_; 5] = std::array::from_fn(|i| measure(i + 1));
+    report("busy_navigation", samples.map(|s| s.navigation), 10, 12);
+    report("busy_round_trip", samples.map(|s| s.round_trip), 110, 180);
+    report("busy_first_sync", samples.map(|s| s.first_sync), 110, 180);
+    report(
+        "busy_all_protected",
+        samples.map(|s| s.all_protected),
+        160,
+        240,
+    );
 }
 
-fn measure(sample: usize) {
+#[derive(Clone, Copy)]
+struct Timing {
+    navigation: Duration,
+    round_trip: Duration,
+    first_sync: Duration,
+    all_protected: Duration,
+}
+
+fn measure(sample: usize) -> Timing {
     let (root, project, home) = workspace_fixture("navigation-profile");
     for slot in 0..RECOVERY_SLOTS {
         fs::write(project.join(slot.to_string()), original(slot)).unwrap();
@@ -143,4 +166,10 @@ fn measure(sample: usize) {
         (observed - submitted).as_micros(),
         (all - due).as_micros()
     );
+    Timing {
+        navigation: hit.end - hit.start,
+        round_trip: observed - submitted,
+        first_sync: synced - due,
+        all_protected: all - due,
+    }
 }

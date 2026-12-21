@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "../src/workspace/performance.rs"]
+mod performance;
 #[path = "support/search.rs"]
 mod search;
 mod support;
@@ -11,6 +13,21 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use support::{Fixture, run};
+
+#[test]
+fn regression_decisions_compare_the_exact_median_and_keep_outliers_visible() {
+    use performance::assess;
+    let limit = Duration::from_millis(5);
+    let slow = limit + Duration::from_nanos(1);
+    let spike = Duration::from_secs(1);
+    let exact = assess([spike, Duration::ZERO, limit, slow, limit], limit);
+    assert_eq!(exact.median, limit);
+    assert_eq!(exact.max, spike);
+    assert!(!exact.over);
+    let regression = assess([slow, limit, spike], limit);
+    assert_eq!(regression.median, slow);
+    assert!(regression.over);
+}
 
 #[test]
 fn live_text_wins_over_disk_and_old_results_expire_on_edit() {
@@ -256,6 +273,7 @@ fn four_mib_search_fixture() {
     }
     worker.shutdown().unwrap();
     eprintln!("4 MiB from submission through collection {timings:?}");
+    performance::report("search_4mib", timings, 10, 6);
 }
 
 #[test]
@@ -754,6 +772,10 @@ fn navigation_alongside_checkpoints() {
     let mut worker = dir.worker();
     let draft = run(&worker, |s| s.open_tab("file").unwrap());
 
+    // Keep all three submission targets separate. Only the controlled
+    // four-tab profile guarantees that the request waits behind a write.
+    let mut trips = [[Duration::ZERO; 3]; 3];
+    let mut protected_after_idle = [[Duration::ZERO; 3]; 3];
     for (round, mark) in ["0", "1", "2", "3", "4", "5", "6", "7", "8"]
         .into_iter()
         .enumerate()
@@ -812,14 +834,15 @@ fn navigation_alongside_checkpoints() {
             }
         };
         let crossed = start <= before + IDLE && end >= due;
+        let delay = observed.saturating_duration_since(before + IDLE);
+        trips[round % 3][round / 3] = round_trip;
+        protected_after_idle[round % 3][round / 3] = delay;
         eprintln!(
             "phase={phase} crossed={crossed} protected_at_entry={protected} queue_us={} nav_us={} round_trip_us={} checkpoint_observed_us={} edit_bracket_us={}",
             (received - submitted).as_micros(),
             (end - start).as_micros(),
             round_trip.as_micros(),
-            observed
-                .saturating_duration_since(before + IDLE)
-                .as_micros(),
+            delay.as_micros(),
             (after - before).as_micros()
         );
         run(&worker, move |s| {
@@ -837,4 +860,13 @@ fn navigation_alongside_checkpoints() {
             .unwrap();
     });
     worker.shutdown().unwrap();
+    performance::report("disk_8mib_early", trips[0], 10, 10);
+    performance::report("disk_8mib_near_idle", trips[1], 10, 25);
+    performance::report("disk_8mib_after_idle", trips[2], 35, 35);
+    for (phase, delays) in ["early", "near_idle", "after_idle"]
+        .into_iter()
+        .zip(protected_after_idle)
+    {
+        performance::report(&format!("protected_1mib_{phase}"), delays, 30, 220);
+    }
 }

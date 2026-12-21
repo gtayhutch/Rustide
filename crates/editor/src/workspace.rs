@@ -4,6 +4,8 @@
 
 mod explorer;
 mod identity;
+#[cfg(test)]
+mod performance;
 mod recovery;
 mod session;
 mod storage;

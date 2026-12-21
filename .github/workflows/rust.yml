@@ -21,6 +21,53 @@ jobs:
     - name: Run tests
       run: cargo test --verbose
 
+  windows-editor:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Verify the Windows file graph before compilation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $target = 'x86_64-pc-windows-msvc'
+          $compiler = rustc -vV
+          $compiler
+          cargo -V
+          if ($compiler -notcontains "host: $target") { throw 'Unexpected Rust host' }
+          if ((Get-FileHash Cargo.lock).Hash -ne 'EA5745A962B8909B7868238C2B2361F8BE173A33D53167BF5C9E17E98DFA120D') {
+              throw 'Review the changed Windows lockfile'
+          }
+          $graph = cargo metadata --format-version 1 --filter-platform $target --locked | ConvertFrom-Json
+          $expected = @{
+              'rustide-editor' = 'default,local-files'
+              'winapi-util' = ''
+              'windows-link' = ''
+              'windows-sys' = 'Win32,Win32_Foundation,Win32_Storage,Win32_Storage_FileSystem,Win32_System,Win32_System_Console,Win32_System_SystemInformation,default'
+          }
+          foreach ($package in $graph.packages) {
+              $node = $graph.resolve.nodes | Where-Object id -CEQ $package.id
+              $local = $package.name -ceq 'rustide-editor'
+              if (!$expected.ContainsKey($package.name) -or !$node -or
+                  $local -ne ($null -eq $package.source) -or
+                  ($node.features -join ',') -cne $expected[$package.name] -or
+                  ($package.targets.kind | Where-Object { $_ -notin 'lib','example','test' })) {
+                  throw 'Review the changed Windows package graph'
+              }
+              $expected.Remove($package.name)
+          }
+          if ($expected.Count) { throw 'Incomplete Windows graph' }
+          cargo tree --locked --offline --workspace --edges normal,build,dev,features
+      - name: Replay the offline Windows editor
+        run: cargo test --locked --offline --release --test walkthrough --test search --test session
+      - name: Compare release timings with editor budgets
+        shell: bash
+        run: bash tools/measure-editor.sh
+
   macos-editor:
     runs-on: macos-15
     timeout-minutes: 15
@@ -73,12 +120,15 @@ jobs:
             cargo test --locked --offline --workspace --all-targets $mode
             cargo test --locked --offline --workspace --all-targets --release $mode
           done
-      - name: Record release search, checkpoint and offline workload timings
+      - name: Compare release timings with editor budgets
+        shell: bash
+        run: bash tools/measure-editor.sh
+      - name: Record additional checkpoint and offline workload timings
         run: |
           cargo test --locked --offline --release --lib large_checkpoint_stages -- --nocapture
-          cargo test --locked --offline --release --test search -- --exact --nocapture --test-threads=1 four_mib_search_fixture navigation_alongside_checkpoints four_dirty_tabs_at_idle
+          cargo test --locked --offline --release --test search -- --exact --nocapture --test-threads=1 four_dirty_tabs_at_idle
           cargo test --locked --offline --release --lib navigation_during_active_checkpoint -- --nocapture --test-threads=1
           cargo test --locked --offline --release --lib navigation_during_parallel_validation -- --nocapture --test-threads=1
-          cargo test --locked --offline --release --lib four_busy_tabs_ -- --nocapture --test-threads=1
+          cargo test --locked --offline --release --lib four_busy_tabs_ -- --skip four_busy_tabs_navigation_profile --nocapture --test-threads=1
           cargo test --locked --offline --release --lib slow_bank_ -- --nocapture --test-threads=1
           cargo test --locked --offline --release --test workloads -- --nocapture --test-threads=1
