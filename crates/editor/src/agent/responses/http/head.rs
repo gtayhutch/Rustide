@@ -91,11 +91,17 @@ impl Fields {
         })
     }
 
+    pub(super) fn capacity(&self) -> usize {
+        if self.count == MAX_FIELDS {
+            return 0;
+        }
+        self.remaining
+            .saturating_sub(FIELD_OVERHEAD)
+            .min(MAX_FIELD_BYTES)
+    }
+
     pub(super) fn check_size(&self, size: usize) -> Result<(), Failure> {
-        if self.count == MAX_FIELDS
-            || size > MAX_FIELD_BYTES
-            || size + FIELD_OVERHEAD > self.remaining
-        {
+        if size == 0 || size > self.capacity() {
             return Err(Failure::Http(Rejection::Headers));
         }
         Ok(())

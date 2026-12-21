@@ -31,8 +31,30 @@ impl Mark {
     }
 }
 
+// A recovery page and both sparse indexes share the same immutable
+// receipt. No second pair of full-size strings is needed for comparison.
+pub(in crate::workbench) enum Contents {
+    Text(Arc<String>),
+    #[cfg(feature = "local-files")]
+    Saved(Arc<crate::workspace::Recovery>),
+    #[cfg(feature = "local-files")]
+    Draft(Arc<crate::workspace::Recovery>),
+}
+
+impl Contents {
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Text(s) => s,
+            #[cfg(feature = "local-files")]
+            Self::Saved(r) => r.saved_text(),
+            #[cfg(feature = "local-files")]
+            Self::Draft(r) => r.text(),
+        }
+    }
+}
+
 pub(super) struct Index {
-    text: Arc<String>,
+    text: Contents,
     marks: Vec<Mark>,
     pub rows: usize,
     pub widest: usize,
@@ -43,10 +65,13 @@ impl Index {
         Self::build(snapshot.text)
     }
     pub(super) fn text(&self) -> &str {
-        &self.text
+        self.text.text()
     }
     pub(super) fn build(contents: Arc<String>) -> Self {
-        let text = contents.as_str();
+        Self::from_contents(Contents::Text(contents))
+    }
+    pub(super) fn from_contents(contents: Contents) -> Self {
+        let text = contents.text();
         let mut marks = Vec::with_capacity(text.len() / STRIDE + 1);
         let mut mark = Mark::default();
         marks.push(mark);

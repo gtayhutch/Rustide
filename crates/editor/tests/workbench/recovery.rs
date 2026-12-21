@@ -1,7 +1,185 @@
 use super::*;
 use rustide_editor::workbench::{
-    RecoveryControl::*, RecoveryDecision::*, SourceInput, TabAction, Target::Recovery,
+    FileControl, RecoveryControl::*, RecoveryDecision::*, SourceInput, TabAction, Target::Recovery,
 };
+
+fn draft(saved: &str, local: &str) -> Workbench<'static> {
+    let input = SourceInput::draft_comparison_preview("demo", saved.into(), local.into()).unwrap();
+    Workbench::from_source(input.prepare().unwrap(), 480, 320).unwrap()
+}
+
+fn shown(ui: &Workbench<'_>, label: &str) -> bool {
+    ui.frame().labels().iter().any(|l| l.text == label)
+}
+
+#[test]
+fn draft_comparison_has_no_writes_and_navigates_beyond_the_first_excerpt() {
+    let mut ui = center();
+    route(&mut ui, Input::Key(Key::Tab));
+    assert_eq!(ui.frame().focus(), Some(Recovery(Compare)));
+    route(&mut ui, Input::Key(Key::Enter));
+    assert_eq!(
+        ui.take_tab_request().unwrap().action(),
+        TabAction::CompareDraft
+    );
+    let context = "line\n".repeat(20);
+    let mut ui = draft(
+        &format!("\u{feff}one\r\n{context}old tail"),
+        &format!("二\n{context}new tail 🦀"),
+    );
+    for label in ["BOM", "CRLF", "LF", "二", "+", "−"] {
+        assert!(shown(&ui, label), "{label}");
+    }
+    for t in [
+        Target::Save,
+        Target::File(FileControl::SaveCopy),
+        Recovery(Confirm),
+        Recovery(Choose(Restore)),
+        Recovery(Choose(Rescue)),
+        Recovery(Choose(Discard)),
+    ] {
+        assert_eq!(ui.capture(Input::Activate(t)).err(), Some(Error::Hidden));
+    }
+    assert_eq!(ui.capture(Input::Text('x')).err(), Some(Error::Hidden));
+    for key in [
+        Key::SaveCopy,
+        Key::Compare,
+        Key::CloseTab,
+        Key::ShowPalette,
+        Key::NextChange,
+    ] {
+        route(&mut ui, Input::Key(key));
+    }
+    assert!(shown(&ui, "old tail") && shown(&ui, "EOF"));
+    route(&mut ui, Input::Key(Key::Right));
+    assert!(ui.frame().labels().iter().any(|l| l.text.contains('🦀')));
+    let Rect { x, y, .. } = rect(&ui, Target::File(FileControl::Previous));
+    route(&mut ui, Input::Press { x, y });
+    route(&mut ui, Input::Release { x, y });
+    assert!(shown(&ui, "二") && shown(&ui, "Column 1"));
+    let pending = ui.capture(Input::Key(Key::NextChange)).unwrap();
+    route(&mut ui, Input::Cancel);
+    assert!(matches!(ui.dispatch(pending), Err(Error::Stale)));
+    assert_eq!(ui.frame().focus(), Some(Recovery(Row(0))));
+    assert!(ui.take_tab_request().is_none());
+}
+
+#[test]
+fn draft_comparison_limits_inputs_and_marks_the_bounded_fallback() {
+    assert!(matches!(
+        SourceInput::draft_comparison_preview("bad\u{202e}name", String::new(), String::new()),
+        Err(Error::InvalidDestination)
+    ));
+    assert!(matches!(
+        SourceInput::draft_comparison_preview(
+            "large",
+            String::new(),
+            "x".repeat(16 * 1024 * 1024 + 1)
+        ),
+        Err(Error::SourceLimit)
+    ));
+    let middle = "\n".repeat(8192);
+    let mut ui = draft(&format!("first{middle}old"), &format!("new{middle}last"));
+    assert!(
+        ui.frame()
+            .labels()
+            .iter()
+            .any(|l| l.text.contains("Paired in order"))
+    );
+    assert!(shown(&ui, "first") && shown(&ui, "new"));
+    route(&mut ui, Input::Key(Key::PreviousChange));
+    assert!(shown(&ui, "old") && shown(&ui, "last"));
+    route(&mut ui, Input::Key(Key::NextChange));
+    assert!(shown(&ui, "first") && shown(&ui, "new"));
+}
+
+#[test]
+fn empty_draft_comparison_and_resize_keep_controls_visible_and_disjoint() {
+    let mut ui = draft("", "");
+    assert!(shown(&ui, "Identical bytes"));
+    assert_eq!(ui.frame().items().len(), 1);
+    route(&mut ui, Input::Key(Key::Tab));
+    assert_eq!(ui.frame().focus(), Some(Target::File(FileControl::Back)));
+    let mut ui = draft("gone", "");
+    for (w, h) in [
+        (480, 320),
+        (481, 321),
+        (810, 420),
+        (1040, 610),
+        (4096, 2012),
+    ] {
+        ui.resize(w, h).unwrap();
+        assert!(shown(&ui, "gone"));
+        for item in ui.frame().items() {
+            let b = item.bounds;
+            assert_eq!(ui.frame().hit(b.x, b.y), Some(item.target));
+            assert_eq!(
+                ui.frame().hit(b.x + b.width - 1, b.y + b.height - 1),
+                Some(item.target)
+            );
+        }
+        for b in ui
+            .frame()
+            .labels()
+            .iter()
+            .map(|l| l.bounds)
+            .chain(ui.frame().tiles().iter().map(|t| t.bounds))
+        {
+            assert!(b.width > 0 && b.height > 0 && b.x + b.width <= w && b.y + b.height <= h);
+        }
+    }
+}
+
+#[test]
+fn draft_wheel_is_scoped_to_a_continuously_active_shared_viewport() {
+    use rustide_editor::workbench::PaintResult;
+    let text = format!("start\n{}end", "line\n".repeat(20));
+    let mut ui = draft(&text, &text);
+    let wheel = |x, y, units| Input::SourceWheel { x, y, units };
+    let fraction = wheel(100, 150, 119);
+    let rest = wheel(400, 150, 1);
+    route(&mut ui, fraction);
+    assert!(shown(&ui, "start"));
+    route(&mut ui, rest);
+    assert!(!shown(&ui, "start"));
+    route(
+        &mut ui,
+        Input::Scroll {
+            x: 400,
+            y: 150,
+            rows: -1,
+        },
+    );
+    route(&mut ui, fraction);
+    route(&mut ui, wheel(400, 20, 1));
+    route(&mut ui, rest);
+    assert!(shown(&ui, "start"));
+    for reset in 0..3 {
+        route(&mut ui, Input::Key(Key::Home));
+        route(&mut ui, fraction);
+        match reset {
+            0 => {
+                ui.set_active(false);
+                ui.set_active(true);
+            }
+            1 => ui.resize(480, 320).unwrap(),
+            _ => {
+                ui.invalidate_surface();
+                let paint = ui.begin_paint(&mut vec![0; 480 * 320]).unwrap();
+                ui.finish_paint(
+                    paint,
+                    PaintResult::FullClient {
+                        width: 480,
+                        height: 320,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        route(&mut ui, rest);
+        assert!(shown(&ui, "start"));
+    }
+}
 
 fn center() -> Workbench<'static> {
     Workbench::from_source(SourceInput::recovery_preview().prepare().unwrap(), 480, 320).unwrap()
@@ -14,6 +192,9 @@ fn recovery_confirmation_is_cancel_first_and_ignores_a_second_click_or_orphan_re
         route(&mut ui, Input::Press { x, y });
         route(&mut ui, Input::Release { x, y });
     }
+    assert!(ui.take_tab_request().is_none());
+    assert_eq!(ui.frame().focus(), Some(Recovery(Cancel)));
+    route(&mut ui, Input::Key(Key::Compare));
     assert!(ui.take_tab_request().is_none());
     assert_eq!(ui.frame().focus(), Some(Recovery(Cancel)));
     route(&mut ui, Input::Key(Key::Enter));

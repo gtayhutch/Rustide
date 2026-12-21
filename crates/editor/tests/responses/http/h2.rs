@@ -1,11 +1,13 @@
-//! Exercise the host contract using decoded HTTP/2 payloads. This fixture
-//! has no wire parser, sockets, credentials or transport dependencies.
+//! Exercise the host contract using scripts and isolated header wire tests.
+//! No socket, credentials or transport dependency.
 #[path = "h2/driver.rs"]
 mod driver;
 #[path = "h2/headers.rs"]
 mod headers;
 #[path = "h2/isolation.rs"]
 mod isolation;
+#[path = "h2/wire.rs"]
+mod wire;
 
 use super::*;
 use http::{Body, End, Flow};

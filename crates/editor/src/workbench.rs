@@ -387,7 +387,7 @@ impl<'a> Workbench<'a> {
     fn refresh(&mut self) {
         if let Some(center) = &self.center {
             self.frame
-                .reset((self.active && !self.suspended).then_some(Target::Recovery(center.focus)));
+                .reset((self.active && !self.suspended).then_some(center.focus_target()));
             center.draw(&mut self.frame);
             return;
         }
@@ -425,18 +425,18 @@ impl<'a> Workbench<'a> {
             return Err(Error::Stale);
         }
         let held = self.pressed.take();
+        if !matches!(
+            pending.input,
+            Input::SourceWheel { .. } | Input::Move { .. }
+        ) {
+            self.reset_wheel();
+        }
         if self.center.is_some() {
             self.recovery_input(pending.input, held);
             return Ok(None);
         }
         if self.palette.is_some() {
             return Ok(self.palette_input(pending.input, held));
-        }
-        if !matches!(
-            pending.input,
-            Input::SourceWheel { .. } | Input::Move { .. }
-        ) {
-            self.reset_wheel();
         }
         let reveal = match pending.input {
             Input::Text(_) => return Err(Error::Hidden),

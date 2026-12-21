@@ -1,5 +1,7 @@
 use super::*;
-use crate::workbench::{Input, Key, TabAction, Workbench, tabs::Tabs};
+use crate::workbench::{
+    FileControl, Input, Key, TabAction, Workbench, source::wheel_rows, tabs::Tabs,
+};
 
 impl Workbench<'_> {
     pub(in crate::workbench) fn can_recover(&self) -> bool {
@@ -33,12 +35,22 @@ impl Workbench<'_> {
                 }
                 return;
             }
-            Input::Move { .. } => {
+            Input::Move { x } => {
+                if x < 0 || x as u32 >= size.0 {
+                    center.wheel_units = 0;
+                }
                 self.pressed = held;
                 return;
             }
             Input::Release { x, y } => held.filter(|&id| self.frame.hit(x, y) == Some(id)),
             Input::Activate(id) => Some(id),
+            Input::Cancel if center.comparison.is_some() => Some(Target::File(FileControl::Back)),
+            Input::Key(key) if center.comparison.is_some() => center
+                .comparison
+                .as_mut()
+                .and_then(|v| v.key(key, size))
+                .map(Target::File),
+            Input::Key(Key::Compare) if center.can_compare() => Some(Target::Recovery(Compare)),
             Input::Cancel | Input::Key(Key::Escape) => {
                 Some(Target::Recovery(if center.decision.is_some() {
                     Cancel
@@ -65,7 +77,9 @@ impl Workbench<'_> {
             }
             Input::Scroll { x, y, rows } => {
                 let mut pane = center.viewport(size);
-                if center.decision.is_none()
+                if let Some(view) = &mut center.comparison {
+                    view.scroll(size, x, y, rows);
+                } else if center.decision.is_none()
                     && pane.bounds().contains(x, y)
                     && !center.rows.is_empty()
                 {
@@ -76,19 +90,46 @@ impl Workbench<'_> {
                 }
                 None
             }
-            Input::SourceWheel { .. } => None,
+            Input::SourceWheel { x, y, units } => {
+                let Some(view) = &mut center.comparison else {
+                    return;
+                };
+                let rows = wheel_rows(&mut center.wheel_units, view.contains(size, x, y), units);
+                if rows == 0 {
+                    return;
+                }
+                view.scroll(size, x, y, rows);
+                None
+            }
         };
+        if let Some(view) = &mut center.comparison {
+            match target {
+                Some(Target::File(FileControl::Back)) => {
+                    center.comparison = None;
+                    center.select(center.selected, size);
+                }
+                Some(Target::File(id @ (FileControl::Previous | FileControl::Next))) => {
+                    view.navigate(id == FileControl::Next, size);
+                }
+                _ => {}
+            }
+            self.refresh();
+            return;
+        }
         match target {
             Some(Target::Recovery(Close)) => self.center = None,
             Some(Target::Recovery(Refresh)) => {
                 self.center = None;
                 self.tabs.submit(TabAction::Recovery);
             }
-            Some(Target::Recovery(id @ (ReviewPath | Confirm))) if center.action() == Some(id) => {
-                let action = if id == ReviewPath {
-                    TabAction::PrepareRescue
-                } else {
-                    TabAction::Resolve(center.decision.unwrap())
+            Some(Target::Recovery(id @ (Compare | ReviewPath | Confirm))) => {
+                let action = match id {
+                    Compare if center.can_compare() => TabAction::CompareDraft,
+                    ReviewPath if center.action() == Some(id) => TabAction::PrepareRescue,
+                    Confirm if center.action() == Some(id) => {
+                        TabAction::Resolve(center.decision.unwrap())
+                    }
+                    _ => return,
                 };
                 self.tabs.submit(action);
                 #[cfg(feature = "local-files")]
@@ -111,6 +152,10 @@ impl Workbench<'_> {
 }
 
 impl Center {
+    fn can_compare(&self) -> bool {
+        self.decision.is_none() && self.rows.get(self.selected).is_some_and(Entry::can_compare)
+    }
+
     pub(super) fn cancel(&mut self) {
         self.path_error = None;
         self.decision = None;
@@ -134,7 +179,7 @@ impl Center {
             return;
         }
         if matches!(key, Key::Tab | Key::BackTab) {
-            let mut order = Vec::with_capacity(5);
+            let mut order = Vec::with_capacity(7);
             if self.decision.is_some() {
                 if self.entering_path() {
                     order.push(Path);
@@ -146,6 +191,9 @@ impl Center {
             } else {
                 if let Some(row) = self.rows.get(self.selected) {
                     order.push(Row(self.selected));
+                    if self.can_compare() {
+                        order.push(Compare);
+                    }
                     order.extend(row.choices.iter().copied().map(Choose));
                 }
                 order.extend([Refresh, Close]);

@@ -20,6 +20,8 @@ pub enum TabDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabAction {
     Recovery,
+    /// Recheck the selected private receipt for a read-only comparison.
+    CompareDraft,
     /// Validate a proposed name without creating a file.
     PrepareRescue,
     Resolve(super::RecoveryDecision),

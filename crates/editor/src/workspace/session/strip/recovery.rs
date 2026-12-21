@@ -45,7 +45,7 @@ impl Session {
                 preview.text(),
                 preview.has_damage(),
             );
-            row.receipt = Some(Box::new(Receipt::Draft(preview)));
+            row.receipt = Some(Box::new(Receipt::Draft(preview.into())));
             entries.push(row);
         }
         match self.interrupted_reviews() {
@@ -152,7 +152,7 @@ impl Session {
             (Err(_), _) => "Check private storage before retrying.",
         };
         let keep = match (&result, request.action, page.as_deref_mut()) {
-            (Ok(()), TabAction::PrepareRescue, Some(_)) => true,
+            (Ok(()), TabAction::CompareDraft | TabAction::PrepareRescue, Some(_)) => true,
             (
                 Err(
                     FileError::AlreadyOpen
@@ -207,6 +207,14 @@ impl Session {
         }
         let item = resolution.ok_or(FileError::StaleRecovery)?;
         let receipt = item.receipt().ok_or(FileError::StaleRecovery)?;
+        if action == TabAction::CompareDraft
+            && let Receipt::Draft(preview) = receipt
+        {
+            self.detached(preview)?;
+            self.journal.check_preview(preview)?;
+            item.compare(preview.clone());
+            return Ok(());
+        }
         if action == TabAction::PrepareRescue
             && let Receipt::Draft(preview) = receipt
         {

@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Replay a source jump without a display, file access or a running service.
 //! Static previews include --svg, --compact, --scrolled, --divider,
-//! --resized, --tabs, --close, --source, --conflict, --compare, --copy, --palette, --recovery and --rescue.
+//! --resized, --tabs, --close, --source, --conflict, --compare, --copy,
+//! --palette, --recovery, --draft-compare and --rescue.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
@@ -138,6 +139,39 @@ fn scroll_example(ui: &mut Workbench<'_>) {
 
 fn main() {
     let mode = std::env::args_os().nth(1);
+    if mode.as_deref() == Some("--draft-compare".as_ref()) {
+        let saved = "\
+services:
+  gateway:
+    image: gateway:1.8
+    ports:
+      - \"8080:80\"
+    depends_on:
+      postgres:
+        condition: service_started
+  postgres:
+    image: postgres:17
+    healthcheck:
+      test: [CMD, pg_isready]
+      interval: 30s
+      retries: 3
+";
+        let draft = saved
+            .replace("gateway:1.8", "gateway:1.9")
+            .replace("service_started", "service_healthy")
+            .replace("interval: 30s", "interval: 10s\n      timeout: 5s");
+        let page = rustide_editor::workbench::SourceInput::draft_comparison_preview(
+            "deploy/compose.yaml",
+            saved.to_owned(),
+            draft,
+        )
+        .unwrap()
+        .prepare()
+        .unwrap();
+        let ui = Workbench::from_source(page, 1040, 610).unwrap();
+        svg(ui.frame());
+        return;
+    }
     if mode.as_deref() == Some("--rescue".as_ref()) {
         let page =
             rustide_editor::workbench::SourceInput::rescue_preview("drafts/compose.recovered.yaml")

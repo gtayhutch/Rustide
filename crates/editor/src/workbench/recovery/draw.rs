@@ -62,6 +62,10 @@ impl Center {
     }
 
     pub(in crate::workbench) fn draw(&self, f: &mut Frame) {
+        if let Some(view) = &self.comparison {
+            view.draw(f);
+            return;
+        }
         if let Some(decision) = self.decision {
             self.confirmation(f, decision);
             return;
@@ -351,8 +355,21 @@ impl Entry {
         let span = w - x - pad;
         let y = 56 + pad;
         let color = if self.choices.is_empty() { RUST } else { GREEN };
+        let category_width = if self.can_compare() {
+            button(
+                f,
+                Rect::new(x + span - 102, y - 6, 102, 30),
+                Compare,
+                "Compare",
+                MINT,
+                GREEN,
+            );
+            span - 110
+        } else {
+            span
+        };
         f.label(
-            Rect::new(x, y, span, 20),
+            Rect::new(x, y, category_width, 20),
             Font::Caption,
             color,
             self.category.to_uppercase(),
@@ -370,7 +387,7 @@ impl Entry {
             &self.identity,
         );
         let action = h - 74;
-        if let Some(lines) = &self.change
+        if let Some(DraftExcerpt { lines, .. }) = &self.change
             && h >= 405
         {
             let step = if roomy { 84 } else { 48 };

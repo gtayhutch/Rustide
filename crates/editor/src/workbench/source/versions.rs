@@ -3,8 +3,8 @@
 mod draw;
 
 use super::{
-    Error, Index, Key, MAX_BYTES, PaneLayout, Rect, SourceInput, SourceNotice, SourcePane,
-    TabStrip, Target, Workbench,
+    Contents, Error, Index, Key, MAX_BYTES, PaneLayout, Rect, SourceInput, SourceNotice,
+    SourcePane, TabStrip, Target, Workbench,
 };
 use crate::Snapshot;
 use crate::line_diff::Alignment;
@@ -63,14 +63,18 @@ pub(super) enum FileView {
     },
 }
 
-pub(super) struct Comparison {
-    tab: usize,
+enum Origin {
+    File { tab: usize, status: &'static str },
+    Draft { slot: usize, damaged: bool },
+}
+
+pub(in crate::workbench) struct Comparison {
+    origin: Origin,
     path: String,
-    local: Index,
-    disk: Option<Index>,
-    status: &'static str,
+    first: Index,
+    second: Option<Index>,
     rows: Option<Alignment>,
-    focus: FileControl,
+    pub(in crate::workbench) focus: FileControl,
     current: usize,
     top: usize,
     left: usize,
@@ -137,25 +141,53 @@ impl FileViewInput {
                 _ => (None, "Unsupported text"),
             },
         };
-        let rows = disk
+        Ok(FileView::Compare(Box::new(Comparison::new(
+            Origin::File { tab, status },
+            path,
+            Index::new(local),
+            disk,
+        ))))
+    }
+}
+
+impl Comparison {
+    pub(in crate::workbench) fn draft(
+        path: String,
+        slot: usize,
+        damaged: bool,
+        saved: Contents,
+        draft: Contents,
+    ) -> Result<Self, Error> {
+        if saved.text().len() > MAX_BYTES || draft.text().len() > MAX_BYTES {
+            return Err(Error::SourceLimit);
+        }
+        Ok(Self::new(
+            Origin::Draft { slot, damaged },
+            path,
+            Index::from_contents(saved),
+            Some(Index::from_contents(draft)),
+        ))
+    }
+
+    fn new(origin: Origin, path: String, first: Index, second: Option<Index>) -> Self {
+        let rows = second
             .as_ref()
-            .map(|d| Alignment::new(local.text(), d.text()));
+            .map(|d| Alignment::new(first.text(), d.text()));
         let current = rows
             .as_ref()
             .and_then(|r| r.next(usize::MAX, true))
             .unwrap_or(0);
-        Ok(FileView::Compare(Box::new(Comparison {
+        Self {
+            origin,
             path,
-            tab,
-            local: Index::new(local),
-            disk,
-            status,
+            first,
+            second,
             rows,
             current,
             focus: Back,
             top: current.saturating_sub(4),
             left: 0,
-        })))
+        }
     }
 }
 
@@ -175,7 +207,7 @@ impl Comparison {
     fn viewport(&self, (w, h): (u32, u32)) -> PaneLayout {
         let mut pane = PaneLayout::new(Rect::new(0, 102, w, h - 138), 108, 26, 0);
         pane.fit(
-            self.rows.as_ref().map_or(self.local.rows, Alignment::len),
+            self.rows.as_ref().map_or(self.first.rows, Alignment::len),
             self.top,
         );
         pane
@@ -185,7 +217,7 @@ impl Comparison {
         self.rows.as_ref().is_some_and(|rows| rows.changed() != 0)
     }
 
-    fn navigate(&mut self, forward: bool, size: (u32, u32)) {
+    pub(in crate::workbench) fn navigate(&mut self, forward: bool, size: (u32, u32)) {
         if let Some(index) = self
             .rows
             .as_ref()
@@ -202,9 +234,9 @@ impl Comparison {
     fn pan(&mut self, key: Key, size: (u32, u32)) {
         let mut pane = self.viewport(size);
         let widest = self
-            .local
+            .first
             .widest
-            .max(self.disk.as_ref().map_or(0, |d| d.widest));
+            .max(self.second.as_ref().map_or(0, |d| d.widest));
         match key {
             Key::Up => pane.scroll(-1),
             Key::Down => pane.scroll(1),
@@ -220,6 +252,45 @@ impl Comparison {
         }
         self.top = pane.visible().start;
     }
+
+    pub(in crate::workbench) fn contains(&self, size: (u32, u32), x: u32, y: u32) -> bool {
+        self.viewport(size).bounds().contains(x, y)
+    }
+
+    pub(in crate::workbench) fn scroll(&mut self, size: (u32, u32), x: u32, y: u32, rows: i32) {
+        let mut pane = self.viewport(size);
+        if pane.bounds().contains(x, y) {
+            pane.scroll(rows);
+            self.top = pane.visible().start;
+        }
+    }
+
+    pub(in crate::workbench) fn key(&mut self, key: Key, size: (u32, u32)) -> Option<FileControl> {
+        let file = matches!(self.origin, Origin::File { .. });
+        match key {
+            Key::Escape => Some(Back),
+            Key::Enter => Some(self.focus),
+            Key::SaveCopy if file => Some(SaveCopy),
+            Key::NextChange => Some(Next),
+            Key::PreviousChange => Some(Previous),
+            Key::Tab | Key::BackTab => {
+                let order: &[_] = match (file, self.changes()) {
+                    (true, true) => &[Back, Previous, Next, SaveCopy],
+                    (true, false) => &[Back, SaveCopy],
+                    (false, true) => &[Back, Previous, Next],
+                    (false, false) => &[Back],
+                };
+                let n = order.len();
+                let at = order.iter().position(|id| *id == self.focus).unwrap_or(0);
+                self.focus = order[(at + if key == Key::Tab { 1 } else { n - 1 }) % n];
+                None
+            }
+            _ => {
+                self.pan(key, size);
+                None
+            }
+        }
+    }
 }
 
 impl FileView {
@@ -230,15 +301,11 @@ impl FileView {
         }
     }
     pub(super) fn contains(&self, size: (u32, u32), x: u32, y: u32) -> bool {
-        matches!(self,Self::Compare(c) if c.viewport(size).bounds().contains(x,y))
+        matches!(self,Self::Compare(c) if c.contains(size,x,y))
     }
     pub(super) fn scroll(&mut self, size: (u32, u32), x: u32, y: u32, rows: i32) {
-        if self.contains(size, x, y)
-            && let Self::Compare(c) = self
-        {
-            let mut pane = c.viewport(size);
-            pane.scroll(rows);
-            c.top = pane.visible().start;
+        if let Self::Compare(c) = self {
+            c.scroll(size, x, y, rows);
         }
     }
 }
@@ -267,7 +334,9 @@ impl SourcePane {
             (Compare, None) => tabs.submit_file(TabAction::Compare(self.compare_tab()), None),
             (SaveCopy, None) => tabs.submit_file(TabAction::PrepareCopy(self.active), None),
             (SaveCopy, Some(FileView::Compare(c))) => {
-                tabs.submit_file(TabAction::PrepareCopy(c.tab), None)
+                if let Origin::File { tab, .. } = c.origin {
+                    tabs.submit_file(TabAction::PrepareCopy(tab), None)
+                }
             }
             (Previous | Next, Some(FileView::Compare(c))) => c.navigate(control == Next, size),
             (Cancel | Back, _) => self.extra = None,
@@ -301,27 +370,9 @@ impl SourcePane {
                 }
                 _ => return true,
             },
-            Some(FileView::Compare(c)) => match key {
-                Key::Escape => Back,
-                Key::Enter => c.focus,
-                Key::SaveCopy => SaveCopy,
-                Key::NextChange => Next,
-                Key::PreviousChange => Previous,
-                Key::Tab | Key::BackTab => {
-                    let order: &[_] = if c.changes() {
-                        &[Back, Previous, Next, SaveCopy]
-                    } else {
-                        &[Back, SaveCopy]
-                    };
-                    let n = order.len();
-                    let at = order.iter().position(|id| *id == c.focus).unwrap_or(0);
-                    c.focus = order[(at + if key == Key::Tab { 1 } else { n - 1 }) % n];
-                    return true;
-                }
-                _ => {
-                    c.pan(key, size);
-                    return true;
-                }
+            Some(FileView::Compare(c)) => match c.key(key, size) {
+                Some(id) => id,
+                None => return true,
             },
         };
         self.control(target, tabs, size);

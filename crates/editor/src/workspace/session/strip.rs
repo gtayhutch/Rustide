@@ -90,6 +90,7 @@ impl Session {
                 }
             }
             TabAction::Recovery
+            | TabAction::CompareDraft
             | TabAction::PrepareRescue
             | TabAction::Resolve(_)
             | TabAction::Compare(_)
@@ -204,7 +205,10 @@ impl Session {
         let action = request.action();
         if matches!(
             action,
-            TabAction::Recovery | TabAction::PrepareRescue | TabAction::Resolve(_)
+            TabAction::Recovery
+                | TabAction::CompareDraft
+                | TabAction::PrepareRescue
+                | TabAction::Resolve(_)
         ) {
             return self.recovery_request(request);
         }

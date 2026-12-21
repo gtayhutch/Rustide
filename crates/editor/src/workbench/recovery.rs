@@ -1,11 +1,16 @@
-//! One modal list of inert previews. Only a second, visible decision can
-//! return a private receipt. The renderer never resolves a recorded path.
+//! One modal list of inert previews. Writes require a separate decision.
+//! The renderer never resolves a recorded path.
 mod draw;
 mod input;
 
-use super::{SourceInput, Target, frame::display_char, source::CopyDestination};
+use super::{
+    Error, SourceInput, Target,
+    frame::display_char,
+    source::{Comparison, Contents, CopyDestination, MAX_BYTES},
+};
 use RecoveryControl::*;
 use RecoveryDecision::*;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryDecision {
@@ -32,6 +37,7 @@ impl RecoveryDecision {
 pub enum RecoveryControl {
     Open,
     Row(usize),
+    Compare,
     Choose(RecoveryDecision),
     Refresh,
     Close,
@@ -43,9 +49,14 @@ pub enum RecoveryControl {
 
 #[cfg(feature = "local-files")]
 pub(crate) enum Receipt {
-    Draft(crate::workspace::Recovery),
+    Draft(Arc<crate::workspace::Recovery>),
     Notice(crate::workspace::InterruptedReview),
     Card(crate::workspace::RecoveredOutcome),
+}
+
+struct DraftExcerpt {
+    slot: usize,
+    lines: [String; 2],
 }
 
 pub(crate) struct Entry {
@@ -54,7 +65,7 @@ pub(crate) struct Entry {
     identity: String,
     detail: String,
     note: &'static str,
-    change: Option<[String; 2]>,
+    change: Option<DraftExcerpt>,
     damaged: bool,
     choices: &'static [RecoveryDecision],
     #[cfg(feature = "local-files")]
@@ -62,6 +73,10 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    fn can_compare(&self) -> bool {
+        self.change.is_some() && !self.choices.is_empty()
+    }
+
     fn new(
         category: &'static str,
         name: String,
@@ -143,7 +158,10 @@ impl Entry {
             out
         };
         entry.damaged = damage;
-        entry.change = Some([excerpt(saved), excerpt(local)]);
+        entry.change = Some(DraftExcerpt {
+            slot,
+            lines: [excerpt(saved), excerpt(local)],
+        });
         entry
     }
 
@@ -182,7 +200,10 @@ pub(crate) struct Center {
     rows: Vec<Entry>,
     selected: usize,
     top: usize,
-    pub(super) focus: RecoveryControl,
+    focus: RecoveryControl,
+    pending: Option<(Contents, Contents)>,
+    comparison: Option<Box<Comparison>>,
+    pub(super) wheel_units: i32,
     status: &'static str,
     decision: Option<RecoveryDecision>,
     pub typed: String,
@@ -197,6 +218,9 @@ impl Center {
     pub fn new(rows: Vec<Entry>, status: &'static str) -> Self {
         Self {
             focus: if rows.is_empty() { Close } else { Row(0) },
+            pending: None,
+            comparison: None,
+            wheel_units: 0,
             rows,
             selected: 0,
             top: 0,
@@ -214,6 +238,37 @@ impl Center {
     #[cfg(feature = "local-files")]
     pub fn receipt(&self) -> Option<&Receipt> {
         self.rows.get(self.selected)?.receipt.as_deref()
+    }
+
+    #[cfg(feature = "local-files")]
+    pub fn compare(&mut self, preview: Arc<crate::workspace::Recovery>) {
+        self.pending = Some((Contents::Saved(preview.clone()), Contents::Draft(preview)));
+    }
+
+    pub(super) fn prepare_comparison(&mut self) -> Result<(), Error> {
+        if let Some((saved, draft)) = self.pending.take() {
+            let entry = self
+                .rows
+                .get(self.selected)
+                .filter(|e| e.can_compare())
+                .ok_or(Error::InvalidSelection)?;
+            let excerpt = entry.change.as_ref().ok_or(Error::InvalidSelection)?;
+            self.comparison = Some(Box::new(Comparison::draft(
+                entry.name.clone(),
+                excerpt.slot,
+                entry.damaged,
+                saved,
+                draft,
+            )?));
+        }
+        Ok(())
+    }
+
+    pub(super) fn focus_target(&self) -> Target {
+        match &self.comparison {
+            Some(c) => Target::File(c.focus),
+            None => Target::Recovery(self.focus),
+        }
     }
 
     fn action(&self) -> Option<RecoveryControl> {
@@ -251,6 +306,29 @@ impl Center {
 }
 
 impl SourceInput {
+    /// Unbound comparison with no private journal or worker authority.
+    pub fn draft_comparison_preview(
+        name: &str,
+        saved: String,
+        draft: String,
+    ) -> Result<Self, Error> {
+        if !CopyDestination::can_display(name) {
+            return Err(Error::InvalidDestination);
+        }
+        if saved.len() > MAX_BYTES || draft.len() > MAX_BYTES {
+            return Err(Error::SourceLimit);
+        }
+        let mut input = Self::preview(name, crate::Document::new("").snapshot(), 0..0, false);
+        let row = Entry::draft(0, Some(name), &saved, &draft, false);
+        let mut center = Center::new(vec![row], "");
+        center.pending = Some((
+            Contents::Text(Arc::new(saved)),
+            Contents::Text(Arc::new(draft)),
+        ));
+        input.center = Some(center);
+        Ok(input)
+    }
+
     /// Display the second rescue step without any session or filesystem authority.
     pub fn rescue_preview(relative: &str) -> Result<Self, super::Error> {
         if !CopyDestination::can_display(relative) {

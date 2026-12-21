@@ -42,7 +42,15 @@ fn configured(settings: Settings) -> Replay {
 }
 
 fn with_wake(settings: Settings, wake: impl Fn() + Send + Sync + Clone + 'static) -> Replay {
-    let mut host = CredentialHost::with_clock(|| Duration::ZERO);
+    with_setup_clock(settings, wake, || Duration::ZERO)
+}
+
+fn with_setup_clock(
+    settings: Settings,
+    wake: impl Fn() + Send + Sync + Clone + 'static,
+    clock: impl Fn() -> Duration + Send + Sync + 'static,
+) -> Replay {
+    let mut host = CredentialHost::with_clock(clock);
     let (tx, rx) = sync_channel(1);
     let closed = Arc::new(AtomicU64::new(0));
     let count = closed.clone();

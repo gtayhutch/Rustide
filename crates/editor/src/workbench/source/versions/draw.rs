@@ -1,7 +1,7 @@
 use super::{
     Comparison, CopyPlan,
     FileControl::{self, *},
-    FileView, Index, SourcePane, Target, display_char,
+    FileView, Index, Origin, SourcePane, Target, display_char,
 };
 use crate::workbench::{Font, Frame, Item, Rect, tabs::shorten};
 
@@ -128,41 +128,72 @@ impl Comparison {
         ((width - 154) / 10) as usize
     }
 
-    fn draw(&self, f: &mut Frame) {
+    pub(in crate::workbench) fn draw(&self, f: &mut Frame) {
         let (w, h) = f.size();
         let mid = w / 2;
         f.fill(Rect::new(0, 0, w, h), 0, PAPER);
         f.fill(Rect::new(0, 0, w, 58), 0, INK);
         button(f, Rect::new(12, 10, 75, 38), Back, "‹ Back");
         let many = self.changes();
-        let space = w - if many { 422 } else { 238 };
+        let draft = matches!(self.origin, Origin::Draft { .. });
+        let right = if draft { w - 13 } else { w - 141 };
+        let path_x = if draft && w >= 740 {
+            f.label(
+                Rect::new(101, 9, 99, 40),
+                Font::Body,
+                0xa4e1c8,
+                "Recovery   /",
+            );
+            200
+        } else {
+            101
+        };
+        let space = (right - path_x - 10) - if many { 170 } else { 0 };
         f.label(
-            Rect::new(101, 9, space, 40),
+            Rect::new(path_x, 9, space, 40),
             Font::Code,
             PAPER,
             shorten(&self.path, (space / 10) as usize),
         );
         if many {
-            button(f, Rect::new(w - 311, 10, 91, 38), Previous, "↑ Previous");
-            button(f, Rect::new(w - 214, 10, 73, 38), Next, "↓ Next");
+            button(
+                f,
+                Rect::new(right - 170, 10, 91, 38),
+                Previous,
+                "↑ Previous",
+            );
+            button(f, Rect::new(right - 73, 10, 73, 38), Next, "↓ Next");
         }
-        button(f, Rect::new(w - 135, 10, 122, 38), SaveCopy, "Save a Copy");
-        for (x, title, bg, ink) in [
-            (
-                0,
-                format!("Local buffer   ·   Tab {}", self.tab + 1),
-                0xd9efe7,
-                GREEN,
+        let added = (0xd9efe7, GREEN);
+        let removed = (0xf9e6d9, RUST);
+        let (titles, colors) = match self.origin {
+            Origin::File { tab, status } => {
+                button(f, Rect::new(w - 135, 10, 122, 38), SaveCopy, "Save a Copy");
+                (
+                    [format!("Local buffer   ·   Tab {}", tab + 1), status.into()],
+                    [added, removed],
+                )
+            }
+            Origin::Draft { slot, .. } => (
+                [
+                    "Saved baseline".into(),
+                    format!("Unsaved draft   ·   Slot {}", slot + 1),
+                ],
+                [removed, added],
             ),
-            (mid, self.status.into(), 0xf9e6d9, RUST),
-        ] {
-            f.fill(Rect::new(x, 58, w - x, 44), 0, bg);
+        };
+        for ((x, title), (bg, ink)) in [0, mid].into_iter().zip(titles).zip(colors) {
+            f.fill(
+                Rect::new(x, 58, if x == 0 { mid } else { w - x }, 44),
+                0,
+                bg,
+            );
             f.label(Rect::new(x + 18, 58, mid - 36, 44), Font::Body, ink, title);
         }
         let pane = self.viewport((w, h));
         for (n, i) in pane.visible().enumerate() {
             let y = pane.row_y(n, false);
-            let (local, disk, different) = self
+            let (first, second, different) = self
                 .rows
                 .as_ref()
                 .map_or((Some(i), None, false), |r| r.row(i));
@@ -170,26 +201,34 @@ impl Comparison {
                 f.fill(
                     Rect::new(0, y, mid, 26),
                     0,
-                    if local.is_some() { 0xd9efe7 } else { 0xeef1ee },
+                    if first.is_some() {
+                        colors[0].0
+                    } else {
+                        0xeef1ee
+                    },
                 );
                 f.fill(
                     Rect::new(mid, y, w - mid, 26),
                     0,
-                    if disk.is_some() { 0xffe7da } else { 0xeef1ee },
+                    if second.is_some() {
+                        colors[1].0
+                    } else {
+                        0xeef1ee
+                    },
                 );
                 if self.current == i {
-                    f.fill(Rect::new(0, y, 4, 26), 0, GREEN);
-                    f.fill(Rect::new(mid + 1, y, 4, 26), 0, RUST);
+                    f.fill(Rect::new(0, y, 4, 26), 0, colors[0].1);
+                    f.fill(Rect::new(mid + 1, y, 4, 26), 0, colors[1].1);
                 }
             }
-            if let Some(row) = local {
-                self.line(f, &self.local, row, 0, y, different);
+            if let Some(row) = first {
+                self.line(f, &self.first, row, 0, y, different);
             }
-            if let (Some(index), Some(row)) = (&self.disk, disk) {
+            if let (Some(index), Some(row)) = (&self.second, second) {
                 self.line(f, index, row, mid, y, different);
             }
         }
-        if self.disk.is_none() {
+        if self.second.is_none() {
             f.label(
                 Rect::new(mid + 16, 118, mid - 30, 32),
                 Font::Caption,
@@ -206,8 +245,9 @@ impl Comparison {
             None => "Comparison unavailable".into(),
             Some(r) if r.changed() == 0 => "Identical bytes".into(),
             Some(r) => format!(
-                "{} changed rows{}",
+                "{} changed row{}{}",
                 r.changed(),
+                if r.changed() == 1 { "" } else { "s" },
                 if r.aligned() {
                     ""
                 } else {
@@ -216,7 +256,7 @@ impl Comparison {
             ),
         };
         f.label(
-            Rect::new(16, h - 36, w - 270, 36),
+            Rect::new(16, h - 36, (w - 270).min(296), 36),
             Font::Caption,
             0xa4e1c8,
             summary,
@@ -229,7 +269,21 @@ impl Comparison {
                 "F7 / Shift + F7   Changes    ·    ← →   Pan    ·    Esc   Back",
             );
         }
-        f.launcher();
+        if let Origin::Draft { damaged, .. } = self.origin {
+            let (color, status) = if damaged {
+                (0xffac7e, "May be older")
+            } else {
+                (0xa4e1c8, "Read only")
+            };
+            f.label(
+                Rect::new(w - 122, h - 36, 110, 36),
+                Font::Caption,
+                color,
+                status,
+            );
+        } else {
+            f.launcher();
+        }
         f.label(
             Rect::new(w - 248, h - 36, 104, 36),
             Font::Caption,
@@ -240,9 +294,10 @@ impl Comparison {
 
     fn line(&self, f: &mut Frame, index: &Index, row: usize, x: u32, y: u32, changed: bool) {
         let mid = f.width / 2;
+        let addition = (x == 0) != matches!(self.origin, Origin::Draft { .. });
         let color = if !changed {
             MUTED
-        } else if x == 0 {
+        } else if addition {
             GREEN
         } else {
             RUST
@@ -254,7 +309,7 @@ impl Comparison {
                 Rect::new(x + 73, y, 14, 26),
                 Font::Body,
                 color,
-                if x == 0 { "+" } else { "−" },
+                if addition { "+" } else { "−" },
             );
         }
         let end = if row + 1 < index.rows {

@@ -3,6 +3,8 @@
 mod draw;
 mod index;
 mod versions;
+pub(super) use index::Contents;
+pub(super) use versions::Comparison;
 pub use versions::FileControl;
 pub(crate) use versions::{CopyDestination, CopyPlan, FileViewInput};
 
@@ -11,7 +13,7 @@ use crate::Snapshot;
 use index::Index;
 use std::ops::Range;
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const CODE_X: u32 = 108;
 const CELL: u32 = 10;
 
@@ -93,7 +95,10 @@ impl SourceInput {
     }
 
     /// Run off the UI and session threads. Only this step walks the snapshot.
-    pub fn prepare(self) -> Result<SourcePage, Error> {
+    pub fn prepare(mut self) -> Result<SourcePage, Error> {
+        if let Some(center) = &mut self.center {
+            center.prepare_comparison()?;
+        }
         let pane = if let Some((snapshot, position)) = self.file {
             let text = snapshot.text();
             if text.len() > MAX_BYTES {
@@ -131,8 +136,21 @@ impl SourceInput {
     }
 }
 
+pub(super) fn wheel_rows(pending: &mut i32, inside: bool, units: i32) -> i32 {
+    if !inside {
+        *pending = 0;
+        return 0;
+    }
+    let total = i64::from(*pending) + i64::from(units);
+    *pending = (total % 120) as i32;
+    (total / 120) as i32
+}
+
 impl Workbench<'_> {
     pub(super) fn reset_wheel(&mut self) {
+        if let Some(center) = &mut self.center {
+            center.wheel_units = 0;
+        }
         if let Some(source) = &mut self.source {
             source.wheel_units = 0;
         }
@@ -260,13 +278,7 @@ impl SourcePane {
             || self.viewport(size).bounds().contains(x, y),
             |view| view.contains(size, x, y),
         );
-        if !inside {
-            self.wheel_units = 0;
-            return false;
-        }
-        let total = i64::from(self.wheel_units) + i64::from(units);
-        self.wheel_units = (total % 120) as i32;
-        let rows = (total / 120) as i32;
+        let rows = wheel_rows(&mut self.wheel_units, inside, units);
         if rows == 0 {
             return false;
         }

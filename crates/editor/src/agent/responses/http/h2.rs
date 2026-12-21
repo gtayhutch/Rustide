@@ -70,6 +70,24 @@ impl Response {
 }
 
 impl H2Headers {
+    /// Maximum additional bytes for this ordinary field, including its name.
+    /// The separate status charge is already reserved. Query before expanding
+    /// a literal and at bounded intervals, even if no output was produced.
+    pub fn remaining_field_bytes(&self) -> Result<usize, Failure> {
+        self.response.as_ref().ok_or(Failure::NotRunning)?.ready()?;
+        Ok(self.fields.capacity().saturating_sub(self.used))
+    }
+
+    /// End a malformed or incomplete wire section without publishing a head.
+    /// Never pass peer-provided error details to the editor.
+    pub fn reject(self) {
+        if let Some(response) = self.response
+            && response.ready().is_ok()
+        {
+            response.output.end(Err(INVALID));
+        }
+    }
+
     /// Check revocation on each callback, including a continuation that
     /// produces no fields. Never restart this section after an error.
     pub fn push(&mut self, part: H2Part<'_>) -> Result<(), Failure> {
