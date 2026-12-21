@@ -499,3 +499,103 @@ fn queued_request_gets_a_turn_between_due_writes_and_disconnect_drains_all() {
     assert_eq!(reply.recv().unwrap(), [false, false, false, true]);
     assert_eq!(saved, ["four", "newer", "one", "three"]);
 }
+
+#[test]
+fn failed_outcome_writes_never_reapply_an_edit_or_undo_a_published_board() {
+    use crate::agent::{Call, Limits, Part, Scripted, State as RunState};
+    use crate::planning::Outcome;
+    use crate::workspace::recovery::outcomes::fault;
+    use crate::workspace::{CardContext, CardRunOptions, ReviewError};
+    use std::fs;
+    for (label, after_sync) in [("outcome-short", false), ("outcome-lost", true)] {
+        let (root, project, home) = workspace_fixture(label);
+        fs::write(project.join("file"), "base").unwrap();
+        let mut s = Session::new(&project, &home).unwrap();
+        let mut p = s.plan().unwrap();
+        let task = p.create("Title", "Edit").unwrap();
+        s.save_plan(&mut p).unwrap();
+        let id = s.open_tab("file").unwrap();
+        let tab = s.tab(id).unwrap();
+        let at = tab.view().cursor;
+        let before = s.file(id).unwrap().document().snapshot();
+
+        let call = Call {
+            id: 1,
+            document: id,
+            revision: before.revision(),
+            range: at..at,
+            bytes: 4,
+        };
+        let provider = Scripted::new([
+            Part::ProposeEdit(call),
+            Part::Replacement("new ".into()),
+            Part::Complete,
+            Part::Complete,
+        ]);
+        let options =
+            CardRunOptions::new("Offline", provider, CardContext::Caret, Limits::default())
+                .unwrap();
+        let focus = p.focus_card(task).unwrap();
+        let review = s
+            .prepare_card_run(&p, focus, &tab, options)
+            .unwrap()
+            .confirm(&mut s, &p)
+            .unwrap();
+        for _ in 0..12 {
+            if s.review_panel(review).unwrap().state != RunState::Running {
+                break;
+            }
+            s.advance_review(review).unwrap();
+        }
+        let panel = s.review_panel(review).unwrap();
+        s.focus_review(panel.focus_target()).unwrap();
+        let proposal = panel.diff.unwrap().id();
+
+        fault::arm(after_sync);
+        assert!(matches!(
+            s.accept_review(&s.tab(id).unwrap(), review, proposal),
+            Err(ReviewError::AcceptedHistoryPending(_))
+        ));
+        assert!(
+            s.accept_review(&s.tab(id).unwrap(), review, proposal)
+                .is_err()
+        );
+        assert_eq!(s.review_panel(review).unwrap().state, RunState::Accepted);
+        assert_eq!(s.file(id).unwrap().document().undo_depth(), 1);
+        assert_eq!(s.inspect(0).unwrap().unwrap().text(), "new base");
+        assert_eq!(
+            s.journal.pending_outcomes().unwrap().len(),
+            usize::from(after_sync)
+        );
+        assert!(s.recovered_outcomes().unwrap().is_empty());
+        assert_eq!(s.interrupted_reviews().unwrap().len(), 1);
+        s.retry_card_outcome(review).unwrap();
+        s.retry_card_outcome(review).unwrap();
+        assert_eq!(s.journal.pending_outcomes().unwrap().len(), 1);
+        assert_eq!(s.file(id).unwrap().document().undo_depth(), 1);
+        assert!(s.plan().unwrap().task(task).unwrap().attempts().is_empty());
+        if after_sync {
+            fault::arm(false)
+        }
+        s.save_plan(&mut p).unwrap();
+        assert_eq!(s.take_review_cleanup_error().is_some(), after_sync);
+        assert!(s.retry_card_outcome(review).is_err());
+        drop(s);
+        let mut s = Session::new(&project, &home).unwrap();
+        let p = s.plan().unwrap();
+        assert_eq!(p.task(task).unwrap().attempts().len(), 1);
+        assert_eq!(
+            p.task(task).unwrap().attempts()[0].outcome(),
+            Outcome::Accepted
+        );
+        if after_sync {
+            let row = s.recovered_outcomes().unwrap().pop().unwrap();
+            s.publish_recovered_outcome(&p, &row).unwrap();
+            assert_eq!(s.plan().unwrap().task(task).unwrap().attempts().len(), 1);
+        }
+        assert!(s.recovered_outcomes().unwrap().is_empty());
+        assert_eq!(fs::read(project.join("file")).unwrap(), b"base");
+        drop(s);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

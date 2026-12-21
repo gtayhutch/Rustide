@@ -23,6 +23,8 @@ pub enum TabAction {
     Close(usize, TabDecision),
     Save(usize),
     Navigate(usize),
+    #[cfg(feature = "local-files")]
+    Edit(usize, crate::workspace::controls::Action),
     Compare(usize),
     PrepareCopy(usize),
     CreateCopy(usize),
@@ -54,6 +56,7 @@ impl TabRequest {
 
 #[cfg(feature = "local-files")]
 pub(crate) struct StripBinding {
+    pub edits: Vec<crate::workspace::controls::CommandItem>,
     pub command: super::Arc<()>,
     pub diagram: Option<super::Arc<()>>,
     pub rows: Vec<CloseRequest>,
@@ -177,6 +180,7 @@ impl Workbench<'_> {
     /// Publish in session order, including after a failed worker operation.
     /// Replacing the snapshot retires every queued gesture and decision.
     pub fn set_tabs(&mut self, strip: TabStrip) {
+        self.palette = None;
         self.source = None;
         self.pressed = None;
         self.cancel_drag();
@@ -220,6 +224,55 @@ impl Workbench<'_> {
 }
 
 impl Tabs {
+    #[cfg(feature = "local-files")]
+    pub(super) fn editor_items(
+        &self,
+    ) -> impl Iterator<Item = (Key, &crate::workspace::controls::CommandItem)> {
+        use crate::workspace::controls::Action;
+        let items = match self {
+            Self::Open {
+                strip,
+                prompt: None,
+            } => strip.binding.as_ref().map(|b| b.edits.as_slice()),
+            _ => None,
+        };
+        items.unwrap_or_default().iter().filter_map(|item| {
+            Some((
+                match item.action() {
+                    Action::Undo => Key::Undo,
+                    Action::Redo => Key::Redo,
+                    Action::SelectAll => Key::SelectAll,
+                    _ => return None,
+                },
+                item,
+            ))
+        })
+    }
+
+    #[cfg(feature = "local-files")]
+    pub(super) fn editor_key(&mut self, key: Key) -> bool {
+        let Some(action) = self
+            .editor_items()
+            .find_map(|(k, item)| (k == key && item.disabled().is_none()).then(|| item.action()))
+        else {
+            return false;
+        };
+        if let Self::Open {
+            strip,
+            prompt: None,
+        } = self
+            && let Some(i) = strip.active
+        {
+            self.submit(TabAction::Edit(i, action));
+        }
+        true
+    }
+    pub(super) fn count(&self) -> usize {
+        match self {
+            Self::Open { strip, .. } => strip.entries.len(),
+            _ => 0,
+        }
+    }
     pub(super) fn has_prompt(&self) -> bool {
         matches!(
             self,

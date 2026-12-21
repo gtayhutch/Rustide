@@ -148,6 +148,18 @@ fn next_creation() -> Result<u64, PlanError> {
 }
 
 impl TaskId {
+    pub(crate) fn creation(self) -> u64 {
+        self.creation
+    }
+
+    pub(crate) fn from_record(store: [u8; 16], number: u64, creation: u64) -> Option<Self> {
+        (1..=MAX_TASKS as u64).contains(&number).then_some(Self {
+            store,
+            number,
+            creation,
+        })
+    }
+
     pub fn number(self) -> u64 {
         self.number
     }

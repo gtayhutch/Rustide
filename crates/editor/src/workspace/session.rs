@@ -435,7 +435,7 @@ impl Session {
                 self.journal.discard(&preview)?;
             }
         }
-        self.retire_active(i);
+        self.cancel_for_close(i);
         self.detach_card_review(i);
         self.remove_tab(i);
         Ok(true)

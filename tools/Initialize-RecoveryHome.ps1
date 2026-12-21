@@ -122,7 +122,7 @@ foreach ($store in $root.EnumerateFileSystemInfos()) {
     foreach ($entry in $store.EnumerateFileSystemInfos()) {
         $files++
         # Nine draft files, an optional review log and up to two planning banks.
-        if ($files -gt 12 -or $entry -isnot [IO.FileInfo] -or $entry.Name -cnotmatch '^(journal|[0-3][ab]|attempts|plan-[ab])\z') {
+        if ($files -gt 13 -or $entry -isnot [IO.FileInfo] -or $entry.Name -cnotmatch '^(journal|[0-3][ab]|attempts|outcomes|plan-[ab])\z') {
             throw 'Unexpected recovery file.'
         }
         Assert-PrivateEntry $entry $false

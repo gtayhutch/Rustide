@@ -2,6 +2,7 @@
 //! Each slot owns two files. Only the older generation is reused on checkpoint.
 pub(super) mod attempts;
 mod checkpoint;
+pub(super) mod outcomes;
 pub(super) mod plans;
 #[cfg(test)]
 pub(super) mod probe;
@@ -73,6 +74,7 @@ pub struct RecoveryJournal {
     // Only the session service verifies and selects the private parent.
     home: Option<(Anchor, super::FileId)>,
     attempts: Option<attempts::Log>,
+    outcomes: Option<outcomes::Log>,
     // Detached planning snapshots expire on worker restart.
     plan_session: Arc<()>,
     last_plan_generation: u64,
@@ -157,6 +159,7 @@ impl RecoveryJournal {
             directory,
             home: None,
             attempts: None,
+            outcomes: None,
             plan_session: Arc::new(()),
             last_plan_generation: 0,
             slots,

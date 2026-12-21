@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Replay a source jump without a display, file access or a running service.
 //! Static previews include --svg, --compact, --scrolled, --divider,
-//! --resized, --tabs, --close, --source, --conflict, --compare and --copy.
+//! --resized, --tabs, --close, --source, --conflict, --compare, --copy and --palette.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
@@ -166,7 +166,8 @@ fn main() {
     let scrolled = dragging || resized || mode.as_deref() == Some("--scrolled".as_ref());
     let close = mode.as_deref() == Some("--close".as_ref());
     let conflict = mode.as_deref() == Some("--conflict".as_ref());
-    let source = conflict || mode.as_deref() == Some("--source".as_ref());
+    let palette = mode.as_deref() == Some("--palette".as_ref());
+    let source = palette || conflict || mode.as_deref() == Some("--source".as_ref());
     let tabs = source || close || mode.as_deref() == Some("--tabs".as_ref());
     let (w, h) = if scrolled || tabs {
         (1040, 610)
@@ -237,6 +238,17 @@ fn main() {
             .prepare()
             .unwrap();
             ui.set_source(page);
+            if palette {
+                for input in [
+                    Input::Key(Key::ShowPalette),
+                    Input::Text('f'),
+                    Input::Text('i'),
+                    Input::Key(Key::Down),
+                ] {
+                    let event = ui.capture(input).unwrap();
+                    assert!(ui.dispatch(event).unwrap().is_none());
+                }
+            }
         }
         if close {
             let event = ui.capture(Input::Key(Key::CloseTab)).unwrap();

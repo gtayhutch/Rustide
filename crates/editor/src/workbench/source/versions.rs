@@ -237,7 +237,13 @@ impl FileView {
 }
 
 impl SourcePane {
-    fn compare_tab(&self) -> usize {
+    pub(in crate::workbench) fn comparing(&self) -> Option<bool> {
+        match self.extra.as_ref()? {
+            FileView::Compare(view) => Some(view.changes()),
+            _ => None,
+        }
+    }
+    pub(in crate::workbench) fn compare_tab(&self) -> usize {
         match self.notice {
             Some(SourceNotice::Conflict { tab, .. }) => tab.saturating_sub(1),
             _ => self.active,

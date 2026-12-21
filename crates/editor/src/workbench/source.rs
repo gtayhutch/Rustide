@@ -180,7 +180,7 @@ impl Workbench<'_> {
 }
 
 pub(super) struct SourcePane {
-    active: usize,
+    pub(super) active: usize,
     extra: Option<versions::FileView>,
     wheel_units: i32,
     path: String,

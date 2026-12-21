@@ -114,6 +114,9 @@ impl<B: Broker> ResponsePrompt<B> {
         let live = session.open[i].file.document().snapshot();
         let range = disclosure.range();
         let authorized = disclosure.authorize(&live, range)?;
+        if card.is_some() {
+            session.journal.prepare_outcomes()?;
+        }
         let (store, number) = session.journal.start_attempt(
             session.open[i].file.file_id(),
             scope.tab.revision(),
@@ -384,8 +387,12 @@ impl Session {
             return Ok(stream.state());
         }
         let result = stream.tick(&base);
-        if self.open[i].active_review().is_none() && result != Err(Failure::Interrupted) {
-            self.retire(id.run);
+        if self.open[i].active_review().is_none() {
+            if result == Err(Failure::Interrupted) {
+                self.keep_interrupted(id.run);
+            } else {
+                self.retire(id.run);
+            }
         }
         Ok(result?)
     }

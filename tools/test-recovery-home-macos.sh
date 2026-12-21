@@ -57,7 +57,7 @@ reject "$parent"
 [[ $(/usr/bin/find -P "$root" -prune -perm 750 -print) == "$root" ]]
 /bin/chmod 700 "$root"
 /bin/mkdir "$store"
-for file in journal {0..3}{a,b} attempts plan-a plan-b; do
+for file in journal {0..3}{a,b} attempts outcomes plan-a plan-b; do
     : > "$store/$file"
 done
 accept
@@ -78,9 +78,9 @@ reject "$parent"
 reject "$parent"
 /bin/rm "$bank"
 : > "$bank"
-/bin/rm "$store/attempts" "$store/plan-a" "$store/plan-b"
+/bin/rm "$store/attempts" "$store/outcomes" "$store/plan-a" "$store/plan-b"
 accept
-for name in .hidden plan-c Plan-b $'attempts\n'; do
+for name in .hidden plan-c Plan-b Outcomes outcomes.bak $'attempts\n'; do
     : > "$store/$name"
     reject "$parent"
     /bin/rm "$store/$name"

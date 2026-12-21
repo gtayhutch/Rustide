@@ -52,6 +52,7 @@ pub enum ReviewError {
     SaveCardFirst,
     FixedScope,
     InvalidDestination,
+    AcceptedHistoryPending(FileError),
     File(FileError),
     Agent(Failure),
     Active,
@@ -94,6 +95,7 @@ impl fmt::Display for ReviewError {
             Self::SaveCardFirst => f.write_str("Save the selected card before requesting a run."),
             Self::FixedScope => f.write_str("Start a new review to change the approved context."),
             Self::InvalidDestination => f.write_str("Choose a named offline provider."),
+            Self::AcceptedHistoryPending(_) => f.write_str("The edit was applied. Keep this session open and retry saving the private card outcome."),
             Self::File(error) => error.fmt(f),
             Self::Agent(error) => error.fmt(f),
             Self::Active => f.write_str("Finish or cancel the current review first."),
@@ -147,13 +149,29 @@ impl Session {
         self.journal.retire_attempt(number, Some(notice))
     }
 
-    /// A cleanup error can leave an extra interruption notice. It cannot
-    /// reverse a completed editor operation or restart a provider.
+    /// Check after each operation. A failed history write leaves its live
+    /// result for explicit save. A failed cleanup may leave extra metadata.
     pub fn take_review_cleanup_error(&mut self) -> Option<FileError> {
         self.review_cleanup_error.take()
     }
 
     fn retire(&mut self, id: RunId) {
+        if let Err(error) = self.protect_card_result(id) {
+            self.review_cleanup_error = Some(error);
+            return;
+        }
+        self.clear_attempt(id);
+    }
+
+    // Interrupted results have history too, but the interruption notice
+    // remains independent until explicitly acknowledged.
+    fn keep_interrupted(&mut self, id: RunId) {
+        if let Err(error) = self.protect_card_result(id) {
+            self.review_cleanup_error = Some(error);
+        }
+    }
+
+    fn clear_attempt(&mut self, id: RunId) {
         if let Some(item) = self
             .open
             .iter_mut()
@@ -170,14 +188,27 @@ impl Session {
 
     pub(super) fn retire_active(&mut self, i: usize) {
         if let Some(id) = self.open[i].active_review() {
+            // The same plan transaction has already recorded the failure.
+            self.clear_attempt(id);
+        }
+    }
+
+    pub(super) fn cancel_for_close(&mut self, i: usize) {
+        if let Some(id) = self.open[i].active_review() {
+            if let Some(run) = &mut self.open[i].review {
+                run.cancel()
+            }
             self.retire(id);
         }
     }
 
     pub(super) fn changed(&mut self, i: usize) {
-        self.retire_active(i);
+        let active = self.open[i].active_review();
         if let Some(run) = &mut self.open[i].review {
             run.invalidate();
+        }
+        if let Some(id) = active {
+            self.retire(id);
         }
         self.open[i].refresh_checkpoint();
     }
@@ -218,6 +249,7 @@ impl Session {
         )?;
         if card.is_some() {
             item.check_context_file()?;
+            self.journal.prepare_outcomes()?;
         } else {
             item.file.check_disk()?;
         }
@@ -340,6 +372,7 @@ impl Session {
             if let Err(error) = self.verify_attempt(i, id, InterruptedPhase::Running) {
                 self.review_mut(id)?.interrupt();
                 self.open[i].comparison = None;
+                self.keep_interrupted(id.run);
                 return Err(error);
             }
             if self.open[i].card.is_some() {
@@ -360,7 +393,9 @@ impl Session {
         let event = match result {
             Ok(event) => event,
             Err(reason) => {
-                if !matches!(reason, Failure::Interrupted | Failure::NotRunning) {
+                if reason == Failure::Interrupted {
+                    self.keep_interrupted(id.run);
+                } else if reason != Failure::NotRunning {
                     self.retire(id.run);
                 }
                 return Err(reason.into());
@@ -370,12 +405,14 @@ impl Session {
             self.open[i].comparison = None;
             if let Err(error) = self.verify_attempt(i, id, InterruptedPhase::Running) {
                 self.review_mut(id)?.interrupt();
+                self.keep_interrupted(id.run);
                 return Err(error);
             }
             self.verify_inputs(i, id)?;
             let number = id.run.attempt_number().ok_or(ReviewError::Stale)?;
             if let Err(error) = self.journal.mark_reviewing(number) {
                 self.review_mut(id)?.interrupt();
+                self.keep_interrupted(id.run);
                 return Err(error.into());
             }
         } else if self.open[i].active_review().is_none() {
@@ -391,6 +428,7 @@ impl Session {
             return Err(ReviewError::Stale);
         }
         run.interrupt();
+        self.keep_interrupted(id.run);
         let i = self.index(id.document)?;
         self.open[i].comparison = None;
         Ok(())
@@ -436,6 +474,9 @@ impl Session {
         self.invalidate_commands();
         self.verify_attempt(i, id, InterruptedPhase::Reviewing)?;
         self.verify_inputs(i, id)?;
+        if self.open[i].card.is_some() {
+            self.journal.prepare_outcomes()?;
+        }
         let item = &mut self.open[i];
         let run = item.review.as_mut().ok_or(ReviewError::Stale)?;
         let mut recovery_error = None;
@@ -470,12 +511,19 @@ impl Session {
             self.retire(id.run);
             return Err(error.into());
         }
-        self.retire(id.run);
-        result?;
+        if let Err(reason) = result {
+            self.retire(id.run);
+            return Err(reason.into());
+        }
         self.record_edit(i, Direction::Forward);
         if self.open[i].file.document().is_dirty() {
             self.open[i].state = super::State::Protected;
         }
+        // The approved edit is already protected. Never turn a lost history
+        // acknowledgment into a conflicting Failed outcome or replay the edit.
+        self.protect_card_result(id.run)
+            .map_err(ReviewError::AcceptedHistoryPending)?;
+        self.clear_attempt(id.run);
         Ok(())
     }
 }

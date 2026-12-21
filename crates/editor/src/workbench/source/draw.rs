@@ -32,30 +32,44 @@ impl SourcePane {
         }
         let y = h - 36;
         f.fill(Rect::new(0, y, w, 36), 0, INK);
+        let compact = w < 590;
         f.label(
-            Rect::new(16, y, 225, 36),
+            Rect::new(16, y, if compact { 153 } else { 224 }, 36),
             Font::Caption,
             0xa4e1c8,
-            format!("Line {}   ·   Byte {}", at.row + 1, at.at - at.start + 1),
+            if compact {
+                format!("L{} · B{}", at.row + 1, at.at - at.start + 1)
+            } else {
+                format!("Line {}   ·   Byte {}", at.row + 1, at.at - at.start + 1)
+            },
         );
-        if w >= 864 {
+        if w >= 986 {
             f.label(
-                Rect::new(240, y, w - 460, 36),
+                Rect::new(240, y, w - 604, 36),
                 Font::Caption,
                 PAPER,
                 "↑ ↓  Line    ·    ← →  Pan    ·    PgUp / PgDn  Page    ·    Enter  Go to source",
             );
         }
+        f.launcher();
         f.label(
-            Rect::new(w - 206, y, 196, 36),
+            if compact {
+                Rect::new(172, y, w - 320, 36)
+            } else {
+                Rect::new(w - 346, y, 196, 36)
+            },
             Font::Caption,
             PAPER,
-            format!(
-                "Lines {}–{} of {}",
-                pane.visible().start + 1,
-                pane.visible().end,
-                self.index.rows
-            ),
+            if compact {
+                format!("{}–{}", pane.visible().start + 1, pane.visible().end)
+            } else {
+                format!(
+                    "Lines {}–{} of {}",
+                    pane.visible().start + 1,
+                    pane.visible().end,
+                    self.index.rows
+                )
+            },
         );
     }
 

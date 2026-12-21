@@ -2,6 +2,8 @@
 
 #[path = "workbench/divider.rs"]
 mod divider;
+#[path = "workbench/palette.rs"]
+mod palette;
 #[path = "workbench/source.rs"]
 mod source;
 #[path = "workbench/tabs.rs"]
@@ -169,7 +171,14 @@ fn focusing_and_rebinding_repaint_the_same_pixels_as_a_fresh_frame() {
 fn missing_services_still_navigate_to_the_reference_and_never_gain_a_node() {
     let (source, facts) = fixture("services:\n  app:\n    depends_on:\n      - absent\n");
     let mut ui = Workbench::new(&facts, 640, 480).unwrap();
-    assert_eq!(ui.frame().items().len(), 3);
+    assert_eq!(
+        ui.frame()
+            .items()
+            .iter()
+            .filter(|item| item.target != Target::Palette)
+            .count(),
+        3
+    );
     assert!(
         ui.frame()
             .items()

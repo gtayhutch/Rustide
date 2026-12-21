@@ -178,7 +178,7 @@ fn host() {
             assert!(!reviews[0].published);
             assert_eq!(plan.task(task).unwrap().attempts().len(), 1);
             // Test-only crash barrier inside this command. No timer, plan
-            // publication or orderly shutdown can rescue a missing draft.
+            // publication or orderly shutdown can rescue missing records.
             hold_edit(input, prior, id);
         });
         return;
@@ -303,7 +303,7 @@ fn host_loss_with_a_focused_edit_approval_never_restores_the_decision() {
 }
 
 #[test]
-fn host_loss_after_acceptance_before_card_save_preserves_only_an_explicit_draft() {
+fn host_loss_after_acceptance_preserves_the_draft_and_unpublished_outcome_separately() {
     verify_recovery(Boundary::Accepted);
 }
 
@@ -312,7 +312,12 @@ fn verify_recovery(boundary: Boundary) {
     let root = dir.root.join("loss");
     fs::create_dir(&root).unwrap();
     let expected_attempts = lose_host(&root, boundary);
-    let publish = boundary == Boundary::Published;
+    let published = boundary == Boundary::Published;
+    let pending = match boundary {
+        Boundary::BeforePublication => Some(Outcome::Interrupted),
+        Boundary::Accepted => Some(Outcome::Accepted),
+        Boundary::Published | Boundary::Approval => None,
+    };
     let phase = match boundary {
         Boundary::BeforePublication | Boundary::Published => Some(InterruptedPhase::Running),
         Boundary::Approval => Some(InterruptedPhase::Reviewing),
@@ -325,11 +330,22 @@ fn verify_recovery(boundary: Boundary) {
     let store = fs::read_dir(&home).unwrap().next().unwrap().unwrap().path();
     let log = fs::read(store.join("attempts")).unwrap();
     assert!(log.len() <= 1024);
-    for text in ["service_started", "service_healthy", "local task"] {
-        assert!(!log.windows(text.len()).any(|part| part == text.as_bytes()));
+    let outcomes = match fs::read(store.join("outcomes")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && pending.is_none() => Vec::new(),
+        result => result.unwrap(),
+    };
+    assert!(outcomes.len() <= 6600);
+    for record in [log, outcomes] {
+        for text in ["service_started", "service_healthy", "local task"] {
+            assert!(
+                !record
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes())
+            );
+        }
     }
     let mut worker = RecoveryWorker::start(&project, &home).unwrap();
-    let (old, prior, lost) = run(&worker, move |s| {
+    let (old, old_outcome, prior, lost) = run(&worker, move |s| {
         assert!(s.active_tab().is_none() && s.step_responses().is_none());
         let draft = usize::from(boundary == Boundary::Accepted);
         if draft == 1 {
@@ -350,7 +366,7 @@ fn verify_recovery(boundary: Boundary) {
         assert_eq!(plan.tasks().len(), 1);
         let task = &plan.tasks()[0];
         assert!(s.card_reviews(&plan, task.id()).unwrap().is_empty());
-        assert_eq!(task.attempts().len(), 1 + usize::from(publish));
+        assert_eq!(task.attempts().len(), 1 + usize::from(published));
         let prior = task.attempts()[0].number();
         let lost = if let Some((first, number)) = expected_attempts {
             assert_eq!(prior, first);
@@ -362,15 +378,24 @@ fn verify_recovery(boundary: Boundary) {
             assert_eq!(n.revision(), 0);
             assert_eq!(n.attempt_number(), lost);
         }
-        if publish {
+        if published {
             assert_eq!(task.attempts()[1].outcome(), Outcome::Interrupted);
             assert_eq!(task.attempts()[1].number(), lost);
         }
         assert_eq!(task.attempts()[0].outcome(), Outcome::Cancelled);
         assert!(prior < lost);
-        (notice, prior, lost)
+        let mut outcomes = s.recovered_outcomes().unwrap();
+        assert_eq!(outcomes.len(), usize::from(pending.is_some()));
+        let preview = outcomes.pop();
+        if let Some(row) = &preview {
+            assert_eq!(row.task(), task.id());
+            assert_eq!(row.number(), lost);
+            assert_eq!(row.revision(), 0);
+            assert_eq!(Some(row.outcome()), pending);
+        }
+        (notice, preview, prior, lost)
     });
-    // Inspecting the notice does not consume it.
+    // Inspection consumes neither the notice nor the unpublished outcome.
     worker.shutdown().unwrap();
     let mut worker = RecoveryWorker::start(&project, &home).unwrap();
     let accepted = run(&worker, move |s| {
@@ -381,6 +406,40 @@ fn verify_recovery(boundary: Boundary) {
                 Err(FileError::StaleRecovery)
             ));
         }
+        if let Some(stale) = &old_outcome {
+            let mut working = s.plan().unwrap();
+            let task = working.tasks()[0].id();
+            assert!(s.publish_recovered_outcome(&working, stale).is_err());
+            assert!(s.discard_recovered_outcome(stale).is_err());
+            let mut rows = s.recovered_outcomes().unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = rows.pop().unwrap();
+            assert_eq!(row.task(), task);
+            assert_eq!(row.number(), lost);
+            assert_eq!(Some(row.outcome()), pending);
+            assert_eq!(s.plan().unwrap().task(task).unwrap().attempts().len(), 1);
+            // Recover only the chosen outcome, preserving unrelated working edits.
+            working
+                .task_mut(task)
+                .unwrap()
+                .rename("unsaved rename")
+                .unwrap();
+            s.publish_recovered_outcome(&working, &row).unwrap();
+            assert_eq!(working.task(task).unwrap().title(), "unsaved rename");
+            let saved = s.plan().unwrap();
+            let card = saved.task(task).unwrap();
+            assert_eq!(card.title(), "local task");
+            assert_eq!(card.attempts().len(), 2);
+            assert_eq!(card.attempts()[1].number(), lost);
+            assert_eq!(card.attempts()[1].revision(), 0);
+            assert_eq!(Some(card.attempts()[1].outcome()), pending);
+            assert!(s.publish_recovered_outcome(&saved, &row).is_err());
+            assert!(s.discard_recovered_outcome(&row).is_err());
+            assert!(s.save_plan(&mut working).is_err());
+            assert!(s.active_tab().is_none() && s.step_responses().is_none());
+            assert!(s.card_reviews(&saved, task).unwrap().is_empty());
+        }
+        assert!(s.recovered_outcomes().unwrap().is_empty());
         let records = s.interrupted_reviews().unwrap();
         assert_eq!(records.len(), usize::from(old.is_some()));
         if boundary == Boundary::Accepted {
@@ -456,14 +515,22 @@ fn verify_recovery(boundary: Boundary) {
     worker.shutdown().unwrap();
     let mut worker = RecoveryWorker::start(&project, &home).unwrap();
     run(&worker, move |s| {
+        assert!(s.active_tab().is_none() && s.recovered_outcomes().unwrap().is_empty());
         assert!(s.interrupted_reviews().unwrap().is_empty() && s.step_responses().is_none());
         let plan = s.plan().unwrap();
+        assert_eq!(plan.tasks()[0].title(), "local task");
+        assert!(
+            s.card_reviews(&plan, plan.tasks()[0].id())
+                .unwrap()
+                .is_empty()
+        );
         let attempts = plan.tasks()[0].attempts();
-        assert_eq!(attempts.len(), 2 + usize::from(publish));
+        let recovered = pending.or(published.then_some(Outcome::Interrupted));
+        assert_eq!(attempts.len(), 2 + usize::from(recovered.is_some()));
         assert_eq!(attempts[0].number(), prior);
         assert_eq!(attempts[0].outcome(), Outcome::Cancelled);
-        if publish {
-            assert_eq!(attempts[1].outcome(), Outcome::Interrupted);
+        if let Some(expected) = recovered {
+            assert_eq!(attempts[1].outcome(), expected);
             assert_eq!(attempts[1].number(), lost);
         }
         let last = attempts.last().unwrap();

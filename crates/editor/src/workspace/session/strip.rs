@@ -1,6 +1,7 @@
 //! Graphical commands enter through the same serialized session as edits,
 //! checkpoints, conflicts and review cancellation. No path-based lookup.
 mod copies;
+use super::controls::{Action, Invocation, Menu, Platform};
 use super::{CloseChoice, FileError, Session, ViewState};
 use crate::workbench::{SourceInput, SourceNotice, SourcePosition};
 use crate::workbench::{StripBinding, TabAction, TabDecision, TabRequest, TabStrip};
@@ -8,11 +9,41 @@ use std::sync::Arc;
 
 impl Session {
     pub fn tab_strip(&self) -> TabStrip {
+        self.strip(false)
+    }
+
+    fn strip(&self, source: bool) -> TabStrip {
         let active = self
             .open
             .iter()
             .position(|item| Some(item.file.document().id()) == self.active);
+        // Capture only the ordinary editing actions supported by this page.
+        // Never expose review, approval or search prompts through the strip.
+        let mut edits = Vec::new();
+        if source && active.is_some() {
+            let platform = if cfg!(target_os = "macos") {
+                Platform::Mac
+            } else if cfg!(windows) {
+                Platform::Windows
+            } else {
+                Platform::Linux
+            };
+            if let Ok(controls) = self.controls(platform) {
+                edits.extend(
+                    controls
+                        .menu(Menu::Edit)
+                        .filter(|item| {
+                            matches!(
+                                item.action(),
+                                Action::Undo | Action::Redo | Action::SelectAll
+                            )
+                        })
+                        .cloned(),
+                );
+            }
+        }
         let binding = StripBinding {
+            edits,
             command: self.command_epoch.clone(),
             diagram: active.and_then(|i| {
                 let item = &self.open[i];
@@ -41,6 +72,22 @@ impl Session {
         self.check_strip(&request)?;
         let binding = request.binding.ok_or(FileError::StaleView)?;
         match request.action {
+            TabAction::Edit(i, action) => {
+                if self.active != Some(binding.rows.get(i).ok_or(FileError::StaleView)?.id())
+                    || request.position.is_none()
+                {
+                    return Err(FileError::StaleView);
+                }
+                let item = binding
+                    .edits
+                    .iter()
+                    .find(|item| item.action() == action && item.disabled().is_none())
+                    .ok_or(FileError::StaleView)?;
+                match self.invoke(item)? {
+                    Invocation::Executed(_) => Ok(()),
+                    _ => Err(FileError::StaleView),
+                }
+            }
             TabAction::Compare(_) | TabAction::PrepareCopy(_) => Err(FileError::StaleView),
             TabAction::CreateCopy(i) => {
                 self.create_copy(i, request.copy.ok_or(FileError::StaleView)?)
@@ -123,7 +170,7 @@ impl Session {
         SourceInput {
             extra: None,
             reveal: false,
-            strip: self.tab_strip(),
+            strip: self.strip(true),
             file,
             notice: None,
         }
@@ -160,10 +207,14 @@ impl Session {
         };
         let mut update = self.source_input();
         update.extra = extra;
+        update.reveal = matches!(action, TabAction::Edit(..)) && result.is_ok();
         // Preserve the preview across a checked save or a background close.
         // Stale or unverified navigation returns the actual editor selection.
         if previous == self.active
-            && !matches!(action, TabAction::Navigate(_) | TabAction::Select(_))
+            && !matches!(
+                action,
+                TabAction::Navigate(_) | TabAction::Select(_) | TabAction::Edit(..)
+            )
             && !matches!(result, Err(FileError::StaleView | FileError::StaleClose))
             && let (Some(position), Some((_, view))) = (position, &mut update.file)
         {

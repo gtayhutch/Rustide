@@ -141,6 +141,7 @@ fn footer(f: &mut Frame, dragging: bool) {
         );
         return;
     }
+    f.launcher();
     let mut x = 16;
     let enter = if f.focus().is_some() {
         "Open source"
@@ -157,7 +158,7 @@ fn footer(f: &mut Frame, dragging: bool) {
         ("Home / End", "First / last", 82, 64),
         ("Shift + Home", "Reset width", 94, 72),
     ] {
-        if x + cap + label + 14 > w {
+        if x + cap + label + 14 > w - 141 {
             break;
         }
         f.fill(Rect::new(x, h - 29, cap, 22), 5, LIGHT);

@@ -751,3 +751,231 @@ fn earlier_attempt_bytes(dir: &Fixture) -> Vec<u8> {
     worker.shutdown().unwrap();
     fs::read(bank(dir, "attempts")).unwrap()
 }
+
+#[test]
+fn unpublished_card_outcomes_survive_without_publishing_unsaved_board_edits() {
+    let dir = Fixture::new();
+    let worker = dir.worker();
+    let (task, number) = run(&worker, |s| {
+        let (mut p, task, id) = setup(s);
+        let review = preview(s, &mut p, task, edits(id))
+            .unwrap()
+            .confirm(s, &p)
+            .unwrap();
+        s.cancel_review(review).unwrap();
+        assert!(s.recovered_outcomes().unwrap().is_empty());
+        assert!(matches!(s.close_tab(id), Ok(TabClose::Closed)));
+        (task, review.run.attempt_number().unwrap())
+    });
+    // Abandon the host before the detached outcome is saved.
+    let mut worker = restart(&dir, worker);
+    run(&worker, move |s| {
+        let mut p = s.plan().unwrap();
+        let mut list = s.recovered_outcomes().unwrap();
+        assert_eq!(list.len(), 1);
+        let preview = list.pop().unwrap();
+        assert_eq!(preview.task(), task);
+        assert_eq!(preview.number(), number);
+        assert_eq!(preview.outcome(), Outcome::Cancelled);
+        assert!(p.task(task).unwrap().attempts().is_empty());
+        s.save_plan(&mut p).unwrap();
+        let stale = s.plan().unwrap();
+        s.save_plan(&mut p).unwrap();
+        assert!(matches!(
+            s.publish_recovered_outcome(&stale, &preview),
+            Err(PlanError::Stale)
+        ));
+        p.create("unrelated", "unsaved").unwrap();
+        s.publish_recovered_outcome(&p, &preview).unwrap();
+        assert!(s.discard_recovered_outcome(&preview).is_err());
+        assert!(s.recovered_outcomes().unwrap().is_empty());
+        let saved = s.plan().unwrap();
+        assert_eq!(saved.tasks().len(), 1);
+        assert_eq!(saved.task(task).unwrap().attempts()[0].number(), number);
+        assert!(matches!(s.save_plan(&mut p), Err(PlanError::Stale)));
+    });
+    worker.shutdown().unwrap();
+}
+
+fn restart(
+    dir: &Fixture,
+    worker: rustide_editor::workspace::RecoveryWorker,
+) -> rustide_editor::workspace::RecoveryWorker {
+    use rustide_editor::workspace::RecoveryWorker;
+    // Dropping the sender initiates shutdown. Wait for the store lock,
+    // without asking the old worker to discard or publish its results.
+    drop(worker);
+    let start = std::time::Instant::now();
+    loop {
+        match RecoveryWorker::start(&dir.project, &dir.home) {
+            Ok(next) => return next,
+            Err(_) if start.elapsed() < std::time::Duration::from_secs(5) => {
+                std::thread::yield_now()
+            }
+            Err(e) => panic!("workspace did not reopen: {e}"),
+        }
+    }
+}
+
+#[test]
+fn pending_history_is_ordered_and_discard_only_removes_the_displayed_entry() {
+    let dir = Fixture::new();
+    let worker = dir.worker();
+    let task = run(&worker, |s| {
+        let (mut p, task, id) = setup(s);
+        let first = preview(s, &mut p, task, edits(id))
+            .unwrap()
+            .confirm(s, &p)
+            .unwrap();
+        s.cancel_review(first).unwrap();
+        let _second = preview(s, &mut p, task, edits(id))
+            .unwrap()
+            .confirm(s, &p)
+            .unwrap();
+        assert!(matches!(s.close_tab(id), Ok(TabClose::Closed)));
+        task
+    });
+    let mut worker = restart(&dir, worker);
+    run(&worker, move |s| {
+        let mut p = s.plan().unwrap();
+        let rows = s.recovered_outcomes().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].number() < rows[1].number());
+        assert_eq!(rows[1].outcome(), Outcome::Cancelled);
+        assert!(matches!(
+            s.publish_recovered_outcome(&p, &rows[1]),
+            Err(PlanError::ReviewUnavailable)
+        ));
+        let id = s.open_tab("file").unwrap();
+        s.set_view(
+            &s.tab(id).unwrap(),
+            ViewState {
+                anchor: 4,
+                ..ViewState::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            preview(s, &mut p, task, edits(id)),
+            Err(ReviewError::Plan(PlanError::ReviewUnavailable))
+        ));
+        let run = s
+            .start_review(
+                &s.tab(id).unwrap(),
+                "unbound",
+                Scripted::new([]),
+                Limits::default(),
+            )
+            .unwrap();
+        s.cancel_review(run).unwrap();
+        assert!(matches!(
+            s.record_task_attempt(&mut p, task, run),
+            Err(PlanError::ReviewUnavailable)
+        ));
+        s.discard_recovered_outcome(&rows[0]).unwrap();
+        assert!(s.discard_recovered_outcome(&rows[1]).is_err());
+        let latest = s.recovered_outcomes().unwrap();
+        assert_eq!(latest.len(), 1);
+        s.publish_recovered_outcome(&p, &latest[0]).unwrap();
+        assert!(matches!(s.close_tab(id), Ok(TabClose::Closed)));
+        assert_eq!(
+            s.plan().unwrap().task(task).unwrap().attempts()[0].number(),
+            rows[1].number()
+        );
+    });
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn lost_cleanup_after_a_plan_commit_is_idempotent() {
+    let dir = Fixture::new();
+    let worker = dir.worker();
+    let task = run(&worker, |s| {
+        let (mut p, task, id) = setup(s);
+        let run = preview(s, &mut p, task, edits(id))
+            .unwrap()
+            .confirm(s, &p)
+            .unwrap();
+        s.cancel_review(run).unwrap();
+        task
+    });
+    let mut worker = restart(&dir, worker);
+    let path = bank(&dir, "outcomes");
+    let earlier = fs::read(&path).unwrap();
+    run(&worker, |s| {
+        let row = s.recovered_outcomes().unwrap().pop().unwrap();
+        let p = s.plan().unwrap();
+        s.publish_recovered_outcome(&p, &row).unwrap();
+    });
+    worker.shutdown().unwrap();
+    let saved = fs::read(bank(&dir, "plan-b")).unwrap();
+    let original = fs::read(bank(&dir, "plan-a")).unwrap();
+    fs::write(path, earlier).unwrap();
+    let mut worker = dir.worker();
+    run(&worker, move |s| {
+        let row = s.recovered_outcomes().unwrap().pop().unwrap();
+        let p = s.plan().unwrap();
+        s.publish_recovered_outcome(&p, &row).unwrap();
+        assert!(s.recovered_outcomes().unwrap().is_empty());
+        assert_eq!(s.plan().unwrap().task(task).unwrap().attempts().len(), 1);
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(bank(&dir, "plan-b")).unwrap(), saved);
+    assert_eq!(fs::read(bank(&dir, "plan-a")).unwrap(), original);
+}
+
+#[test]
+fn an_older_log_cannot_issue_a_pending_key_and_corruption_cannot_trigger_an_edit() {
+    let dir = Fixture::new();
+    let log = earlier_attempt_bytes(&dir);
+    let worker = dir.worker();
+    let task = run(&worker, |s| {
+        let (mut p, task, id) = setup(s);
+        let review = preview(s, &mut p, task, edits(id))
+            .unwrap()
+            .confirm(s, &p)
+            .unwrap();
+        s.cancel_review(review).unwrap();
+        task
+    });
+    restart(&dir, worker).shutdown().unwrap();
+    let attempts = bank(&dir, "attempts");
+    fs::write(&attempts, &log).unwrap();
+    let mut worker = dir.worker();
+    run(&worker, move |s| {
+        let id = s.open_tab("file").unwrap();
+        // Even an ordinary tab run must not reuse an unpublished card key.
+        assert!(matches!(
+            s.start_review(
+                &s.tab(id).unwrap(),
+                "new",
+                Scripted::new([]),
+                Limits::default()
+            ),
+            Err(ReviewError::File(FileError::InvalidJournal))
+        ));
+        assert!(s.tab_review(id).unwrap().is_none());
+        let row = s.recovered_outcomes().unwrap().pop().unwrap();
+        assert_eq!(row.task(), task);
+        assert!(matches!(s.close_tab(id), Ok(TabClose::Closed)));
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(&attempts).unwrap(), log);
+    let path = bank(&dir, "outcomes");
+    let mut bytes = fs::read(&path).unwrap();
+    let half = bytes.len() / 2;
+    bytes[0] ^= 1;
+    bytes[half] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let mut worker = dir.worker();
+    run(&worker, move |s| {
+        assert!(s.recovered_outcomes().is_err());
+        let p = s.plan().unwrap();
+        assert!(p.task(task).unwrap().attempts().is_empty());
+        let id = s.open_tab("file").unwrap();
+        assert_eq!(s.file(id).unwrap().document().text(), "base");
+        assert!(matches!(s.close_tab(id), Ok(TabClose::Closed)));
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}

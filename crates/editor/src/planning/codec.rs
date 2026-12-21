@@ -25,7 +25,7 @@ pub(crate) fn payload_limit(version: u8) -> Result<usize, PlanError> {
 }
 
 // Indices in STAGES and OUTCOMES are stable wire tags.
-const OUTCOMES: &[Outcome] = &[
+pub(crate) const OUTCOMES: &[Outcome] = &[
     Outcome::Accepted,
     Outcome::Rejected,
     Outcome::Cancelled,

@@ -104,12 +104,15 @@ try {
         Assert-Preflight
         Add-FixtureFile 'plan-b'
         Assert-Preflight
+        Add-FixtureFile 'outcomes'
+        Assert-Preflight
+        [IO.File]::Delete((Join-Path $store 'outcomes'))
         [IO.File]::Delete((Join-Path $store 'plan-a'))
         Assert-Preflight
         [IO.File]::Delete((Join-Path $store 'plan-b'))
     }
     [IO.File]::Delete((Join-Path $store 'attempts'))
-    foreach ($name in 'attempts.bak', 'plan-c', 'plan-a.bak', 'Plan-b') {
+    foreach ($name in 'attempts.bak', 'outcomes.bak', 'Outcomes', 'plan-c', 'plan-a.bak', 'Plan-b') {
         Add-FixtureFile $name
         Assert-Preflight 'Unexpected recovery file.'
         [IO.File]::Delete((Join-Path $store $name))
@@ -117,7 +120,7 @@ try {
 
     # An additional explicit rule for the current account violates the
     # single-rule policy without granting another account access.
-    foreach ($name in 'attempts', 'plan-a', 'plan-b') {
+    foreach ($name in 'attempts', 'outcomes', 'plan-a', 'plan-b') {
         Add-FixtureFile $name
         $file = [IO.FileInfo]::new((Join-Path $store $name))
         $acl = [IO.FileSystemAclExtensions]::GetAccessControl($file)

@@ -49,6 +49,7 @@ impl Workbench<'_> {
     /// enabling this check for subsequent frames. Call also on surface loss,
     /// uncertain paint order, failed input delivery or an unexpected repaint.
     pub fn invalidate_surface(&mut self) {
+        self.palette = None;
         self.cancel_copy();
         self.reset_wheel();
         self.pressed = None;
@@ -74,7 +75,11 @@ impl Workbench<'_> {
     fn paint_failed(&mut self) {
         self.reset_wheel();
         self.frame.display = Display::Failed;
-        if self.cancel_copy() || self.is_dragging() || self.tabs.has_prompt() {
+        if self.palette.take().is_some()
+            || self.cancel_copy()
+            || self.is_dragging()
+            || self.tabs.has_prompt()
+        {
             self.tabs.dismiss();
             self.cancel_drag();
             self.refresh();

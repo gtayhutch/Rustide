@@ -126,7 +126,13 @@ impl Tabs {
             };
             f.label(Rect::new(24, 130, w - 48, 30), Font::Body, MUTED, status);
             f.fill(Rect::new(0, h - 36, w, 36), 0, 0xe0e9e5);
-            f.label(Rect::new(16,h-34,w-32,32),Font::Caption,MUTED,"Ctrl + Tab    Next       Ctrl + Shift + Tab    Previous       Ctrl / Cmd + W    Close");
+            f.label(
+                Rect::new(16, h - 34, w - 162, 32),
+                Font::Caption,
+                MUTED,
+                "Ctrl+Tab   Next    Ctrl+Shift+Tab   Previous",
+            );
+            f.launcher();
         }
     }
 

@@ -6,13 +6,16 @@
 mod divider;
 mod frame;
 mod layout;
+mod palette;
 mod pane;
+pub(crate) mod picker;
 mod source;
 mod surface;
 mod tabs;
 pub use divider::Divider;
 pub use frame::{Font, Frame, Item, Label, Rect, Tile};
 pub use pane::{Pane, PaneLayout};
+pub use picker::MAX_FILTER_BYTES;
 pub use source::FileControl;
 #[cfg(feature = "local-files")]
 pub(crate) use source::{CopyPlan, FileViewInput};
@@ -67,6 +70,10 @@ impl std::error::Error for Error {}
 /// Indices into one displayed frame. Never route a bare index across views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
+    Palette,
+    Filter,
+    DismissPalette,
+    Command(Key),
     Service(usize),
     Declaration,
     Dependency(usize),
@@ -81,6 +88,12 @@ pub enum Target {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
+    /// F1 or Primary+Shift+P. Send only the initial press, as for Enter.
+    ShowPalette,
+    Backspace,
+    Undo,
+    Redo,
+    SelectAll,
     /// Ctrl+Tab, in displayed order.
     NextTab,
     /// Ctrl+Shift+Tab, in reverse displayed order.
@@ -117,6 +130,9 @@ pub enum Key {
 /// must treat negative coordinates as outside, never clamp to the first row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
+    /// One committed character for the open palette only. The host owns
+    /// composition. Do not synthesize commands from text or repeat Enter.
+    Text(char),
     Press {
         x: u32,
         y: u32,
@@ -171,6 +187,7 @@ impl Reveal {
 }
 
 pub struct Workbench<'a> {
+    palette: Option<palette::Palette>,
     facts: Option<&'a Analysis>,
     tabs: tabs::Tabs,
     source: Option<source::SourcePane>,
@@ -205,6 +222,7 @@ impl<'a> Workbench<'a> {
             return Err(Error::Empty);
         }
         let mut ui = Self {
+            palette: None,
             facts,
             tabs: tabs::Tabs::Absent,
             source: None,
@@ -285,6 +303,7 @@ impl<'a> Workbench<'a> {
     /// Minimize or failed layout suspends input immediately. The previous
     /// dimensions remain available until a valid resize resumes presentation.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        self.palette = None;
         self.cancel_copy();
         self.reset_wheel();
         self.pressed = None;
@@ -312,6 +331,7 @@ impl<'a> Workbench<'a> {
         self.cancel_drag();
         self.active = active;
         if !active {
+            self.palette = None;
             self.cancel_copy();
             self.tabs.dismiss();
         }
@@ -357,6 +377,11 @@ impl<'a> Workbench<'a> {
     }
 
     fn refresh(&mut self) {
+        if let Some(palette) = &self.palette {
+            self.frame.reset(Some(palette.focus()));
+            palette.draw(&mut self.frame);
+            return;
+        }
         let focus = if self.active && !self.suspended {
             let body = self
                 .source
@@ -386,6 +411,9 @@ impl<'a> Workbench<'a> {
             return Err(Error::Stale);
         }
         let held = self.pressed.take();
+        if self.palette.is_some() {
+            return Ok(self.palette_input(pending.input, held));
+        }
         if !matches!(
             pending.input,
             Input::SourceWheel { .. } | Input::Move { .. }
@@ -393,6 +421,7 @@ impl<'a> Workbench<'a> {
             self.reset_wheel();
         }
         let reveal = match pending.input {
+            Input::Text(_) => return Err(Error::Hidden),
             Input::Move { .. } => {
                 self.pressed = held;
                 return Ok(None);
@@ -459,6 +488,8 @@ impl<'a> Workbench<'a> {
 
     fn activate(&mut self, id: Target) -> Option<Reveal> {
         let evidence = match id {
+            Target::Palette => return self.key(Key::ShowPalette),
+            Target::Filter | Target::Command(_) | Target::DismissPalette => return None,
             Target::Service(i) => {
                 self.select(i);
                 return None;
@@ -495,6 +526,10 @@ impl<'a> Workbench<'a> {
 
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
+        if key == ShowPalette {
+            self.open_palette();
+            return None;
+        }
         if !self.tabs.has_prompt()
             && let Some(source) = &mut self.source
             && source.file_key(key, &mut self.tabs, self.frame.size())
@@ -505,6 +540,10 @@ impl<'a> Workbench<'a> {
             return None;
         }
         if let Some(source) = &mut self.source {
+            #[cfg(feature = "local-files")]
+            if self.tabs.editor_key(key) {
+                return None;
+            }
             if key == Save && source.dirty {
                 self.tabs.activate(Target::Save);
             } else if source.key(key, self.frame.size()) {
@@ -514,8 +553,10 @@ impl<'a> Workbench<'a> {
         }
         let facts = self.facts?;
         match key {
-            NextTab | PreviousTab | CloseTab | Save | Left | Right | Compare | SaveCopy
-            | NextChange | PreviousChange => return None,
+            ShowPalette | Backspace | Undo | Redo | SelectAll | NextTab | PreviousTab
+            | CloseTab | Save | Left | Right | Compare | SaveCopy | NextChange | PreviousChange => {
+                return None;
+            }
             ResizeLeft | ResizeRight | ResetDivider => {
                 self.resize_key(key);
                 return None;

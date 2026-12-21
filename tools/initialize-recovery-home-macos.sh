@@ -83,9 +83,9 @@ children "$root" | while IFS= read -r -d '' store; do
     files=0
     children "$store" | while IFS= read -r -d '' file; do
         files=$((files + 1))
-        [[ $files -le 12 ]] || refuse
+        [[ $files -le 13 ]] || refuse
         case ${file##*/} in
-            journal|[0-3][ab]|attempts|plan-[ab]) ;;
+            journal|[0-3][ab]|attempts|outcomes|plan-[ab]) ;;
             *) refuse ;;
         esac
         require_private "$file" -type f -links 1 -perm 600

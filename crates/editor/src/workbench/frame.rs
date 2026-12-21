@@ -182,6 +182,10 @@ impl Frame {
             Target::Service(_) => Some(Pane::Services),
             Target::Declaration | Target::Dependency(_) => Some(Pane::Dependencies),
             Target::Tab(_)
+            | Target::Palette
+            | Target::Filter
+            | Target::DismissPalette
+            | Target::Command(_)
             | Target::CloseTab(_)
             | Target::Decision(_)
             | Target::SourceLine(_)
@@ -214,6 +218,11 @@ impl Frame {
         }
         if !self.display.ready() {
             return Err(Error::Unpresented);
+        }
+        if matches!(input, Input::Text(_))
+            && !matches!(self.focus, Some(Target::Command(_) | Target::Filter))
+        {
+            return Err(Error::Hidden);
         }
         if let Input::Activate(id) = input
             && !self.items.iter().any(|item| item.target == id)

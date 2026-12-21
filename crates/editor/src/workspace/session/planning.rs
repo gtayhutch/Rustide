@@ -104,14 +104,14 @@ impl Session {
     /// A run started from a card belongs exclusively to that card at save time.
     /// Nothing in a stored attempt can be converted back to a live ReviewId.
     pub fn record_task_attempt(
-        &self,
+        &mut self,
         plan: &mut Plan,
         task: TaskId,
         review: ReviewId,
     ) -> Result<(), PlanError> {
         self.journal.check_plan_session(plan)?;
         // A manual entry must not overtake a reserved card attempt.
-        if self.has_pending_review(task) {
+        if self.has_pending_review(task)? {
             return Err(PlanError::ReviewUnavailable);
         }
         let run = self

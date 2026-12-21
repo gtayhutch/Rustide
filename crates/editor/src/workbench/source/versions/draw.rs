@@ -216,21 +216,22 @@ impl Comparison {
             ),
         };
         f.label(
-            Rect::new(16, h - 36, w - 166, 36),
+            Rect::new(16, h - 36, w - 270, 36),
             Font::Caption,
             0xa4e1c8,
             summary,
         );
-        if w >= 800 {
+        if w >= 940 {
             f.label(
-                Rect::new(312, h - 36, w - 465, 36),
+                Rect::new(312, h - 36, w - 605, 36),
                 Font::Caption,
                 PAPER,
                 "F7 / Shift + F7   Changes    ·    ← →   Pan    ·    Esc   Back",
             );
         }
+        f.launcher();
         f.label(
-            Rect::new(w - 144, h - 36, 138, 36),
+            Rect::new(w - 248, h - 36, 104, 36),
             Font::Caption,
             PAPER,
             format!("Column {}", self.left + 1),

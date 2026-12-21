@@ -141,18 +141,30 @@ fn read(
     project: FileId,
     id: FileId,
 ) -> Result<(Record, usize), FileError> {
+    read_pair::<SIZE, _>(
+        file,
+        |bytes| Record::read_copy(bytes, project, id),
+        |r| r.sequence,
+    )
+}
+
+pub(super) fn read_pair<const N: usize, T: Eq>(
+    file: &mut (impl Read + Seek),
+    decode: impl Fn(&[u8]) -> Result<Option<T>, FileError>,
+    sequence: impl Fn(&T) -> u64,
+) -> Result<(T, usize), FileError> {
     file.rewind()?;
-    let mut bytes = Vec::with_capacity(2 * SIZE + 1);
-    file.take((2 * SIZE + 1) as u64).read_to_end(&mut bytes)?;
-    if !(SIZE..=2 * SIZE).contains(&bytes.len()) {
+    let mut bytes = Vec::with_capacity(2 * N + 1);
+    file.take((2 * N + 1) as u64).read_to_end(&mut bytes)?;
+    if !(N..=2 * N).contains(&bytes.len()) {
         return Err(InvalidJournal);
     }
-    let a = Record::read_copy(&bytes[..SIZE], project, id)?;
-    let b = Record::read_copy(&bytes[SIZE..], project, id)?;
+    let a = decode(&bytes[..N])?;
+    let b = decode(&bytes[N..])?;
     match (a, b) {
         (Some(a), Some(b)) if a == b => Ok((a, 0)),
-        (Some(a), Some(b)) if a.sequence.checked_sub(b.sequence) == Some(1) => Ok((a, 1)),
-        (Some(a), Some(b)) if b.sequence.checked_sub(a.sequence) == Some(1) => Ok((b, 0)),
+        (Some(a), Some(b)) if sequence(&a).checked_sub(sequence(&b)) == Some(1) => Ok((a, 1)),
+        (Some(a), Some(b)) if sequence(&b).checked_sub(sequence(&a)) == Some(1) => Ok((b, 0)),
         (Some(a), None) => Ok((a, 1)),
         (None, Some(b)) => Ok((b, 0)),
         _ => Err(InvalidJournal),
@@ -248,6 +260,7 @@ impl RecoveryJournal {
         revision: u64,
         fresh: impl FnOnce([u8; 16], u64) -> bool,
     ) -> Result<(FileId, u64), FileError> {
+        let pending = self.pending_outcomes()?;
         self.update(true, |record, _, id| {
             if record.entries.len() >= RECOVERY_SLOTS {
                 return Err(FileError::ReviewLogFull);
@@ -255,7 +268,11 @@ impl RecoveryJournal {
             let number = record.sequence;
             // The plan may still have a newer sequence after an older
             // copy of this log was restored between sessions.
-            if !fresh(id.encoded(), number) {
+            if !fresh(id.encoded(), number)
+                || pending
+                    .iter()
+                    .any(|entry| entry.key.0 == id.encoded() && entry.key.1 >= number)
+            {
                 return Err(InvalidJournal);
             }
             record.entries.push(Entry {
