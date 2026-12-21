@@ -5,7 +5,7 @@ mod navigation;
 mod view;
 
 use super::{Session, Tab, ViewState};
-use crate::compose::{Analysis, Error, Input, Source};
+use crate::compose::{Analysis, Error, Evidence, Input, Source};
 use crate::planning::{MapPosition, OutlineKey, Plan, PlanError, ServiceLink, ServiceOwner};
 use crate::workspace::FileError;
 use navigation::Focus;
@@ -25,6 +25,23 @@ pub enum DiagramStatus {
 pub enum DiagramItem {
     Service(usize),
     Dependency(usize),
+}
+
+/// A background refresh can retire just the graph. A tab switch can retire
+/// just the command. Neither can be identified by document revision alone.
+#[derive(Clone)]
+pub(crate) struct DiagramBinding {
+    diagram: Arc<()>,
+    command: Arc<()>,
+}
+
+impl DiagramView {
+    pub(crate) fn binding(&self) -> DiagramBinding {
+        DiagramBinding {
+            diagram: self.epoch.clone(),
+            command: self.tab.command_epoch.clone(),
+        }
+    }
 }
 
 pub enum DiagramEdit<'a> {
@@ -199,9 +216,33 @@ impl Session {
     /// Select exact evidence in the existing buffer, including unsaved text.
     /// No fallbacks to an approximate line, a disk reload or a different tab.
     pub fn jump_diagram(&mut self, view: &DiagramView, part: SourcePart) -> Result<(), FileError> {
+        let evidence = view.evidence(part).ok_or(FileError::StaleView)?;
+        self.reveal_diagram_source(view, evidence)
+    }
+
+    /// Consume a source action from the bound workbench. An old request
+    /// cannot be paired with a refreshed view, even at identical offsets.
+    pub fn reveal_workbench(
+        &mut self,
+        view: &DiagramView,
+        request: crate::workbench::Reveal,
+    ) -> Result<(), FileError> {
+        let binding = request.binding.as_ref().ok_or(FileError::StaleView)?;
+        if !Arc::ptr_eq(&binding.diagram, &view.epoch)
+            || !Arc::ptr_eq(&binding.command, &view.tab.command_epoch)
+        {
+            return Err(FileError::StaleView);
+        }
+        self.reveal_diagram_source(view, request.evidence())
+    }
+
+    fn reveal_diagram_source(
+        &mut self,
+        view: &DiagramView,
+        evidence: &Evidence,
+    ) -> Result<(), FileError> {
         let i = self.diagram_target(view)?;
         let input = self.compose_input(&view.tab)?;
-        let evidence = view.evidence(part).ok_or(FileError::StaleView)?;
         evidence.resolve(&input).ok_or(FileError::StaleView)?;
         self.open[i].file.check_disk()?;
         let range = evidence.range();

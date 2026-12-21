@@ -1,3 +1,6 @@
+#[path = "http/setup.rs"]
+mod setup;
+
 use super::*;
 use rustide_editor::agent::responses::{
     DeliveryStep, ENDPOINT, Error,

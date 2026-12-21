@@ -6,8 +6,9 @@ mod persistence;
 mod support;
 
 use rustide_editor::planning::{OutlineKey, Plan};
+use rustide_editor::workbench::{Input, Reveal, Target, Workbench};
 use rustide_editor::workspace::diagram::{DiagramItem, DiagramStatus, DiagramView, SourcePart};
-use rustide_editor::workspace::{Session, TabClose};
+use rustide_editor::workspace::{FileError, Session, TabClose};
 use std::fs;
 use support::{Fixture, run};
 
@@ -103,6 +104,89 @@ fn with_source(source: &str, test: impl FnOnce(&mut Session, &mut Plan) + Send +
     worker.shutdown().unwrap();
 }
 
+fn activate(ui: &mut Workbench<'_>, target: Target) -> Option<Reveal> {
+    let pending = ui.capture(Input::Activate(target)).unwrap();
+    ui.dispatch(pending).unwrap()
+}
+
+#[test]
+fn workbench_reveals_exact_reference_and_declaration_in_the_unsaved_tab() {
+    use rustide_editor::workspace::CloseChoice;
+    const PREFIX: &str = "# draft 🧭\r\n";
+    let dir = Fixture::new();
+    fs::write(dir.project.join(FILE), SAMPLE).unwrap();
+    let mut worker = dir.worker();
+    let first = run(&worker, |s| {
+        let id = s.open_tab(FILE).unwrap();
+        s.replace(id, 0..0, PREFIX).unwrap();
+        assert_eq!(analyze(s), DiagramStatus::Current);
+        let plan = s.plan().unwrap();
+        view(s, &plan)
+    });
+    // Resolve on the host, then send only the captured view and typed action.
+    let reference = activate(
+        &mut Workbench::from_diagram(&first, 1080, 720).unwrap(),
+        Target::Dependency(0),
+    )
+    .unwrap();
+    let next = run(&worker, move |s| {
+        s.reveal_workbench(&first, reference).unwrap();
+        let selected = s.tab(s.active_tab().unwrap()).unwrap().view();
+        let start = PREFIX.len() + SAMPLE.find("db:").unwrap();
+        assert_eq!((selected.anchor, selected.cursor), (start, start + 2));
+        assert_eq!(selected.top_byte, start - 6);
+        let plan = s.plan().unwrap();
+        view(s, &plan)
+    });
+    let declaration = {
+        let mut ui = Workbench::from_diagram(&next, 1080, 720).unwrap();
+        assert!(activate(&mut ui, Target::Service(1)).is_none());
+        activate(&mut ui, Target::Declaration).unwrap()
+    };
+    run(&worker, move |s| {
+        s.reveal_workbench(&next, declaration).unwrap();
+        let tab = s.tab(s.active_tab().unwrap()).unwrap();
+        let start = PREFIX.len() + SAMPLE.rfind("db:").unwrap();
+        assert_eq!((tab.view().anchor, tab.view().cursor), (start, start + 2));
+        assert_eq!(tab.view().top_byte, start - 2);
+        assert!(tab.is_dirty());
+        s.close(s.request_close(tab.id()).unwrap(), CloseChoice::Discard)
+            .unwrap();
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(dir.project.join(FILE)).unwrap(), SAMPLE.as_bytes());
+}
+
+#[test]
+fn a_workbench_jump_cannot_borrow_a_fresh_binding_after_switching_tabs() {
+    with_source(SAMPLE, |s, plan| {
+        assert_eq!(analyze(s), DiagramStatus::Current);
+        let tab = s.tab(s.active_tab().unwrap()).unwrap();
+        let before = view(s, plan);
+        let mut offline = Workbench::new(before.analysis().unwrap(), 1080, 720).unwrap();
+        let unbound = activate(&mut offline, Target::Declaration).unwrap();
+        assert!(matches!(
+            s.reveal_workbench(&before, unbound),
+            Err(FileError::StaleView)
+        ));
+        let mut ui = Workbench::from_diagram(&before, 1080, 720).unwrap();
+        let late = activate(&mut ui, Target::Declaration).unwrap();
+        let rebound = activate(&mut ui, Target::Declaration).unwrap();
+        s.open_tab("file").unwrap();
+        s.select_tab(tab.id()).unwrap();
+        let after = view(s, plan);
+        assert!(matches!(
+            s.reveal_workbench(&before, late),
+            Err(FileError::StaleView)
+        ));
+        assert!(matches!(
+            s.reveal_workbench(&after, rebound),
+            Err(FileError::StaleView)
+        ));
+        assert_eq!(s.tab(tab.id()).unwrap().view(), tab.view());
+    });
+}
+
 #[test]
 fn invalid_edits_retain_a_visibly_stale_graph_until_an_exact_refresh() {
     use rustide_editor::workspace::diagram::DiagramEdit;
@@ -120,6 +204,7 @@ fn invalid_edits_retain_a_visibly_stale_graph_until_an_exact_refresh() {
         assert!(s.jump_diagram(&good, SourcePart::Condition).is_err());
         let changed = view(s, plan);
         assert_eq!(changed.status(), DiagramStatus::Changed);
+        assert!(Workbench::from_diagram(&changed, 1080, 720).is_err());
         assert!(changed.is_stale());
         let bad = s.refresh_diagram(&s.tab(id).unwrap()).unwrap().unwrap();
         assert!(s.refresh_diagram(&s.tab(id).unwrap()).unwrap().is_none());
@@ -208,7 +293,10 @@ fn a_disk_change_blocks_source_navigation_without_moving_the_selection() {
         analyze(s);
         let tab = s.tab(s.active_tab().unwrap()).unwrap();
         let before = view(s, plan);
+        let mut ui = Workbench::from_diagram(&before, 1080, 720).unwrap();
+        let request = activate(&mut ui, Target::Declaration).unwrap();
         fs::write(tab.path(), "services: {}").unwrap();
+        assert!(s.reveal_workbench(&before, request).is_err());
         assert!(s.jump_diagram(&before, SourcePart::Declaration).is_err());
         assert_eq!(s.tab(tab.id()).unwrap().view(), tab.view());
     });

@@ -1,8 +1,9 @@
 //! Compare two ways to own an unresponsive setup call. No credentials,
 //! addresses or workspace bytes enter either simulated native operation.
 use super::*;
-use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+#[path = "../../../support/setup_child.rs"]
+mod fixture_process;
+use fixture_process::Helper;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -61,27 +62,9 @@ fn blocked_lookup_holds_its_slot_until_the_call_returns() {
     assert_eq!(closed.load(Ordering::Acquire), 1);
 }
 
-// Own just the helper launched for this test. Even a failed assertion must
-// not leave a worker waiting for input or a process that has not been reaped.
-struct Helper(Child);
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
 #[test]
 fn supervised_setup_can_be_stopped_and_reaped() {
-    const CHILD: &str = "RUSTIDE_BLOCKED_SETUP_FIXTURE";
-    if std::env::var(CHILD).as_deref() == Ok("1") {
-        // The parent holds the write end open and sends no bytes. EOF also
-        // unblocks this fixture if the parent itself disappears.
-        std::io::stderr().write_all(b"R").unwrap();
-        let _ = std::io::stdin().read_exact(&mut [0]);
+    if Helper::serve() {
         return;
     }
 
@@ -98,33 +81,15 @@ fn supervised_setup_can_be_stopped_and_reaped() {
     let (exited, done) = sync_channel(1);
     let mut slot = Slot::default();
     assert!(slot.start(move || {
-        let mut child = Helper(
-            Command::new(std::env::current_exe().unwrap())
-                .env_clear()
-                .env(CHILD, "1")
-                .args([
-                    "--exact",
-                    "http::h2::isolation::supervised_setup_can_be_stopped_and_reaped",
-                    "--nocapture",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let mut pipe = child.0.stderr.take().unwrap();
-        let reader = thread::spawn(move || {
-            let mut message = [0];
-            pipe.read_exact(&mut message).unwrap();
-            assert_eq!(message, *b"R");
-            started.try_send(()).unwrap();
-        });
+        let child = Helper::spawn(
+            "http::h2::isolation::supervised_setup_can_be_stopped_and_reaped",
+            "ready",
+        )
+        .unwrap();
+        assert!(child.ready());
+        started.try_send(()).unwrap();
         stop.recv_timeout(TIMEOUT).unwrap();
-        assert!(child.0.try_wait().unwrap().is_none());
-        child.0.kill().unwrap();
-        assert!(!child.0.wait().unwrap().success());
-        reader.join().unwrap();
+        assert!(!child.finish(true));
         assert_eq!(input.begin(head(&[TYPE])).err(), Some(Failure::NotRunning));
         exited.try_send(Instant::now()).unwrap();
     }));

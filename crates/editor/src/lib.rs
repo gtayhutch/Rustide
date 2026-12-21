@@ -13,6 +13,7 @@ pub mod planning;
 #[cfg(test)]
 mod tests;
 mod transaction;
+pub mod workbench;
 #[cfg(feature = "local-files")]
 pub mod workspace;
 
