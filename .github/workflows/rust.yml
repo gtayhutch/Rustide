@@ -66,7 +66,7 @@ jobs:
         run: cargo test --locked --offline --release --test walkthrough --test search --test session
       - name: Compare release timings with editor budgets
         shell: bash
-        run: bash tools/measure-editor.sh
+        run: RUSTIDE_EDITOR_ROUNDS=3 bash tools/measure-editor.sh
 
   macos-editor:
     runs-on: macos-15
@@ -122,7 +122,7 @@ jobs:
           done
       - name: Compare release timings with editor budgets
         shell: bash
-        run: bash tools/measure-editor.sh
+        run: RUSTIDE_EDITOR_ROUNDS=3 bash tools/measure-editor.sh
       - name: Record additional checkpoint and offline workload timings
         run: |
           cargo test --locked --offline --release --lib large_checkpoint_stages -- --nocapture
