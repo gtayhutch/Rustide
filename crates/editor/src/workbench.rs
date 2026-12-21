@@ -9,6 +9,8 @@ mod layout;
 mod palette;
 mod pane;
 pub(crate) mod picker;
+pub(crate) mod recovery;
+pub use recovery::{RecoveryControl, RecoveryDecision};
 mod source;
 mod surface;
 mod tabs;
@@ -70,6 +72,7 @@ impl std::error::Error for Error {}
 /// Indices into one displayed frame. Never route a bare index across views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
+    Recovery(RecoveryControl),
     Palette,
     Filter,
     DismissPalette,
@@ -90,6 +93,7 @@ pub enum Target {
 pub enum Key {
     /// F1 or Primary+Shift+P. Send only the initial press, as for Enter.
     ShowPalette,
+    Recovery,
     Backspace,
     Undo,
     Redo,
@@ -130,7 +134,7 @@ pub enum Key {
 /// must treat negative coordinates as outside, never clamp to the first row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
-    /// One committed character for the open palette only. The host owns
+    /// One committed character for the filter or draft path. The host owns
     /// composition. Do not synthesize commands from text or repeat Enter.
     Text(char),
     Press {
@@ -188,6 +192,7 @@ impl Reveal {
 
 pub struct Workbench<'a> {
     palette: Option<palette::Palette>,
+    center: Option<recovery::Center>,
     facts: Option<&'a Analysis>,
     tabs: tabs::Tabs,
     source: Option<source::SourcePane>,
@@ -223,6 +228,7 @@ impl<'a> Workbench<'a> {
         }
         let mut ui = Self {
             palette: None,
+            center: None,
             facts,
             tabs: tabs::Tabs::Absent,
             source: None,
@@ -303,6 +309,7 @@ impl<'a> Workbench<'a> {
     /// Minimize or failed layout suspends input immediately. The previous
     /// dimensions remain available until a valid resize resumes presentation.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        self.cancel_resolution();
         self.palette = None;
         self.cancel_copy();
         self.reset_wheel();
@@ -331,6 +338,7 @@ impl<'a> Workbench<'a> {
         self.cancel_drag();
         self.active = active;
         if !active {
+            self.cancel_resolution();
             self.palette = None;
             self.cancel_copy();
             self.tabs.dismiss();
@@ -377,6 +385,12 @@ impl<'a> Workbench<'a> {
     }
 
     fn refresh(&mut self) {
+        if let Some(center) = &self.center {
+            self.frame
+                .reset((self.active && !self.suspended).then_some(Target::Recovery(center.focus)));
+            center.draw(&mut self.frame);
+            return;
+        }
         if let Some(palette) = &self.palette {
             self.frame.reset(Some(palette.focus()));
             palette.draw(&mut self.frame);
@@ -411,6 +425,10 @@ impl<'a> Workbench<'a> {
             return Err(Error::Stale);
         }
         let held = self.pressed.take();
+        if self.center.is_some() {
+            self.recovery_input(pending.input, held);
+            return Ok(None);
+        }
         if self.palette.is_some() {
             return Ok(self.palette_input(pending.input, held));
         }
@@ -488,6 +506,7 @@ impl<'a> Workbench<'a> {
 
     fn activate(&mut self, id: Target) -> Option<Reveal> {
         let evidence = match id {
+            Target::Recovery(_) => return self.key(Key::Recovery),
             Target::Palette => return self.key(Key::ShowPalette),
             Target::Filter | Target::Command(_) | Target::DismissPalette => return None,
             Target::Service(i) => {
@@ -530,6 +549,10 @@ impl<'a> Workbench<'a> {
             self.open_palette();
             return None;
         }
+        if self.can_recover() && (key == Recovery || (key == Enter && self.tabs.count() == 0)) {
+            self.tabs.submit(TabAction::Recovery);
+            return None;
+        }
         if !self.tabs.has_prompt()
             && let Some(source) = &mut self.source
             && source.file_key(key, &mut self.tabs, self.frame.size())
@@ -553,8 +576,9 @@ impl<'a> Workbench<'a> {
         }
         let facts = self.facts?;
         match key {
-            ShowPalette | Backspace | Undo | Redo | SelectAll | NextTab | PreviousTab
-            | CloseTab | Save | Left | Right | Compare | SaveCopy | NextChange | PreviousChange => {
+            Recovery | ShowPalette | Backspace | Undo | Redo | SelectAll | NextTab
+            | PreviousTab | CloseTab | Save | Left | Right | Compare | SaveCopy | NextChange
+            | PreviousChange => {
                 return None;
             }
             ResizeLeft | ResizeRight | ResetDivider => {

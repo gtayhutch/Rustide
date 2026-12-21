@@ -248,23 +248,26 @@ impl Driver<'_> {
                 Frame::Ping => self.control.schedule(HEADER + 8)?,
                 Frame::Settings => self.control.schedule(HEADER)?,
                 Frame::WindowUpdate | Frame::Extension(_) => {}
-                Frame::Headers(status, fields, _) => {
-                    // A real decoder must enforce these while decoding.
+                Frame::Headers(status, fields, encoded) => {
+                    use http::H2Part::*;
                     if (100..200).contains(&status) || fields.len() > http::MAX_FIELDS {
                         self.control.schedule(HEADER + 4)?; // RST_STREAM
-                        return Err(Failure::Interrupted);
                     }
                     let response = self.response.take().ok_or(Failure::Interrupted)?;
-                    let mut left = LIST - 1 - 42; // strict ceiling including :status
+                    let mut section = response.h2_headers(ENDPOINT, true, 0)?;
+                    section.push(Fragment {
+                        payload_bytes: encoded,
+                        end_headers: true,
+                    })?;
+                    section.push(Status(status))?;
                     for (name, value) in fields {
-                        for bytes in [32, name.len(), value.len()] {
-                            left = left.checked_sub(bytes).ok_or(Failure::SizeLimit)?;
+                        section.push(Name(name.as_bytes()))?;
+                        if !value.is_empty() {
+                            section.push(Value(value.as_bytes()))?;
                         }
+                        section.push(EndField)?;
                     }
-                    self.body = Some(response.begin(Head {
-                        status,
-                        ..head(fields)
-                    })?);
+                    self.body = Some(section.finish()?);
                 }
                 Frame::Data(bytes, _) => {
                     if self.body.is_none() {
@@ -295,9 +298,13 @@ impl Driver<'_> {
 
 impl ReplayState {
     fn rejected(&mut self) {
+        self.failed(Failure::Interrupted)
+    }
+
+    fn failed(&mut self, reason: Failure) {
         for _ in 0..32 {
             match self.stream.poll(&self.base) {
-                Err(Failure::Interrupted) => {
+                Err(error) if error == reason => {
                     assert!(self.stream.preview().is_none());
                     assert_eq!(self.closed.load(Ordering::Acquire), 1);
                     return;
@@ -501,10 +508,14 @@ fn refuse_interim_and_excess_decoded_metadata_before_a_final_response() {
     for (bad, reason, reset) in [
         (
             Frame::Headers(103, &[], 1),
-            Failure::Interrupted,
+            Failure::Http(Rejection::Status),
             HEADER + 4,
         ),
-        (Frame::Headers(200, &fields, 20), Failure::SizeLimit, 0),
+        (
+            Frame::Headers(200, &fields, 20),
+            Failure::Http(Rejection::Headers),
+            0,
+        ),
         (Frame::Extension(usize::MAX), Failure::SizeLimit, 0),
         (Frame::Data(&[], Some(0)), Failure::Interrupted, 0),
         (Frame::End, Failure::Interrupted, 0),
@@ -515,7 +526,11 @@ fn refuse_interim_and_excess_decoded_metadata_before_a_final_response() {
         assert_eq!(driver.control.scheduled, SETUP + reset);
         assert!(driver.body.is_none());
         assert!(driver.processed <= 1);
-        state.rejected();
+        if matches!(reason, Failure::Http(_)) {
+            state.failed(reason);
+        } else {
+            state.rejected();
+        }
     }
 }
 

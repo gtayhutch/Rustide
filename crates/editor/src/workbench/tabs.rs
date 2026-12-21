@@ -19,6 +19,8 @@ pub enum TabDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabAction {
+    Recovery,
+    Resolve(super::RecoveryDecision),
     Select(usize),
     Close(usize, TabDecision),
     Save(usize),
@@ -34,6 +36,8 @@ pub enum TabAction {
 /// original, single-use request, never an index or the intent by itself.
 #[must_use]
 pub struct TabRequest {
+    #[cfg(feature = "local-files")]
+    pub(crate) recovery: Option<Box<super::recovery::Resolution>>,
     pub(crate) copy: Option<super::source::CopyPlan>,
     pub(crate) action: TabAction,
     pub(crate) position: Option<super::SourcePosition>,
@@ -180,6 +184,7 @@ impl Workbench<'_> {
     /// Publish in session order, including after a failed worker operation.
     /// Replacing the snapshot retires every queued gesture and decision.
     pub fn set_tabs(&mut self, strip: TabStrip) {
+        self.center = None;
         self.palette = None;
         self.source = None;
         self.pressed = None;
@@ -290,7 +295,9 @@ impl Tabs {
                 prompt: Some((_, choice)),
                 ..
             } => Some(Target::Decision(*choice)),
-            Self::Open { strip, .. } => body.or_else(|| strip.active.map(Target::Tab)),
+            Self::Open { strip, .. } => body
+                .or_else(|| strip.active.map(Target::Tab))
+                .or(Some(Target::Recovery(super::RecoveryControl::Open))),
         }
     }
 
@@ -344,7 +351,7 @@ impl Tabs {
         }
     }
 
-    fn submit(&mut self, action: TabAction) {
+    pub(super) fn submit(&mut self, action: TabAction) {
         self.submit_file(action, None);
     }
 
@@ -353,6 +360,8 @@ impl Tabs {
             return;
         };
         *self = Self::Waiting(Some(TabRequest {
+            #[cfg(feature = "local-files")]
+            recovery: None,
             copy,
             action,
             position: None,

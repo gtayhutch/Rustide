@@ -979,3 +979,70 @@ fn an_older_log_cannot_issue_a_pending_key_and_corruption_cannot_trigger_an_edit
     worker.shutdown().unwrap();
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
+
+#[test]
+fn graphical_recovery_rechecks_the_saved_board_and_resolves_one_result_at_a_time() {
+    use rustide_editor::workbench::{
+        Input, RecoveryControl::*, RecoveryDecision::*, Target, Workbench,
+    };
+    let dir = Fixture::new();
+    let worker = dir.worker();
+    let task = run(&worker, |s| {
+        let (mut p, task, id) = setup(s);
+        for _ in 0..2 {
+            let attempt = preview(s, &mut p, task, edits(id))
+                .unwrap()
+                .confirm(s, &p)
+                .unwrap();
+            s.cancel_review(attempt).unwrap();
+        }
+        assert!(s.recovered_outcomes().unwrap().is_empty());
+        task
+    });
+    let mut worker = restart(&dir, worker);
+    let file = dir.project.join("file");
+    run(&worker, move |s| {
+        let mut ui =
+            Workbench::from_source(s.recovery_input().prepare().unwrap(), 480, 320).unwrap();
+        let resolve = |s: &mut Session, ui: &mut Workbench<'_>, index, decision| {
+            for control in [Row(index), Choose(decision), Confirm] {
+                let event = ui
+                    .capture(Input::Activate(Target::Recovery(control)))
+                    .unwrap();
+                ui.dispatch(event).unwrap();
+            }
+            let request = ui.take_tab_request().unwrap();
+            let (result, next) = s.apply_source_request(request);
+            ui.set_source(next.prepare().unwrap());
+            result
+        };
+        let pending = s.recovered_outcomes().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(matches!(
+            resolve(s, &mut ui, 1, Publish),
+            Err(FileError::UnsavedAttempts)
+        ));
+        let mut changed = s.plan().unwrap();
+        let other = changed.create("New", "Kept").unwrap();
+        s.save_plan(&mut changed).unwrap();
+        assert!(matches!(
+            resolve(s, &mut ui, 0, Publish),
+            Err(FileError::StaleRecovery | FileError::StaleView)
+        ));
+        assert_eq!(s.recovered_outcomes().unwrap().len(), 2);
+        assert!(s.plan().unwrap().task(task).unwrap().attempts().is_empty());
+        ui.set_source(s.recovery_input().prepare().unwrap());
+        for decision in [Publish, Discard] {
+            resolve(s, &mut ui, 0, decision).unwrap();
+        }
+        let saved = s.plan().unwrap();
+        assert!(saved.task(other).is_ok());
+        let history = saved.task(task).unwrap().attempts();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].number(), pending[0].number());
+        assert!(s.recovered_outcomes().unwrap().is_empty());
+        assert!(s.active_tab().is_none());
+        assert_eq!(fs::read(file).unwrap(), b"base");
+    });
+    worker.shutdown().unwrap();
+}

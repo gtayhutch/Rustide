@@ -1,6 +1,7 @@
 //! Graphical commands enter through the same serialized session as edits,
 //! checkpoints, conflicts and review cancellation. No path-based lookup.
 mod copies;
+mod recovery;
 use super::controls::{Action, Invocation, Menu, Platform};
 use super::{CloseChoice, FileError, Session, ViewState};
 use crate::workbench::{SourceInput, SourceNotice, SourcePosition};
@@ -88,7 +89,10 @@ impl Session {
                     _ => Err(FileError::StaleView),
                 }
             }
-            TabAction::Compare(_) | TabAction::PrepareCopy(_) => Err(FileError::StaleView),
+            TabAction::Recovery
+            | TabAction::Resolve(_)
+            | TabAction::Compare(_)
+            | TabAction::PrepareCopy(_) => Err(FileError::StaleView),
             TabAction::CreateCopy(i) => {
                 self.create_copy(i, request.copy.ok_or(FileError::StaleView)?)
             }
@@ -168,6 +172,7 @@ impl Session {
                 )
             });
         SourceInput {
+            center: None,
             extra: None,
             reveal: false,
             strip: self.strip(true),
@@ -196,6 +201,9 @@ impl Session {
     ) -> (Result<(), FileError>, SourceInput) {
         use SourceNotice::*;
         let action = request.action();
+        if matches!(action, TabAction::Recovery | TabAction::Resolve(_)) {
+            return self.recovery_request(request);
+        }
         let previous = self.active;
         let position = request.position;
         let mut extra = None;

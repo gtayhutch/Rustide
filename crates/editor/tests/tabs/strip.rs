@@ -48,7 +48,12 @@ fn keyboard_wraps_and_closes_only_the_confirmed_document() {
         send(&mut ui, Input::Key(Key::CloseTab));
         apply(&mut ui, s).unwrap();
         assert_eq!(s.active_tab(), None);
-        assert!(ui.frame().items().is_empty());
+        assert_eq!(
+            ui.frame().focus(),
+            Some(Target::Recovery(
+                rustide_editor::workbench::RecoveryControl::Open
+            ))
+        );
     });
     worker.shutdown().unwrap();
     assert_eq!(fs::read(dir.project.join("file")).unwrap(), b"edit base");

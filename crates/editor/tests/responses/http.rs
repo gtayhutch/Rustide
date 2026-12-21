@@ -294,7 +294,9 @@ fn headers_have_individual_and_total_byte_and_count_limits() {
         head(&[TYPE, ("xx", &large)]),
         Failure::Http(Rejection::Headers),
     );
-    let rest = MAX_HEADER_BYTES - 5 * 32 - TYPE.0.len() - TYPE.1.len() - 3 * MAX_FIELD_BYTES - 1;
+    // HTTP/2 charges :status too and requires a list strictly below the ceiling.
+    let rest =
+        MAX_HEADER_BYTES - 43 - 5 * 32 - TYPE.0.len() - TYPE.1.len() - 3 * MAX_FIELD_BYTES - 1;
     let last = "x".repeat(rest);
     let fields = [TYPE, full, full, full, ("x", &last)];
     assert!(replay_head(&fields));
@@ -302,6 +304,21 @@ fn headers_have_individual_and_total_byte_and_count_limits() {
         head(&[TYPE, full, full, full, ("xx", &last)]),
         Failure::Http(Rejection::Headers),
     );
+    // HTTP/1.1 retains its inclusive ordinary-field limit.
+    let length = ("Content-Length", "0");
+    for extra in [43, 44] {
+        let last = "x".repeat(rest + extra - 32 - length.0.len() - length.1.len());
+        let fields = [TYPE, length, full, full, full, ("x", &last)];
+        let replay = replay();
+        let result = replay.input.begin(Head {
+            protocol: Protocol::Http11,
+            ..head(&fields)
+        });
+        assert_eq!(
+            result.err(),
+            (extra > 43).then_some(Failure::Http(Rejection::Headers))
+        );
+    }
     for n in [
         (rustide_editor::agent::responses::framing::MAX_STREAM_BYTES + 1).to_string(),
         "9".repeat(4000),
@@ -510,8 +527,8 @@ fn cancel_idle_expiry_and_drop_stop_a_pending_response_once() {
 
 #[test]
 fn the_selected_lower_header_ceiling_survives_the_handoff() {
-    let limit = TYPE.0.len() + TYPE.1.len() + 32;
-    for header_limit in [limit - 1, limit] {
+    let limit = TYPE.0.len() + TYPE.1.len() + 32 + 42 + 1;
+    for header_limit in [1, 42, limit - 1, limit] {
         let replay = configured(Settings {
             header_limit,
             ..Settings::STRICT

@@ -5,6 +5,8 @@
 mod copy;
 #[path = "tabs/palette.rs"]
 mod palette;
+#[path = "tabs/recovery.rs"]
+mod recovery;
 #[path = "tabs/source.rs"]
 mod source;
 #[path = "tabs/strip.rs"]

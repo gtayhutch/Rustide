@@ -133,6 +133,21 @@ impl Tabs {
                 "Ctrl+Tab   Next    Ctrl+Shift+Tab   Previous",
             );
             f.launcher();
+        } else if matches!(self, Self::Open { .. }) {
+            let bounds = Rect::new(24, 140, 204, 42);
+            f.fill(bounds, 7, GREEN);
+            f.label(
+                Rect::new(40, 140, 178, 42),
+                Font::Body,
+                PAPER,
+                "Open recovery center",
+            );
+            f.items.push(Item {
+                bounds,
+                name: "Open recovery center".into(),
+                selected: false,
+                target: Target::Recovery(crate::workbench::RecoveryControl::Open),
+            });
         }
     }
 

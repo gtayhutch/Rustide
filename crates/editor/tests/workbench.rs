@@ -4,6 +4,8 @@
 mod divider;
 #[path = "workbench/palette.rs"]
 mod palette;
+#[path = "workbench/recovery.rs"]
+mod recovery;
 #[path = "workbench/source.rs"]
 mod source;
 #[path = "workbench/tabs.rs"]

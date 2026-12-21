@@ -183,6 +183,7 @@ impl Frame {
             Target::Declaration | Target::Dependency(_) => Some(Pane::Dependencies),
             Target::Tab(_)
             | Target::Palette
+            | Target::Recovery(_)
             | Target::Filter
             | Target::DismissPalette
             | Target::Command(_)
@@ -220,7 +221,14 @@ impl Frame {
             return Err(Error::Unpresented);
         }
         if matches!(input, Input::Text(_))
-            && !matches!(self.focus, Some(Target::Command(_) | Target::Filter))
+            && !matches!(
+                self.focus,
+                Some(
+                    Target::Command(_)
+                        | Target::Filter
+                        | Target::Recovery(super::RecoveryControl::Path)
+                )
+            )
         {
             return Err(Error::Hidden);
         }

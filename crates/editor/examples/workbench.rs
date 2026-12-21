@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Replay a source jump without a display, file access or a running service.
 //! Static previews include --svg, --compact, --scrolled, --divider,
-//! --resized, --tabs, --close, --source, --conflict, --compare, --copy and --palette.
+//! --resized, --tabs, --close, --source, --conflict, --compare, --copy, --palette and --recovery.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
@@ -138,6 +138,14 @@ fn scroll_example(ui: &mut Workbench<'_>) {
 
 fn main() {
     let mode = std::env::args_os().nth(1);
+    if mode.as_deref() == Some("--recovery".as_ref()) {
+        let page = rustide_editor::workbench::SourceInput::recovery_preview()
+            .prepare()
+            .unwrap();
+        let ui = Workbench::from_source(page, 1040, 610).unwrap();
+        svg(ui.frame());
+        return;
+    }
     if mode
         .as_deref()
         .is_some_and(|arg| arg == "--compare" || arg == "--copy")

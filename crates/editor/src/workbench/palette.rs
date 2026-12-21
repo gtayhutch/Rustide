@@ -143,6 +143,9 @@ impl Workbench<'_> {
             add("Diagram", Home, "First Item", "Home", None);
             add("Diagram", End, "Last Item", "End", None);
         }
+        if self.can_recover() {
+            add("Workspace", Recovery, "Recovery Center", "", None);
+        }
         if count > 0 {
             let single = (count == 1).then_some("Open another tab first.");
             add("Tabs", NextTab, "Next Tab", "Ctrl+Tab", single);

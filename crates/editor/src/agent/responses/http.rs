@@ -1,5 +1,6 @@
 //! Narrow policy for already parsed HTTP responses. The trusted host owns
 //! TLS, HTTP parsing, transfer decoding and the actual I/O. No socket here.
+mod h2;
 mod head;
 pub mod setup;
 use super::{
@@ -8,6 +9,7 @@ use super::{
     framing::MAX_STREAM_BYTES,
     transport::{CHUNK_BYTES, Output},
 };
+pub use h2::{H2Headers, H2Part, MAX_H2_FRAGMENTS};
 pub use head::{Head, MAX_FIELD_BYTES, MAX_FIELDS, MAX_HEADER_BYTES, Protocol};
 use std::fmt;
 
@@ -102,10 +104,24 @@ impl Response {
     /// The host must preserve duplicate field lines and enforce the limits
     /// while parsing. This step validates borrowed metadata without copying.
     pub fn begin(self, head: Head<'_>) -> Result<Body, Failure> {
-        if !self.setup.valid() || !self.output.active() {
+        self.ready()?;
+        let length = head.validate(self.header_limit);
+        self.deliver_head(length)
+    }
+
+    fn ready(&self) -> Result<(), Failure> {
+        if self.setup.valid() && self.output.active() {
+            Ok(())
+        } else {
+            Err(Failure::NotRunning)
+        }
+    }
+
+    fn deliver_head(self, length: Result<Option<usize>, Failure>) -> Result<Body, Failure> {
+        if !self.output.active() {
             return Err(Failure::NotRunning);
         }
-        let length = match head.validate(self.header_limit) {
+        let length = match length {
             Ok(length) => length,
             Err(reason) => {
                 self.output.end(Err(reason));

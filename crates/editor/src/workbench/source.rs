@@ -46,6 +46,7 @@ pub enum SourceNotice {
 
 /// Snapshot captured alongside the strip on the session worker.
 pub struct SourceInput {
+    pub(crate) center: Option<super::recovery::Center>,
     pub(crate) extra: Option<FileViewInput>,
     pub(crate) reveal: bool,
     pub(crate) strip: TabStrip,
@@ -54,6 +55,7 @@ pub struct SourceInput {
 }
 
 pub struct SourcePage {
+    center: Option<super::recovery::Center>,
     reveal: bool,
     strip: TabStrip,
     pane: Option<SourcePane>,
@@ -76,6 +78,7 @@ impl SourceInput {
             horizontal_columns: 0,
         };
         Ok(Self {
+            center: None,
             reveal: true,
             extra: None,
             strip,
@@ -120,6 +123,7 @@ impl SourceInput {
             None
         };
         Ok(SourcePage {
+            center: self.center,
             reveal: self.reveal,
             strip: self.strip,
             pane,
@@ -150,6 +154,7 @@ impl Workbench<'_> {
         self.detail = None;
         self.links.clear();
         self.set_tabs(page.strip);
+        self.center = page.center;
         self.source = page.pane;
         if let Some(source) = &mut self.source {
             let size = self.frame.size();

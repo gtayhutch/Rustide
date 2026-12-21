@@ -2,6 +2,8 @@
 //! has no wire parser, sockets, credentials or transport dependencies.
 #[path = "h2/driver.rs"]
 mod driver;
+#[path = "h2/headers.rs"]
+mod headers;
 #[path = "h2/isolation.rs"]
 mod isolation;
 

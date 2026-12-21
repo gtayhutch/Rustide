@@ -6,6 +6,7 @@ pub const MAX_FIELDS: usize = 64;
 pub const MAX_FIELD_BYTES: usize = 4096;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 const FIELD_OVERHEAD: usize = 32;
+const H2_STATUS_BYTES: usize = FIELD_OVERHEAD + ":status".len() + 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -26,97 +27,156 @@ pub struct Head<'a> {
 
 impl Head<'_> {
     pub(super) fn validate(self, header_limit: usize) -> Result<Option<usize>, Failure> {
+        peer(self.endpoint, self.verified_tls, self.redirects)?;
+        status(self.status)?;
+        if self.fields.len() > MAX_FIELDS {
+            return Err(Failure::Http(Rejection::Headers));
+        }
+        let mut fields = Fields::new(self.protocol, header_limit)?;
+        for &(name, value) in self.fields {
+            fields.add(name, value)?;
+        }
+        fields.finish()
+    }
+}
+
+pub(super) fn peer(endpoint: &str, verified_tls: bool, redirects: usize) -> Result<(), Failure> {
+    if redirects != 0 {
+        return Err(Failure::Http(Rejection::Redirect));
+    }
+    if !verified_tls || endpoint != ENDPOINT {
+        return Err(Failure::Http(Rejection::Destination));
+    }
+    Ok(())
+}
+
+pub(super) fn status(code: u16) -> Result<(), Failure> {
+    use Failure::Http;
+    use Rejection::*;
+    match code {
+        200 => Ok(()),
+        300..=399 => Err(Http(Redirect)),
+        401 | 403 => Err(Http(Denied)),
+        429 => Err(Http(Limited)),
+        _ => Err(Http(Status)),
+    }
+}
+
+pub(super) struct Fields {
+    protocol: Protocol,
+    count: usize,
+    remaining: usize,
+    typed: bool,
+    length: Option<usize>,
+    chunked: bool,
+}
+
+impl Fields {
+    pub(super) fn new(protocol: Protocol, limit: usize) -> Result<Self, Failure> {
+        // The selected H2 profile rejects equality and includes the one
+        // required pseudo-field. HTTP/1.1 caps ordinary fields inclusively.
+        let remaining = match protocol {
+            Protocol::Http2 => limit
+                .checked_sub(H2_STATUS_BYTES + 1)
+                .ok_or(Failure::Http(Rejection::Headers))?,
+            Protocol::Http11 => limit,
+        };
+        Ok(Self {
+            protocol,
+            count: 0,
+            remaining,
+            typed: false,
+            length: None,
+            chunked: false,
+        })
+    }
+
+    pub(super) fn check_size(&self, size: usize) -> Result<(), Failure> {
+        if self.count == MAX_FIELDS
+            || size > MAX_FIELD_BYTES
+            || size + FIELD_OVERHEAD > self.remaining
+        {
+            return Err(Failure::Http(Rejection::Headers));
+        }
+        Ok(())
+    }
+
+    pub(super) fn add(&mut self, name: &str, raw: &str) -> Result<(), Failure> {
         use Failure::Http;
         use Rejection::*;
-        if self.redirects != 0 || (300..400).contains(&self.status) {
-            return Err(Http(Redirect));
-        }
-        if !self.verified_tls || self.endpoint != ENDPOINT {
-            return Err(Http(Destination));
-        }
-        match self.status {
-            200 => {}
-            401 | 403 => return Err(Http(Denied)),
-            429 => return Err(Http(Limited)),
-            _ => return Err(Http(Status)),
-        }
-        if self.fields.len() > MAX_FIELDS {
+        let size = name.len().saturating_add(raw.len());
+        self.check_size(size)?;
+        if name.is_empty()
+            || !name.bytes().all(token)
+            || !raw.bytes().all(|b| matches!(b, b'\t' | 0x20..=0x7e))
+        {
             return Err(Http(Headers));
         }
-        let mut remaining = header_limit;
-        let mut typed = false;
-        let mut length = None;
-        let mut chunked = false;
-        for &(name, raw) in self.fields {
-            let size = name.len().saturating_add(raw.len());
-            if size > MAX_FIELD_BYTES
-                || name.is_empty()
-                || !name.bytes().all(token)
-                || !raw.bytes().all(|b| matches!(b, b'\t' | 0x20..=0x7e))
-            {
-                return Err(Http(Headers));
+        self.remaining -= size + FIELD_OVERHEAD;
+        self.count += 1;
+        let value = raw.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("content-type") {
+            if self.typed || !event_stream(value) {
+                return Err(Http(MediaType));
             }
-            remaining = remaining
-                .checked_sub(size + FIELD_OVERHEAD)
-                .ok_or(Http(Headers))?;
-            let value = raw.trim_matches([' ', '\t']);
-            if name.eq_ignore_ascii_case("content-type") {
-                if typed || !event_stream(value) {
-                    return Err(Http(MediaType));
-                }
-                typed = true;
-            } else if name.eq_ignore_ascii_case("content-length") {
-                if length.is_some()
-                    || chunked
-                    || value.is_empty()
-                    || !value.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return Err(Http(Framing));
-                }
-                let n = value.parse::<usize>().map_err(|_| Failure::SizeLimit)?;
-                if n > MAX_STREAM_BYTES {
-                    return Err(Failure::SizeLimit);
-                }
-                length = Some(n);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                if chunked
-                    || length.is_some()
-                    || self.protocol != Protocol::Http11
-                    || !value.eq_ignore_ascii_case("chunked")
-                {
-                    return Err(Http(Framing));
-                }
-                chunked = true;
-            } else if ["location", "refresh"]
-                .iter()
-                .any(|key| name.eq_ignore_ascii_case(key))
-            {
-                return Err(Http(Redirect));
-            } else if [
-                "content-encoding",
-                "content-range",
-                "trailer",
-                "upgrade",
-                "connection",
-                "keep-alive",
-                "proxy-connection",
-                "te",
-            ]
-            .iter()
-            .any(|key| name.eq_ignore_ascii_case(key))
+            self.typed = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if self.length.is_some()
+                || self.chunked
+                || value.is_empty()
+                || !value.bytes().all(|b| b.is_ascii_digit())
             {
                 return Err(Http(Framing));
             }
+            let n = value.parse::<usize>().map_err(|_| Failure::SizeLimit)?;
+            if n > MAX_STREAM_BYTES {
+                return Err(Failure::SizeLimit);
+            }
+            self.length = Some(n);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if self.chunked
+                || self.length.is_some()
+                || self.protocol != Protocol::Http11
+                || !value.eq_ignore_ascii_case("chunked")
+            {
+                return Err(Http(Framing));
+            }
+            self.chunked = true;
+        } else if ["location", "refresh"]
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            return Err(Http(Redirect));
+        } else if [
+            "content-encoding",
+            "content-range",
+            "trailer",
+            "upgrade",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+        ]
+        .iter()
+        .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            return Err(Http(Framing));
         }
-        if !typed {
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<Option<usize>, Failure> {
+        use Failure::Http;
+        use Rejection::*;
+        if !self.typed {
             return Err(Http(MediaType));
         }
         // A close-delimited HTTP/1.1 body cannot distinguish a clean end
         // from a truncated response. HTTP/2 has an explicit end-of-stream.
-        if self.protocol == Protocol::Http11 && length.is_none() && !chunked {
+        if self.protocol == Protocol::Http11 && self.length.is_none() && !self.chunked {
             return Err(Http(Framing));
         }
-        Ok(length)
+        Ok(self.length)
     }
 }
 
