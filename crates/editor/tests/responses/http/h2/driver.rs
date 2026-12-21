@@ -3,17 +3,7 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
-const PLAINTEXT: usize = 4 * 1024 * 1024;
-const HEADER: usize = 9;
-const PER_TURN: usize = 16;
-const FRAMES: usize = 4096;
-const CONTROL_OUTPUT: usize = 8192;
-const CONNECTION: usize = 65_535;
-const WINDOW_UPDATE: usize = HEADER + 4;
-const GOAWAY: usize = HEADER + 8;
-// Begin after settings synchronization. Charge five client settings (table,
-// push, peer streams, stream window, list) plus the ACK of peer settings.
-const SETUP: usize = HEADER + 5 * 6 + HEADER;
+use super::flow::*;
 const LIST: usize = http::MAX_HEADER_BYTES;
 const FINAL: Frame<'static> = Frame::Headers(200, &[TYPE], 32);
 
@@ -46,64 +36,6 @@ impl Frame<'_> {
             return Err(Failure::SizeLimit);
         }
         Ok(HEADER + payload)
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum Turn {
-    Yield,
-    Blocked,
-    Complete,
-}
-
-// One cumulative budget, including work scheduled but not yet flushed.
-#[derive(Default)]
-struct Control {
-    scheduled: usize,
-}
-
-impl Control {
-    fn schedule(&mut self, bytes: usize) -> Result<(), Failure> {
-        if bytes > CONTROL_OUTPUT - self.scheduled {
-            return Err(Failure::SizeLimit);
-        }
-        self.scheduled += bytes;
-        Ok(())
-    }
-}
-
-struct Window<const LIMIT: usize> {
-    remaining: usize,
-    unclaimed: usize,
-}
-
-impl<const LIMIT: usize> Window<LIMIT> {
-    fn new() -> Self {
-        Self {
-            remaining: LIMIT,
-            unclaimed: 0,
-        }
-    }
-
-    fn receive(&mut self, n: usize) -> Result<(), Failure> {
-        self.remaining = self.remaining.checked_sub(n).ok_or(Failure::SizeLimit)?;
-        Ok(())
-    }
-
-    fn release(&mut self, n: usize, control: &mut Control) -> Result<(), Failure> {
-        if n > LIMIT - self.remaining - self.unclaimed {
-            return Err(Failure::Interrupted);
-        }
-        self.unclaimed += n;
-        // h2 0.4.21 FlowControl::unclaimed_capacity, with fixed targets.
-        // Model an immediate writer turn after each release. Only a scheduled
-        // update can restore the peer's allowance for the next DATA frame.
-        if self.unclaimed > 0 && self.unclaimed >= self.remaining / 2 {
-            control.schedule(WINDOW_UPDATE)?;
-            self.remaining += self.unclaimed;
-            self.unclaimed = 0;
-        }
-        Ok(())
     }
 }
 

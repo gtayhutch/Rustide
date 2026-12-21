@@ -6,6 +6,8 @@ use rustide_editor::workbench::{
 };
 use rustide_editor::workspace::Session;
 
+#[path = "recovery/disk.rs"]
+mod disk;
 #[path = "recovery/rescue.rs"]
 mod rescue;
 

@@ -1,6 +1,6 @@
 use super::*;
 
-fn frame(kind: u8, flags: u8, stream: u32, bytes: &[u8]) -> Vec<u8> {
+pub(super) fn frame(kind: u8, flags: u8, stream: u32, bytes: &[u8]) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(&(bytes.len() as u32).to_be_bytes()[1..]);
     output.extend([kind, flags]);
@@ -11,7 +11,13 @@ fn frame(kind: u8, flags: u8, stream: u32, bytes: &[u8]) -> Vec<u8> {
 
 fn ready(input: Response) -> Wire {
     let mut wire = Wire::open(input).unwrap();
-    assert_eq!(wire.offer(), &[0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]);
+    assert_eq!(
+        wire.offer(),
+        &[
+            0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 4, 0, 0, 64, 0, 0, 6, 0, 0,
+            64, 0
+        ]
+    );
     wire.receive(&frame(4, 0, 0, &[])).unwrap();
     wire.receive(&frame(4, 1, 0, &[])).unwrap();
     wire.start_request().unwrap();
@@ -19,7 +25,7 @@ fn ready(input: Response) -> Wire {
 }
 
 // Table size zero, indexed :status 200, static name 31 with literal value.
-const VALID: &[u8] = b"\x20\x88\x5f\x11text/event-stream";
+pub(super) const VALID: &[u8] = b"\x20\x88\x5f\x11text/event-stream";
 
 #[test]
 fn a_split_wire_head_reaches_review_only_after_complete_body() {

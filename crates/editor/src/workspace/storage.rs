@@ -161,6 +161,7 @@ pub(super) struct DiskFile {
 
 enum Access<'a> {
     Read,
+    Snapshot,
     Replace,
     Navigate(&'a dyn Fn() -> Result<(), FileError>),
 }
@@ -168,6 +169,23 @@ enum Access<'a> {
 impl DiskFile {
     pub(super) fn read(path: &Path) -> Result<Self, FileError> {
         Self::open(path, Access::Read)
+    }
+
+    // Recheck the held bytes and the final name without allocating a
+    // second file-sized buffer. The receipt provides no handle of its own.
+    pub(super) fn snapshot(
+        path: &Path,
+        recheck: impl FnOnce() -> Result<(), FileError>,
+    ) -> Result<Self, FileError> {
+        let file = Self::open(path, Access::Snapshot)?;
+        recheck()?;
+        if !matches_bytes(&file.handle, &file.bytes)? {
+            return Err(FileError::StaleSave);
+        }
+        if file.anchor(path)?.has_multiple_links() {
+            return Err(FileError::MultipleLinks);
+        }
+        Ok(file)
     }
 
     pub(super) fn for_navigation(
@@ -189,6 +207,9 @@ impl DiskFile {
         #[cfg(test)]
         super::recovery::probe::progress(0);
         let (handle, info) = Self::open_handle(path, replacing)?;
+        if matches!(access, Access::Snapshot) && Info::of(&handle)?.links != 1 {
+            return Err(FileError::MultipleLinks);
+        }
         if let Access::Navigate(check) = access {
             check()?;
         }
@@ -639,6 +660,39 @@ mod tests {
         #[cfg(unix)]
         let dir = dir.canonicalize().unwrap();
         dir
+    }
+
+    #[test]
+    fn snapshot_rechecks_the_receipt_and_rejects_links_before_delivery() {
+        let dir = fixture("disk-reference");
+        let path = dir.join("file");
+        fs::write(&path, "saved").unwrap();
+        let expired = DiskFile::snapshot(&path, || Err(FileError::StaleRecovery));
+        assert!(matches!(expired, Err(FileError::StaleRecovery)));
+        fs::hard_link(&path, dir.join("alias")).unwrap();
+        let aliased = DiskFile::snapshot(&path, || panic!("linked snapshot reached recheck"));
+        fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(aliased, Err(FileError::MultipleLinks)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn snapshot_rejects_a_same_size_rewrite_or_identical_replacement_during_recheck() {
+        let dir = fixture("disk-reference-drift");
+        let path = dir.join("file");
+        fs::write(&path, "saved").unwrap();
+        let rewritten = DiskFile::snapshot(&path, || {
+            fs::write(&path, "newer")?;
+            Ok(())
+        });
+        assert!(matches!(rewritten, Err(FileError::StaleSave)));
+        let replaced = DiskFile::snapshot(&path, || {
+            fs::rename(&path, dir.join("old"))?;
+            fs::write(&path, "newer")?;
+            Ok(())
+        });
+        fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(replaced, Err(FileError::StaleSave)));
     }
 
     #[test]

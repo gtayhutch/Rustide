@@ -2,7 +2,7 @@
 //! Replay a source jump without a display, file access or a running service.
 //! Static previews include --svg, --compact, --scrolled, --divider,
 //! --resized, --tabs, --close, --source, --conflict, --compare, --copy,
-//! --palette, --recovery, --draft-compare and --rescue.
+//! --palette, --recovery, --draft-compare, --draft-disk and --rescue.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
@@ -139,7 +139,9 @@ fn scroll_example(ui: &mut Workbench<'_>) {
 
 fn main() {
     let mode = std::env::args_os().nth(1);
-    if mode.as_deref() == Some("--draft-compare".as_ref()) {
+    let disk_preview = mode.as_deref() == Some("--draft-disk".as_ref());
+    if disk_preview || mode.as_deref() == Some("--draft-compare".as_ref()) {
+        use rustide_editor::workbench::SourceInput;
         let saved = "\
 services:
   gateway:
@@ -160,11 +162,16 @@ services:
             .replace("gateway:1.8", "gateway:1.9")
             .replace("service_started", "service_healthy")
             .replace("interval: 30s", "interval: 10s\n      timeout: 5s");
-        let page = rustide_editor::workbench::SourceInput::draft_comparison_preview(
-            "deploy/compose.yaml",
-            saved.to_owned(),
-            draft,
-        )
+        let name = "deploy/compose.yaml";
+        let page = if disk_preview {
+            let disk = saved
+                .replace("gateway:1.8", "gateway:2.0")
+                .replace("postgres:17", "postgres:18")
+                .replace("retries: 3", "retries: 5");
+            SourceInput::draft_disk_preview(name, saved.to_owned(), draft, disk)
+        } else {
+            SourceInput::draft_comparison_preview(name, saved.to_owned(), draft)
+        }
         .unwrap()
         .prepare()
         .unwrap();

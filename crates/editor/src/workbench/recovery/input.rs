@@ -111,6 +111,7 @@ impl Workbench<'_> {
                 Some(Target::File(id @ (FileControl::Previous | FileControl::Next))) => {
                     view.navigate(id == FileControl::Next, size);
                 }
+                Some(Target::File(FileControl::SwitchReference)) => view.switch_reference(),
                 _ => {}
             }
             self.refresh();
@@ -179,7 +180,7 @@ impl Center {
             return;
         }
         if matches!(key, Key::Tab | Key::BackTab) {
-            let mut order = Vec::with_capacity(7);
+            let mut order = Vec::with_capacity(8);
             if self.decision.is_some() {
                 if self.entering_path() {
                     order.push(Path);
@@ -193,6 +194,7 @@ impl Center {
                     order.push(Row(self.selected));
                     if self.can_compare() {
                         order.push(Compare);
+                        order.push(Choose(InspectDisk));
                     }
                     order.extend(row.choices.iter().copied().map(Choose));
                 }

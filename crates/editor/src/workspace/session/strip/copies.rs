@@ -129,18 +129,7 @@ impl Session {
     ) -> Result<CopyDestination, FileError> {
         self.detached(preview)?;
         self.journal.check_preview(preview)?;
-        // Never let path normalization silently change what the developer
-        // entered. No component of the stored label is used to find a file.
-        if !CopyDestination::can_display(name)
-            || name.contains(':')
-            || (!cfg!(windows) && name.contains('\\'))
-            || name
-                .split(['/', '\\'])
-                .any(|s| matches!(s, "" | "." | "..") || s.trim() != s)
-        {
-            return Err(FileError::OutsideWorkspace);
-        }
-        let relative = Path::new(name);
+        let relative = super::recovery::typed_path(name)?;
         let original = preview
             .original_path()
             .strip_prefix(self.explorer.root())

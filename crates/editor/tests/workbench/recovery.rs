@@ -184,6 +184,91 @@ fn draft_wheel_is_scoped_to_a_continuously_active_shared_viewport() {
 fn center() -> Workbench<'static> {
     Workbench::from_source(SourceInput::recovery_preview().prepare().unwrap(), 480, 320).unwrap()
 }
+
+#[test]
+fn disk_requests_require_matching_input_and_visible_approval() {
+    let mut ui = center();
+    for _ in 0..2 {
+        route(&mut ui, Input::Key(Key::Tab));
+    }
+    assert_eq!(ui.frame().focus(), Some(Recovery(Choose(InspectDisk))));
+    route(&mut ui, Input::Key(Key::Enter));
+    assert_eq!(ui.frame().focus(), Some(Recovery(Path)));
+    for c in "deploy/compose.yaml".chars() {
+        assert!(ui.capture(Input::Activate(Recovery(Confirm))).is_err());
+        route(&mut ui, Input::Text(c));
+    }
+    route(&mut ui, Input::Key(Key::Enter));
+    assert!(ui.take_tab_request().is_none());
+    let pending = ui.capture(Input::Activate(Recovery(Confirm))).unwrap();
+    ui.set_active(false);
+    ui.set_active(true);
+    assert!(matches!(ui.dispatch(pending), Err(Error::Stale)));
+    assert!(ui.take_tab_request().is_none());
+    assert_eq!(ui.frame().focus(), Some(Recovery(Row(0))));
+    route(&mut ui, Input::Activate(Recovery(Choose(InspectDisk))));
+    assert!(ui.capture(Input::Activate(Recovery(Confirm))).is_err());
+    for c in "deploy/compose.yaml".chars() {
+        route(&mut ui, Input::Text(c));
+    }
+    route(&mut ui, Input::Key(Key::BackTab));
+    assert_eq!(ui.frame().focus(), Some(Recovery(Confirm)));
+    route(&mut ui, Input::Key(Key::Enter));
+    assert_eq!(
+        ui.take_tab_request().unwrap().action(),
+        TabAction::Resolve(InspectDisk)
+    );
+    assert!(ui.take_tab_request().is_none());
+}
+
+#[test]
+fn disk_and_saved_pairs_have_separate_alignments_and_no_write_controls() {
+    let display =
+        SourceInput::draft_disk_preview("demo", "removed\nnew".into(), "new".into(), "new".into())
+            .unwrap();
+    let mut ui = Workbench::from_source(display.prepare().unwrap(), 480, 320).unwrap();
+    assert!(shown(&ui, "Identical bytes"));
+    route(&mut ui, Input::Key(Key::Tab));
+    let switch = Target::File(FileControl::SwitchReference);
+    assert_eq!(ui.frame().focus(), Some(switch));
+    route(&mut ui, Input::Key(Key::Enter));
+    assert!(shown(&ui, "removed") && shown(&ui, "1 changed row"));
+    let pending = ui
+        .capture(Input::Activate(Target::File(FileControl::Next)))
+        .unwrap();
+    let b = rect(&ui, switch);
+    route(&mut ui, Input::Press { x: b.x, y: b.y });
+    route(&mut ui, Input::Release { x: b.x, y: b.y });
+    assert_eq!(ui.frame().focus(), Some(switch));
+    assert!(shown(&ui, "Identical bytes") && !shown(&ui, "removed"));
+    assert!(matches!(ui.dispatch(pending), Err(Error::Stale)));
+    for target in [
+        Target::Save,
+        Target::File(FileControl::SaveCopy),
+        Recovery(Choose(Restore)),
+        Recovery(Choose(Rescue)),
+        Recovery(Confirm),
+    ] {
+        assert_eq!(
+            ui.capture(Input::Activate(target)).err(),
+            Some(Error::Hidden)
+        );
+    }
+    route(&mut ui, Input::Key(Key::SaveCopy));
+    route(&mut ui, Input::Key(Key::Escape));
+    assert_eq!(ui.frame().focus(), Some(Recovery(Row(0))));
+    assert!(ui.take_tab_request().is_none());
+    assert!(matches!(
+        SourceInput::draft_disk_preview(
+            "demo",
+            String::new(),
+            String::new(),
+            "x".repeat(16 * 1024 * 1024 + 1)
+        ),
+        Err(Error::SourceLimit)
+    ));
+}
+
 #[test]
 fn recovery_confirmation_is_cancel_first_and_ignores_a_second_click_or_orphan_release() {
     let mut ui = center();

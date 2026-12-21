@@ -14,6 +14,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileControl {
     Compare,
+    SwitchReference,
     SaveCopy,
     Back,
     Previous,
@@ -64,8 +65,25 @@ pub(super) enum FileView {
 }
 
 enum Origin {
-    File { tab: usize, status: &'static str },
-    Draft { slot: usize, damaged: bool },
+    File {
+        tab: usize,
+        status: &'static str,
+    },
+    Draft {
+        slot: usize,
+        damaged: bool,
+        alternate: Option<Box<Alternate>>,
+    },
+}
+
+// The right-hand draft stays fixed. Prepare the other two indexes and
+// both alignments once, so swapping references never touches storage or
+// recomputes a diff on the display thread.
+struct Alternate {
+    first: Index,
+    rows: Option<Alignment>,
+    disk_title: &'static str,
+    showing_disk: bool,
 }
 
 pub(in crate::workbench) struct Comparison {
@@ -157,37 +175,91 @@ impl Comparison {
         damaged: bool,
         saved: Contents,
         draft: Contents,
+        disk: Option<(String, bool)>,
     ) -> Result<Self, Error> {
         if saved.text().len() > MAX_BYTES || draft.text().len() > MAX_BYTES {
             return Err(Error::SourceLimit);
         }
+        let draft = Index::from_contents(draft);
+        let saved = Index::from_contents(saved);
+        let (first, alternate) = if let Some((text, replaced)) = disk {
+            if text.len() > MAX_BYTES {
+                return Err(Error::SourceLimit);
+            }
+            let disk_title = if replaced {
+                "Disk snapshot · Replaced"
+            } else if text == saved.text() {
+                "Disk snapshot · Saved"
+            } else {
+                "Disk snapshot · Changed"
+            };
+            let rows = Some(Alignment::new(saved.text(), draft.text()));
+            (
+                Index::build(Arc::new(text)),
+                Some(Box::new(Alternate {
+                    first: saved,
+                    rows,
+                    disk_title,
+                    showing_disk: true,
+                })),
+            )
+        } else {
+            (saved, None)
+        };
         Ok(Self::new(
-            Origin::Draft { slot, damaged },
+            Origin::Draft {
+                slot,
+                damaged,
+                alternate,
+            },
             path,
-            Index::from_contents(saved),
-            Some(Index::from_contents(draft)),
+            first,
+            Some(draft),
         ))
+    }
+
+    pub(in crate::workbench) fn switch_reference(&mut self) {
+        let Origin::Draft {
+            alternate: Some(other),
+            ..
+        } = &mut self.origin
+        else {
+            return;
+        };
+        std::mem::swap(&mut self.first, &mut other.first);
+        std::mem::swap(&mut self.rows, &mut other.rows);
+        other.showing_disk = !other.showing_disk;
+        self.focus = SwitchReference;
+        self.reveal_first_change();
     }
 
     fn new(origin: Origin, path: String, first: Index, second: Option<Index>) -> Self {
         let rows = second
             .as_ref()
             .map(|d| Alignment::new(first.text(), d.text()));
-        let current = rows
-            .as_ref()
-            .and_then(|r| r.next(usize::MAX, true))
-            .unwrap_or(0);
-        Self {
+        let mut view = Self {
             origin,
             path,
             first,
             second,
             rows,
-            current,
+            current: 0,
             focus: Back,
-            top: current.saturating_sub(4),
+            top: 0,
             left: 0,
-        }
+        };
+        view.reveal_first_change();
+        view
+    }
+
+    fn reveal_first_change(&mut self) {
+        self.current = self
+            .rows
+            .as_ref()
+            .and_then(|r| r.next(usize::MAX, true))
+            .unwrap_or(0);
+        self.top = self.current.saturating_sub(4);
+        self.left = 0;
     }
 }
 
@@ -266,19 +338,26 @@ impl Comparison {
     }
 
     pub(in crate::workbench) fn key(&mut self, key: Key, size: (u32, u32)) -> Option<FileControl> {
-        let file = matches!(self.origin, Origin::File { .. });
+        let action = match self.origin {
+            Origin::File { .. } => Some(SaveCopy),
+            Origin::Draft {
+                alternate: Some(_), ..
+            } => Some(SwitchReference),
+            _ => None,
+        };
         match key {
             Key::Escape => Some(Back),
             Key::Enter => Some(self.focus),
-            Key::SaveCopy if file => Some(SaveCopy),
+            Key::SaveCopy if action == Some(SaveCopy) => action,
+            Key::Compare if action == Some(SwitchReference) => action,
             Key::NextChange => Some(Next),
             Key::PreviousChange => Some(Previous),
             Key::Tab | Key::BackTab => {
-                let order: &[_] = match (file, self.changes()) {
-                    (true, true) => &[Back, Previous, Next, SaveCopy],
-                    (true, false) => &[Back, SaveCopy],
-                    (false, true) => &[Back, Previous, Next],
-                    (false, false) => &[Back],
+                let order: &[_] = match (action, self.changes()) {
+                    (Some(last), true) => &[Back, Previous, Next, last],
+                    (Some(last), false) => &[Back, last],
+                    (None, true) => &[Back, Previous, Next],
+                    (None, false) => &[Back],
                 };
                 let n = order.len();
                 let at = order.iter().position(|id| *id == self.focus).unwrap_or(0);

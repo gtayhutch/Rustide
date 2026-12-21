@@ -136,7 +136,17 @@ impl Comparison {
         button(f, Rect::new(12, 10, 75, 38), Back, "‹ Back");
         let many = self.changes();
         let draft = matches!(self.origin, Origin::Draft { .. });
-        let right = if draft { w - 13 } else { w - 141 };
+        let right = if matches!(
+            self.origin,
+            Origin::Draft {
+                alternate: None,
+                ..
+            }
+        ) {
+            w - 13
+        } else {
+            w - 141
+        };
         let path_x = if draft && w >= 740 {
             f.label(
                 Rect::new(101, 9, 99, 40),
@@ -174,13 +184,29 @@ impl Comparison {
                     [added, removed],
                 )
             }
-            Origin::Draft { slot, .. } => (
-                [
-                    "Saved baseline".into(),
-                    format!("Unsaved draft   ·   Slot {}", slot + 1),
-                ],
-                [removed, added],
-            ),
+            Origin::Draft {
+                slot,
+                ref alternate,
+                ..
+            } => {
+                let mut title = "Saved baseline";
+                if let Some(other) = alternate {
+                    let action = if other.showing_disk {
+                        title = other.disk_title;
+                        "Show saved"
+                    } else {
+                        "Show disk"
+                    };
+                    button(f, Rect::new(w - 135, 10, 122, 38), SwitchReference, action);
+                }
+                (
+                    [
+                        title.into(),
+                        format!("Unsaved draft   ·   Slot {}", slot + 1),
+                    ],
+                    [removed, added],
+                )
+            }
         };
         for ((x, title), (bg, ink)) in [0, mid].into_iter().zip(titles).zip(colors) {
             f.fill(

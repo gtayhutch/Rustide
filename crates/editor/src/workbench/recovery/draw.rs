@@ -213,6 +213,10 @@ impl Center {
         f.fill(Rect::new(0, 0, w, h), 0, INK);
         f.fill(Rect::new(x, y, width, 300), 12, PAPER);
         let (title, effect) = match decision {
+            InspectDisk => (
+                "Compare with disk",
+                "Type the matching workspace-relative path.",
+            ),
             Rescue => ("Rescue draft", "Enter a new workspace-relative file name."),
             Restore => (
                 "Restore draft?",
@@ -337,10 +341,10 @@ impl Center {
             Rect::new(left, y + 248, span, 36),
             Font::Caption,
             if self.path_error.is_some() { RUST } else { DIM },
-            self.path_error.unwrap_or(if decision == Rescue {
-                "Use an existing folder. Review the name before creating."
-            } else {
-                entry.note
+            self.path_error.unwrap_or(match decision {
+                InspectDisk => "Read one snapshot. No file or draft will change.",
+                Rescue => "Use an existing folder. Review the name before creating.",
+                _ => entry.note,
             }),
         );
     }
@@ -358,13 +362,21 @@ impl Entry {
         let category_width = if self.can_compare() {
             button(
                 f,
-                Rect::new(x + span - 102, y - 6, 102, 30),
+                Rect::new(x + span - 200, y - 6, 90, 30),
                 Compare,
                 "Compare",
                 MINT,
                 GREEN,
             );
-            span - 110
+            button(
+                f,
+                Rect::new(x + span - 104, y - 6, 104, 30),
+                Choose(InspectDisk),
+                "Read disk…",
+                MINT,
+                GREEN,
+            );
+            span - 208
         } else {
             span
         };
@@ -372,7 +384,11 @@ impl Entry {
             Rect::new(x, y, category_width, 20),
             Font::Caption,
             color,
-            self.category.to_uppercase(),
+            if category_width < 100 {
+                "DRAFT".to_owned()
+            } else {
+                self.category.to_uppercase()
+            },
         );
         f.label(
             Rect::new(x, y + 23, span, 32),

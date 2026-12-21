@@ -7,7 +7,23 @@ use crate::workbench::{
     RecoveryDecision::*,
     recovery::{Center, Entry, Receipt},
 };
-use crate::workspace::{InterruptedPhase, RECOVERY_SLOTS};
+use crate::workspace::{InterruptedPhase, RECOVERY_SLOTS, Recovery, storage::DiskFile};
+use std::path::Path;
+
+// Never let path normalization silently change what the developer entered.
+// No component of a stored label is used to find a file.
+pub(super) fn typed_path(name: &str) -> Result<&Path, FileError> {
+    if !CopyDestination::can_display(name)
+        || name.contains(':')
+        || (!cfg!(windows) && name.contains('\\'))
+        || name
+            .split(['/', '\\'])
+            .any(|s| matches!(s, "" | "." | "..") || s.trim() != s)
+    {
+        return Err(FileError::OutsideWorkspace);
+    }
+    Ok(Path::new(name))
+}
 
 impl Session {
     /// Capture private recovery items even when there is no open tab.
@@ -142,6 +158,23 @@ impl Session {
             (Err(_), TabAction::Resolve(Rescue)) => {
                 "Could not create file. Check the folder and retry."
             }
+            (Err(FileError::UnsupportedText), TabAction::Resolve(InspectDisk)) => {
+                "Unsupported disk text. Use Compare for the saved baseline."
+            }
+            (Err(FileError::TooLarge), TabAction::Resolve(InspectDisk)) => {
+                "Disk file exceeds 16 MiB. Compare remains available."
+            }
+            (Err(FileError::StaleSave), TabAction::Resolve(InspectDisk)) => {
+                "File changed during the read. Select Read disk again."
+            }
+            (Err(FileError::Io(e)), TabAction::Resolve(InspectDisk))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                "File missing. Use Compare for the saved baseline."
+            }
+            (Err(_), TabAction::Resolve(InspectDisk)) => {
+                "Cannot verify the disk file. Compare remains available."
+            }
             (Err(FileError::AlreadyOpen), _) => "Close the open file before restoring.",
             (Err(FileError::SessionFull), _) => "Close a tab before restoring.",
             (Err(_), TabAction::Resolve(Restore)) => {
@@ -152,7 +185,26 @@ impl Session {
             (Err(_), _) => "Check private storage before retrying.",
         };
         let keep = match (&result, request.action, page.as_deref_mut()) {
-            (Ok(()), TabAction::CompareDraft | TabAction::PrepareRescue, Some(_)) => true,
+            (
+                Ok(()),
+                TabAction::CompareDraft
+                | TabAction::PrepareRescue
+                | TabAction::Resolve(InspectDisk),
+                Some(_),
+            ) => true,
+            (
+                Err(
+                    FileError::StaleRecovery
+                    | FileError::InvalidJournal
+                    | FileError::InvalidRecoveryHome,
+                ),
+                TabAction::Resolve(InspectDisk),
+                _,
+            ) => false,
+            (Err(_), TabAction::Resolve(InspectDisk), Some(center)) => {
+                center.finish_draft(status);
+                true
+            }
             (
                 Err(
                     FileError::AlreadyOpen
@@ -207,12 +259,19 @@ impl Session {
         }
         let item = resolution.ok_or(FileError::StaleRecovery)?;
         let receipt = item.receipt().ok_or(FileError::StaleRecovery)?;
-        if action == TabAction::CompareDraft
-            && let Receipt::Draft(preview) = receipt
+        if matches!(
+            action,
+            TabAction::CompareDraft | TabAction::Resolve(InspectDisk)
+        ) && let Receipt::Draft(preview) = receipt
         {
             self.detached(preview)?;
             self.journal.check_preview(preview)?;
-            item.compare(preview.clone());
+            let disk = if action == TabAction::Resolve(InspectDisk) {
+                Some(self.draft_disk(preview, &item.typed)?)
+            } else {
+                None
+            };
+            item.compare(preview.clone(), disk);
             return Ok(());
         }
         if action == TabAction::PrepareRescue
@@ -244,6 +303,23 @@ impl Session {
                 .map_err(history_error),
             _ => Err(FileError::StaleRecovery),
         }
+    }
+
+    // Compare a separately selected workspace file. This path never
+    // attaches a document or treats a replacement as a restore candidate.
+    fn draft_disk(&mut self, preview: &Recovery, name: &str) -> Result<(String, bool), FileError> {
+        let relative = typed_path(name)?;
+        let path = self.explorer.resolve(relative, false)?;
+        if path.as_os_str() != preview.original_path().as_os_str() {
+            return Err(FileError::RecoveryMismatch);
+        }
+        let disk = DiskFile::snapshot(&path, || {
+            self.journal.check_preview(preview)?;
+            self.explorer.validate_path(&path)
+        })?;
+        let text = String::from_utf8(disk.bytes).map_err(|_| FileError::UnsupportedText)?;
+        crate::workspace::validate(&text)?;
+        Ok((text, !preview.identifies(disk.id)))
     }
 }
 

@@ -2,6 +2,8 @@
 //! No socket, credentials or transport dependency.
 #[path = "h2/driver.rs"]
 mod driver;
+#[path = "h2/flow.rs"]
+mod flow;
 #[path = "h2/headers.rs"]
 mod headers;
 #[path = "h2/isolation.rs"]

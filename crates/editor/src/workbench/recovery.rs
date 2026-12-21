@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryDecision {
+    /// Read a separately selected disk snapshot for this draft.
+    InspectDisk,
     Restore,
     Rescue,
     Acknowledge,
@@ -24,6 +26,7 @@ pub enum RecoveryDecision {
 impl RecoveryDecision {
     fn label(self) -> &'static str {
         match self {
+            InspectDisk => "Read disk",
             Restore => "Restore",
             Rescue => "Rescue…",
             Acknowledge => "Acknowledge",
@@ -196,12 +199,18 @@ impl Entry {
     }
 }
 
+struct PendingComparison {
+    saved: Contents,
+    draft: Contents,
+    disk: Option<(String, bool)>,
+}
+
 pub(crate) struct Center {
     rows: Vec<Entry>,
     selected: usize,
     top: usize,
     focus: RecoveryControl,
-    pending: Option<(Contents, Contents)>,
+    pending: Option<PendingComparison>,
     comparison: Option<Box<Comparison>>,
     pub(super) wheel_units: i32,
     status: &'static str,
@@ -241,12 +250,21 @@ impl Center {
     }
 
     #[cfg(feature = "local-files")]
-    pub fn compare(&mut self, preview: Arc<crate::workspace::Recovery>) {
-        self.pending = Some((Contents::Saved(preview.clone()), Contents::Draft(preview)));
+    pub fn compare(
+        &mut self,
+        preview: Arc<crate::workspace::Recovery>,
+        disk: Option<(String, bool)>,
+    ) {
+        self.finish_draft("");
+        self.pending = Some(PendingComparison {
+            saved: Contents::Saved(preview.clone()),
+            draft: Contents::Draft(preview),
+            disk,
+        });
     }
 
     pub(super) fn prepare_comparison(&mut self) -> Result<(), Error> {
-        if let Some((saved, draft)) = self.pending.take() {
+        if let Some(pending) = self.pending.take() {
             let entry = self
                 .rows
                 .get(self.selected)
@@ -257,8 +275,9 @@ impl Center {
                 entry.name.clone(),
                 excerpt.slot,
                 entry.damaged,
-                saved,
-                draft,
+                pending.saved,
+                pending.draft,
+                pending.disk,
             )?));
         }
         Ok(())
@@ -273,7 +292,11 @@ impl Center {
 
     fn action(&self) -> Option<RecoveryControl> {
         match self.decision? {
-            Restore if self.invalid || self.typed != self.rows[self.selected].name => None,
+            Restore | InspectDisk
+                if self.invalid || self.typed != self.rows[self.selected].name =>
+            {
+                None
+            }
             Rescue if self.destination.is_none() => {
                 (!self.invalid && !self.typed.is_empty()).then_some(ReviewPath)
             }
@@ -282,7 +305,7 @@ impl Center {
     }
 
     fn entering_path(&self) -> bool {
-        matches!(self.decision, Some(Restore | Rescue)) && self.destination.is_none()
+        matches!(self.decision, Some(Restore | Rescue | InspectDisk)) && self.destination.is_none()
     }
 
     pub(crate) fn review_destination(&mut self, destination: CopyDestination) {
@@ -312,19 +335,42 @@ impl SourceInput {
         saved: String,
         draft: String,
     ) -> Result<Self, Error> {
+        Self::draft_preview(name, saved, draft, None)
+    }
+
+    /// Synthetic disk snapshot with no file access or recovery authority.
+    pub fn draft_disk_preview(
+        name: &str,
+        saved: String,
+        draft: String,
+        disk: String,
+    ) -> Result<Self, Error> {
+        Self::draft_preview(name, saved, draft, Some((disk, false)))
+    }
+
+    fn draft_preview(
+        name: &str,
+        saved: String,
+        draft: String,
+        disk: Option<(String, bool)>,
+    ) -> Result<Self, Error> {
         if !CopyDestination::can_display(name) {
             return Err(Error::InvalidDestination);
         }
-        if saved.len() > MAX_BYTES || draft.len() > MAX_BYTES {
+        if saved.len() > MAX_BYTES
+            || draft.len() > MAX_BYTES
+            || disk.as_ref().is_some_and(|(s, _)| s.len() > MAX_BYTES)
+        {
             return Err(Error::SourceLimit);
         }
         let mut input = Self::preview(name, crate::Document::new("").snapshot(), 0..0, false);
         let row = Entry::draft(0, Some(name), &saved, &draft, false);
         let mut center = Center::new(vec![row], "");
-        center.pending = Some((
-            Contents::Text(Arc::new(saved)),
-            Contents::Text(Arc::new(draft)),
-        ));
+        center.pending = Some(PendingComparison {
+            saved: Contents::Text(Arc::new(saved)),
+            draft: Contents::Text(Arc::new(draft)),
+            disk,
+        });
         input.center = Some(center);
         Ok(input)
     }
