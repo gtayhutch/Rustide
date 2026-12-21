@@ -3,13 +3,15 @@
 //! Recreate the workbench when the source or session binding changes.
 //! This module never opens a file, runs a command or applies an edit.
 
+mod divider;
 mod frame;
 mod layout;
 mod pane;
 mod surface;
+pub use divider::Divider;
 pub use frame::{Font, Frame, Item, Label, Rect, Tile};
 pub use pane::{Pane, PaneLayout};
-pub use surface::{PaintAttempt, PaintResult};
+pub use surface::{PaintAttempt, PaintResult, PaintWatch};
 
 use crate::compose::{Analysis, Evidence};
 #[cfg(feature = "local-files")]
@@ -25,6 +27,7 @@ pub enum Error {
     Hidden,
     Inactive,
     Unpresented,
+    Dragging,
 }
 
 impl std::fmt::Display for Error {
@@ -37,6 +40,7 @@ impl std::fmt::Display for Error {
             Self::Hidden => "This item is outside the visible page.",
             Self::Inactive => "The workbench cannot accept input while inactive.",
             Self::Unpresented => "Wait for a complete repaint of the current view.",
+            Self::Dragging => "Finish or cancel the divider drag first.",
         })
     }
 }
@@ -59,6 +63,12 @@ pub enum Key {
     Down,
     PageUp,
     PageDown,
+    /// Shift+Left in the explorer.
+    ResizeLeft,
+    /// Shift+Right in the explorer.
+    ResizeRight,
+    /// Shift+Home in the explorer.
+    ResetDivider,
     Home,
     End,
     Enter,
@@ -72,6 +82,11 @@ pub enum Input {
     Press {
         x: u32,
         y: u32,
+    },
+    /// Signed horizontal position during pointer capture. Outside a
+    /// divider drag, movement alone does not disturb a pressed control.
+    Move {
+        x: i32,
     },
     Release {
         x: u32,
@@ -121,6 +136,9 @@ pub struct Workbench<'a> {
     // None is the service list, 0 the declaration, 1.. the outgoing links.
     detail: Option<usize>,
     pressed: Option<Target>,
+    preferred: Option<u32>,
+    drag: Option<divider::Drag>,
+    in_flight: Option<Arc<()>>,
     active: bool,
     suspended: bool,
     frame: Frame,
@@ -143,6 +161,9 @@ impl<'a> Workbench<'a> {
             links: Vec::new(),
             detail: None,
             pressed: None,
+            preferred: None,
+            drag: None,
+            in_flight: None,
             active: true,
             suspended: false,
             frame: Frame::new(width, height)?,
@@ -182,14 +203,36 @@ impl<'a> Workbench<'a> {
     }
 
     pub fn capture(&self, input: Input) -> Result<Pending, Error> {
+        if let Some(drag) = &self.drag {
+            if !Self::drag_input(input) {
+                return Err(Error::Dragging);
+            }
+            return Ok(Pending {
+                epoch: drag.epoch.clone(),
+                input,
+            });
+        }
         self.frame.capture(input)
+    }
+
+    fn drag_input(input: Input) -> bool {
+        matches!(
+            input,
+            Input::Move { .. }
+                | Input::Release { .. }
+                | Input::Cancel
+                | Input::Key(Key::Escape)
+                | Input::Press { .. }
+                | Input::Scroll { .. }
+        )
     }
 
     /// Minimize or failed layout suspends input immediately. The previous
     /// dimensions remain available until a valid resize resumes presentation.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
         self.pressed = None;
-        let result = self.frame.resize(width, height);
+        self.cancel_drag();
+        let result = self.frame.resize(width, height, self.preferred);
         self.suspended = result.is_err();
         if !self.suspended {
             self.show_focus();
@@ -200,6 +243,7 @@ impl<'a> Workbench<'a> {
 
     /// Call on focus transitions even when the visible selection is unchanged.
     pub fn set_active(&mut self, active: bool) {
+        self.cancel_drag();
         self.active = active;
         self.pressed = None;
         self.refresh();
@@ -247,17 +291,30 @@ impl<'a> Workbench<'a> {
         layout::draw(self);
     }
 
-    /// Dispatch in arrival order. Press only arms capture, allowing an
-    /// already queued release on the same frame. A second press cancels it.
-    /// Redraw, capture loss and blur retire the old frame's pending actions.
+    /// Dispatch in arrival order. A row press keeps the current frame.
+    /// A divider press takes exclusive capture with its own lifetime.
+    /// Only that gesture can span redraws. A second press cancels it.
     pub fn dispatch(&mut self, pending: Pending) -> Result<Option<Reveal>, Error> {
+        if let Some(drag) = &self.drag {
+            if !Self::drag_input(pending.input) || !Arc::ptr_eq(&drag.epoch, &pending.epoch) {
+                return Err(Error::Stale);
+            }
+            self.drag_event(pending.input);
+            return Ok(None);
+        }
         if !Arc::ptr_eq(&self.frame.epoch, &pending.epoch) {
             return Err(Error::Stale);
         }
         let held = self.pressed.take();
         let reveal = match pending.input {
+            Input::Move { .. } => {
+                self.pressed = held;
+                return Ok(None);
+            }
             Input::Cancel => None,
             Input::Scroll { x, y, rows } => {
+                // The wider grab band is for presses. Preserve both panes'
+                // wheel regions right up to the separator itself.
                 if let Some(pane) = self
                     .frame
                     .panes
@@ -269,6 +326,10 @@ impl<'a> Workbench<'a> {
                 None
             }
             Input::Press { x, y } => {
+                if held.is_none() && self.frame.hit_divider(x, y) {
+                    self.start_drag(x);
+                    return Ok(None);
+                }
                 if held.is_none()
                     && let Some(id) = self.frame.hit(x, y)
                 {
@@ -281,11 +342,7 @@ impl<'a> Workbench<'a> {
                 .filter(|&id| self.frame.hit(x, y) == Some(id))
                 .and_then(|id| self.activate(id)),
             Input::Activate(id) => self.activate(id),
-            Input::Key(key) => {
-                let result = self.key(key);
-                self.show_focus();
-                result
-            }
+            Input::Key(key) => self.key(key),
         };
         self.refresh();
         Ok(reveal)
@@ -316,7 +373,11 @@ impl<'a> Workbench<'a> {
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
         match key {
-            Enter if self.frame.focus().is_none() => return None,
+            ResizeLeft | ResizeRight | ResetDivider => {
+                self.resize_key(key);
+                return None;
+            }
+            Enter if self.frame.focus().is_none() => (),
             Enter => {
                 return self.activate(if self.detail.is_none() {
                     Target::Declaration
@@ -364,6 +425,7 @@ impl<'a> Workbench<'a> {
                 }
             }
         }
+        self.show_focus();
         None
     }
 }

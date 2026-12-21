@@ -8,11 +8,32 @@ pub(super) enum Display {
     Offline,
     AwaitingPaint,
     Presented,
+    Failed,
+}
+
+impl Display {
+    pub(super) fn ready(&self) -> bool {
+        matches!(self, Self::Offline | Self::Presented)
+    }
 }
 
 /// One attempt on one view. Dropping the receipt leaves input paused.
 #[must_use]
-pub struct PaintAttempt(Arc<()>);
+pub struct PaintAttempt {
+    id: Arc<()>,
+    size: (u32, u32),
+}
+
+/// Cancellation authority for exactly one paint. Cannot confirm a transfer.
+#[must_use]
+pub struct PaintWatch(Arc<()>);
+
+impl PaintAttempt {
+    /// Retain with the host deadline before sending the receipt to the painter.
+    pub fn watch(&self) -> PaintWatch {
+        PaintWatch(self.id.clone())
+    }
+}
 
 /// Report only the completed client repaint including all labels. A queued
 /// redraw, offscreen print or retained buffer is not a completion.
@@ -29,19 +50,72 @@ impl Workbench<'_> {
     /// uncertain paint order, failed input delivery or an unexpected repaint.
     pub fn invalidate_surface(&mut self) {
         self.pressed = None;
-        self.frame.epoch = Arc::new(());
+        self.cancel_drag();
         self.frame.display = Display::AwaitingPaint;
+        self.refresh();
     }
 
-    /// Start a full repaint. Every retry invalidates previous receipts and
-    /// pending actions, even if the pixels and dimensions are unchanged.
+    /// Pump one outstanding transfer and one latest layout. Further changes
+    /// replace that layout in place. Nothing queues another buffer. Failed
+    /// transfers require explicit recovery, never automatic retries.
+    pub fn take_repaint(&mut self, pixels: &mut [u32]) -> Result<Option<PaintAttempt>, Error> {
+        if self.in_flight.is_some()
+            || self.suspended
+            || self.frame.display != Display::AwaitingPaint
+        {
+            return Ok(None);
+        }
+        self.begin_paint(pixels).map(Some)
+    }
+
+    fn paint_failed(&mut self) {
+        self.frame.display = Display::Failed;
+        if self.is_dragging() {
+            self.cancel_drag();
+            self.refresh();
+        }
+    }
+
+    /// Expire only this transfer. Do not retry until the host has established
+    /// that no older transfer can affect the client. Timers cannot enable input.
+    pub fn expire_paint(&mut self, watch: PaintWatch) -> Result<(), Error> {
+        self.retire_paint(&watch.0)?;
+        self.paint_failed();
+        Ok(())
+    }
+
+    fn retire_paint(&mut self, id: &Arc<()>) -> Result<(), Error> {
+        if !self
+            .in_flight
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, id))
+        {
+            return Err(Error::Stale);
+        }
+        self.in_flight = None;
+        Ok(())
+    }
+
+    /// Explicitly start or retry after the host has drained any previous
+    /// transfer. Only a captured divider gesture may span redraws. Prefer
+    /// take_repaint for the normal loop, including delayed completions.
     pub fn begin_paint(&mut self, pixels: &mut [u32]) -> Result<PaintAttempt, Error> {
-        self.invalidate_surface();
+        self.pressed = None;
+        self.in_flight = None;
+        self.frame.epoch = Arc::new(());
+        self.frame.display = Display::AwaitingPaint;
         if self.suspended {
             return Err(Error::Inactive);
         }
-        self.frame.paint(pixels)?;
-        Ok(PaintAttempt(self.frame.epoch.clone()))
+        if let Err(e) = self.frame.paint(pixels) {
+            self.paint_failed();
+            return Err(e);
+        }
+        self.in_flight = Some(self.frame.epoch.clone());
+        Ok(PaintAttempt {
+            id: self.frame.epoch.clone(),
+            size: self.frame.size(),
+        })
     }
 
     /// Requires a trusted host that can observe a completed transfer and
@@ -51,15 +125,17 @@ impl Workbench<'_> {
         attempt: PaintAttempt,
         result: PaintResult,
     ) -> Result<(), Error> {
-        if !Arc::ptr_eq(&self.frame.epoch, &attempt.0) {
+        self.retire_paint(&attempt.id)?;
+        if !matches!(result,PaintResult::FullClient{width,height} if (width,height)==attempt.size) {
+            self.paint_failed();
+            return Err(Error::Unpresented);
+        }
+        // The completed layout could have been superseded during the paint.
+        // Release its slot without authorizing actions on the new layout.
+        if !Arc::ptr_eq(&self.frame.epoch, &attempt.id) {
             return Err(Error::Stale);
         }
-        match result {
-            PaintResult::FullClient { width, height } if (width, height) == self.frame.size() => {
-                self.frame.display = Display::Presented;
-                Ok(())
-            }
-            _ => Err(Error::Unpresented),
-        }
+        self.frame.display = Display::Presented;
+        Ok(())
     }
 }

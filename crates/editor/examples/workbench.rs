@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Replay a source jump without a display, file access or a running service.
-//! Pass --svg, --compact or --scrolled to print a synthetic static preview.
+//! Pass --svg, --compact, --scrolled, --divider or --resized for a static preview.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
@@ -137,7 +137,9 @@ fn scroll_example(ui: &mut Workbench<'_>) {
 
 fn main() {
     let mode = std::env::args_os().nth(1);
-    let scrolled = mode.as_deref() == Some("--scrolled".as_ref());
+    let dragging = mode.as_deref() == Some("--divider".as_ref());
+    let resized = mode.as_deref() == Some("--resized".as_ref());
+    let scrolled = dragging || resized || mode.as_deref() == Some("--scrolled".as_ref());
     let (w, h) = if scrolled {
         (1040, 610)
     } else if mode.as_deref() == Some("--compact".as_ref()) {
@@ -151,6 +153,27 @@ fn main() {
     let mut ui = Workbench::new(&facts, w, h).unwrap();
     if scrolled {
         scroll_example(&mut ui);
+        if dragging || resized {
+            let x = ui.frame().divider().position;
+            for input in [Input::Press { x, y: 310 }, Input::Move { x: 420 }] {
+                let event = ui.capture(input).unwrap();
+                assert!(ui.dispatch(event).unwrap().is_none());
+            }
+            if resized {
+                for input in [
+                    Input::Release { x: 420, y: 310 },
+                    Input::Key(Key::ResizeLeft),
+                ] {
+                    let event = ui.capture(input).unwrap();
+                    assert!(ui.dispatch(event).unwrap().is_none());
+                }
+            }
+            assert_eq!(
+                ui.frame().divider().position,
+                if dragging { 420 } else { 404 }
+            );
+            assert_eq!(ui.frame().focus(), Some(Target::Dependency(6)));
+        }
     } else {
         for key in [Key::Tab, Key::Down] {
             let event = ui.capture(Input::Key(key)).unwrap();

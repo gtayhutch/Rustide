@@ -1,4 +1,6 @@
-use super::{Arc, Error, Input, Pane, PaneLayout, Pending, Target, layout, surface::Display};
+use super::{
+    Arc, Divider, Error, Input, Pane, PaneLayout, Pending, Target, layout, surface::Display,
+};
 
 /// Half-open physical pixel rectangle. Host label drawing clips to this box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +74,7 @@ pub struct Frame {
     pub(super) height: u32,
     pub(super) focus: Option<Target>,
     pub(super) panes: [PaneLayout; 2],
+    pub(super) divider: Divider,
     pub(super) items: Vec<Item>,
     tiles: Vec<Tile>,
     labels: Vec<Label>,
@@ -80,13 +83,15 @@ pub struct Frame {
 impl Frame {
     pub(super) fn new(width: u32, height: u32) -> Result<Self, Error> {
         Self::validate_size(width, height)?;
+        let divider = Divider::new(width, height, None);
         Ok(Self {
             epoch: Arc::new(()),
             display: Display::Offline,
             width,
             height,
             focus: None,
-            panes: layout::panes(width, height),
+            panes: layout::panes(width, height, divider.position),
+            divider,
             items: Vec::new(),
             tiles: Vec::new(),
             labels: Vec::new(),
@@ -103,16 +108,26 @@ impl Frame {
         Ok(())
     }
 
-    pub(super) fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+    pub(super) fn resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        preferred: Option<u32>,
+    ) -> Result<(), Error> {
         Self::validate_size(width, height)?;
-        let mut panes = layout::panes(width, height);
+        self.width = width;
+        self.height = height;
+        self.relayout(preferred);
+        Ok(())
+    }
+
+    pub(super) fn relayout(&mut self, preferred: Option<u32>) {
+        self.divider = Divider::new(self.width, self.height, preferred);
+        let mut panes = layout::panes(self.width, self.height, self.divider.position);
         for (next, old) in panes.iter_mut().zip(self.panes) {
             next.fit(old.total(), old.visible().start);
         }
         self.panes = panes;
-        self.width = width;
-        self.height = height;
-        Ok(())
     }
 
     pub(super) fn reset(&mut self, focus: Option<Target>) {
@@ -162,7 +177,7 @@ impl Frame {
 
     pub fn hit(&self, x: u32, y: u32) -> Option<Target> {
         self.focus?;
-        if self.display == Display::AwaitingPaint {
+        if !self.display.ready() {
             return None;
         }
         self.items
@@ -176,7 +191,7 @@ impl Frame {
         if self.focus.is_none() {
             return Err(Error::Inactive);
         }
-        if self.display == Display::AwaitingPaint {
+        if !self.display.ready() {
             return Err(Error::Unpresented);
         }
         if let Input::Activate(id) = input

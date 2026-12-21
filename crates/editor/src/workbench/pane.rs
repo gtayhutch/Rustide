@@ -112,7 +112,7 @@ impl PaneLayout {
         let offset =
             (span - height) as u64 * self.first as u64 / (self.total - self.capacity) as u64;
         Some(Rect::new(
-            self.bounds.x + self.bounds.width - 7,
+            self.bounds.x + self.bounds.width - 9,
             self.top + offset as u32,
             4,
             height,

@@ -51,6 +51,11 @@ impl Helper {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
+        Ok(Self::watch(child))
+    }
+
+    /// Install the cleanup guard before waiting for any fixture protocol.
+    pub(super) fn watch(child: Child) -> Self {
         let (send, first) = sync_channel(1);
         let mut helper = Self {
             child,
@@ -65,7 +70,7 @@ impl Helper {
             // A duplicate or any other trailing output is a protocol failure.
             matches!(pipe.read(&mut byte), Ok(0))
         }));
-        Ok(helper)
+        helper
     }
 
     pub(super) fn ready(&self) -> bool {

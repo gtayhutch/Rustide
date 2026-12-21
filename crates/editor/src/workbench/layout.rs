@@ -11,15 +11,14 @@ const TEAL: u32 = 0x09675f;
 const FOCUS: u32 = 0xc3491f;
 const WIRE: u32 = 0x72938f;
 
-const WIDE: u32 = 840;
+const WIDE_CANVAS: u32 = 630;
 
-pub(super) fn panes(w: u32, h: u32) -> [PaneLayout; 2] {
-    let split = (w / 4).clamp(182, 292);
+pub(super) fn panes(w: u32, h: u32, split: u32) -> [PaneLayout; 2] {
     let services = Rect::new(0, 56, split, h - 92);
     let details = Rect::new(split + 1, 56, w - split - 1, h - 92);
     [
         PaneLayout::new(services, 110, 40, 6),
-        if w >= WIDE {
+        if w - split >= WIDE_CANVAS {
             PaneLayout::new(details, 112, 76, 20)
         } else {
             PaneLayout::new(details, 190, 62, 12)
@@ -55,7 +54,7 @@ fn heading(f: &mut Frame, x: u32, width: u32, title: &str, count: String) {
     );
 }
 
-fn chrome(f: &mut Frame, split: u32) {
+fn chrome(f: &mut Frame, split: u32, dragging: bool) {
     let (w, h) = f.size();
     f.fill(Rect::new(0, 0, w, h), 0, 0xeff3f0);
     f.fill(Rect::new(0, 0, w, 56), 0, INK);
@@ -78,12 +77,59 @@ fn chrome(f: &mut Frame, split: u32) {
         "OFFLINE",
     );
     f.fill(Rect::new(0, 56, split, h - 92), 0, LIGHT);
-    f.fill(Rect::new(split, 56, 1, h - 92), 0, LINE);
+    let b = f.divider().bounds;
+    let center = b.y + b.height / 2;
+    if dragging {
+        f.fill(Rect::new(split - 1, b.y, 3, b.height), 0, FOCUS);
+    } else {
+        f.fill(Rect::new(split, b.y, 1, b.height), 0, LINE);
+    }
+    f.fill(
+        Rect::new(b.x, center - 21, b.width, 42),
+        4,
+        if dragging { FOCUS } else { WIRE },
+    );
+    for y in [center - 6, center, center + 6] {
+        f.fill(Rect::new(split - 2, y, 5, 2), 1, LIGHT);
+    }
     f.fill(Rect::new(0, h - 36, w, 36), 0, 0xe0e9e5);
 }
 
-fn footer(f: &mut Frame) {
+fn footer(f: &mut Frame, dragging: bool) {
     let (w, h) = f.size();
+    if dragging {
+        let split = f.divider().position;
+        f.fill(Rect::new(0, h - 36, w, 36), 0, INK);
+        f.label(
+            Rect::new(16, h - 33, 160, 30),
+            Font::Body,
+            LIGHT,
+            format!("Services   {split} px"),
+        );
+        f.label(
+            Rect::new(180, h - 33, 200, 30),
+            Font::Body,
+            LIGHT,
+            format!("Dependencies   {} px", w - split - 1),
+        );
+        if w >= 650 {
+            f.label(
+                Rect::new(w - 256, h - 33, 136, 30),
+                Font::Caption,
+                0xa9dcd0,
+                "Release to set width",
+            );
+        }
+        f.fill(Rect::new(w - 105, h - 29, 34, 22), 5, LIGHT);
+        f.label(Rect::new(w - 98, h - 29, 26, 22), Font::Caption, INK, "Esc");
+        f.label(
+            Rect::new(w - 62, h - 29, 56, 22),
+            Font::Caption,
+            LIGHT,
+            "Cancel",
+        );
+        return;
+    }
     if f.focus.is_none() {
         f.label(
             Rect::new(18, h - 33, w - 36, 30),
@@ -103,9 +149,11 @@ fn footer(f: &mut Frame) {
         ("Tab", "Switch pane", 35, 76),
         ("↑ ↓", "Move", 33, 37),
         ("Enter", enter, 44, 76),
+        ("Shift + ← →", "Resize", 84, 45),
         ("PgUp / PgDn", "Page", 84, 34),
         ("Esc", "Services", 34, 56),
         ("Home / End", "First / last", 82, 64),
+        ("Shift + Home", "Reset width", 94, 72),
     ] {
         if x + cap + label + 14 > w {
             break;
@@ -161,19 +209,20 @@ fn card(f: &mut Frame, item: Item, title: &str, caption: &str, accent: u32) {
 }
 
 pub(super) fn draw(ui: &mut Workbench<'_>) {
+    let dragging = ui.is_dragging();
     let f = &mut ui.frame;
     let (w, _) = f.size();
     let list = *f.pane(Pane::Services);
     let details = *f.pane(Pane::Dependencies);
     let split = list.bounds().width;
-    let wide = w >= WIDE;
+    let wide = w - split >= WIDE_CANVAS;
     let facts = ui.facts;
     let services = facts.services();
     let current = &services[ui.selected];
     let rows = list.visible();
     let links = details.visible();
     let height = details.row_height();
-    chrome(f, split);
+    chrome(f, split, dragging);
     for pane in [Pane::Services, Pane::Dependencies] {
         if let Some(thumb) = f.pane(pane).thumb() {
             f.fill(
@@ -321,5 +370,5 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
         };
         card(f, item, link.target(), &detail, accent);
     }
-    footer(f);
+    footer(f, dragging);
 }

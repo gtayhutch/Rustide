@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "workbench/divider.rs"]
+mod divider;
+
 use rustide_editor::Document;
 use rustide_editor::compose::{Analysis, Input as Source};
 use rustide_editor::workbench::{Error, Input, Key, Pane, Rect, Reveal, Target, Workbench};

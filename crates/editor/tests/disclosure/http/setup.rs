@@ -2,6 +2,8 @@
 //! for a child, the stop signal, an exit notification or a thread join.
 #[path = "../../support/setup_child.rs"]
 mod fixture_process;
+#[path = "loss.rs"]
+mod loss;
 use super::*;
 use fixture_process::Helper;
 use rustide_editor::agent::responses::http::setup::{Exit, Status, Supervisor, Ticket};
