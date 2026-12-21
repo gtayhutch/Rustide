@@ -57,6 +57,12 @@ jobs:
           PY
             cargo tree --locked --offline --workspace --edges normal,build,dev,features $mode
           done
+      - name: Check private APFS recovery and file replacement
+        shell: bash
+        run: |
+          /bin/bash -p tools/test-recovery-home-macos.sh
+          /bin/bash -p tools/test-replacement-file-macos.sh
+          RUSTIDE_TEST_PREFLIGHT=1 cargo test --locked --offline --test session -- --exact native::failed_save_restart_and_rescue
       - name: Check and replay the offline editor
         shell: bash
         run: |

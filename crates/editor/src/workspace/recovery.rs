@@ -533,7 +533,7 @@ pub(super) fn check_private(meta: &fs::Metadata) -> Result<(), FileError> {
         // every file for reading and writing after the held handles close.
         let mode = meta.permissions().mode();
         let required = if meta.is_dir() { 0o700 } else { 0o600 };
-        if mode & 0o077 != 0 || mode & required != required {
+        if mode & 0o7777 != required {
             return Err(InvalidJournal);
         }
     }

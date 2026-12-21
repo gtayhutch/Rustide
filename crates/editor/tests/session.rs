@@ -3,9 +3,116 @@
 
 mod support;
 
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "session/native.rs"]
+mod native;
+
 use rustide_editor::workspace::{CheckpointState, CloseChoice, FileError, RecoveryWorker};
 use std::fs;
 use support::{Fixture, run};
+
+#[test]
+fn host_refusal_blocks_start_staging_and_late_commit_without_losing_the_draft() {
+    use rustide_editor::workspace::FileHost;
+    use std::path::{Path, PathBuf};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct Host {
+        home: PathBuf,
+        allowed: Arc<AtomicBool>,
+    }
+    impl FileHost for Host {
+        fn private_home(&self) -> Result<PathBuf, FileError> {
+            self.allowed
+                .load(Ordering::SeqCst)
+                .then(|| self.home.clone())
+                .ok_or(FileError::InvalidRecoveryHome)
+        }
+
+        fn check_replacement(&self, path: &Path) -> Result<(), FileError> {
+            assert!(path.ends_with("file"));
+            self.allowed
+                .load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or(FileError::UnsupportedMetadata)
+        }
+    }
+    let dir = Fixture::new();
+    let allowed = Arc::new(AtomicBool::new(false));
+    let start = || {
+        RecoveryWorker::start_with_host(
+            &dir.project,
+            Host {
+                home: dir.home.clone(),
+                allowed: allowed.clone(),
+            },
+        )
+    };
+    assert!(matches!(start(), Err(FileError::InvalidRecoveryHome)));
+    assert!(fs::read_dir(&dir.home).unwrap().next().is_none());
+    allowed.store(true, Ordering::SeqCst);
+    let mut worker = start().unwrap();
+    allowed.store(false, Ordering::SeqCst);
+    let id = run(&worker, |s| {
+        let id = s.open_disk("file").unwrap();
+        s.replace(id, 0..4, "draft").unwrap();
+        assert!(matches!(s.save(id), Err(FileError::UnsupportedMetadata)));
+        id
+    });
+    assert_eq!(fs::read_dir(&dir.project).unwrap().count(), 1);
+    allowed.store(true, Ordering::SeqCst);
+    let pending = run(&worker, move |s| {
+        s.file(id).unwrap().prepare_save().unwrap()
+    });
+    allowed.store(false, Ordering::SeqCst);
+    run(&worker, move |s| {
+        assert!(matches!(
+            s.commit(id, pending),
+            Err(FileError::UnsupportedMetadata)
+        ));
+        assert!(s.file(id).unwrap().document().is_dirty());
+        s.close(s.request_close(id).unwrap(), CloseChoice::KeepRecovery)
+            .unwrap();
+        let preview = s.inspect(0).unwrap().unwrap();
+        let restored = s.restore(&preview, "file").unwrap();
+        assert!(matches!(
+            s.close(
+                s.request_close(restored).unwrap(),
+                CloseChoice::SaveAndDiscardRecovery
+            ),
+            Err(FileError::UnsupportedMetadata)
+        ));
+        assert_eq!(s.file(restored).unwrap().document().text(), "draft");
+        s.close(
+            s.request_close(restored).unwrap(),
+            CloseChoice::KeepRecovery,
+        )
+        .unwrap();
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(dir.project.join("file")).unwrap(), b"base");
+    assert_eq!(fs::read_dir(&dir.project).unwrap().count(), 1);
+}
+
+#[test]
+fn full_home_allows_restart_but_never_adds_a_store_that_breaks_preflight() {
+    let dir = Fixture::new();
+    dir.worker().shutdown().unwrap();
+    for index in 0..255 {
+        fs::create_dir(dir.home.join(format!("workspace-{index:032x}"))).unwrap();
+    }
+    let another = dir.root.join("another");
+    fs::create_dir(&another).unwrap();
+    assert!(matches!(
+        RecoveryWorker::start(&another, &dir.home),
+        Err(FileError::InvalidRecoveryHome)
+    ));
+    assert_eq!(fs::read_dir(&dir.home).unwrap().count(), 256);
+    dir.worker().shutdown().unwrap();
+}
 
 #[test]
 fn rename_cannot_claim_another_open_documents_path() {
@@ -479,6 +586,45 @@ fn interrupted_discard_cannot_resurrect_the_older_version() {
         assert_eq!(preview.text(), "new");
         s.discard(&preview).unwrap();
         assert!(s.inspect(0).unwrap().is_none());
+    });
+    worker.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_requires_exact_private_modes_even_after_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Fixture::new();
+    fs::set_permissions(&dir.home, fs::Permissions::from_mode(0o1700)).unwrap();
+    assert!(matches!(
+        RecoveryWorker::start(&dir.project, &dir.home),
+        Err(FileError::InvalidRecoveryHome)
+    ));
+    fs::set_permissions(&dir.home, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut worker = dir.worker();
+    let store = fs::read_dir(&dir.home)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bank = store.join("0a");
+    fs::set_permissions(&bank, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = run(&worker, |s| {
+        let id = s.open_disk("file").unwrap();
+        s.replace(id, 0..4, "draft").unwrap();
+        assert!(matches!(
+            s.close(s.request_close(id).unwrap(), CloseChoice::KeepRecovery),
+            Err(FileError::InvalidJournal)
+        ));
+        assert!(s.file(id).unwrap().document().is_dirty());
+        id
+    });
+    fs::set_permissions(&bank, fs::Permissions::from_mode(0o600)).unwrap();
+    run(&worker, move |s| {
+        s.close(s.request_close(id).unwrap(), CloseChoice::KeepRecovery)
+            .unwrap();
+        assert_eq!(s.inspect(0).unwrap().unwrap().text(), "draft");
     });
     worker.shutdown().unwrap();
 }

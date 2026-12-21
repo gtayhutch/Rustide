@@ -47,6 +47,7 @@ pub enum Location {
 pub struct Explorer {
     root: PathBuf,
     anchor: Arc<Anchor>,
+    pub(super) host: Option<Arc<dyn super::FileHost>>,
 }
 
 impl Explorer {
@@ -55,7 +56,11 @@ impl Explorer {
         let root = storage::directory_path(root.as_ref())?;
         check_directory(&root)?;
         let anchor = Arc::new(Anchor::open(&root)?);
-        Ok(Self { root, anchor })
+        Ok(Self {
+            root,
+            anchor,
+            host: None,
+        })
     }
 
     /// Absolute root selected for this session.

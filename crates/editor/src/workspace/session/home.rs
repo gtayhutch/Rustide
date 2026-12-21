@@ -4,6 +4,10 @@ use crate::workspace::{Anchor, Explorer, FileId, identity::Info, recovery, stora
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+// Match the host preflight. A full home must still allow existing drafts
+// to be recovered. The trusted host serializes provisioning across workspaces.
+const MAX_STORES: usize = 256;
+
 fn directories(path: &Path) -> Result<Vec<FileId>, FileError> {
     let mut ids = Vec::new();
     let mut cursor = PathBuf::new();
@@ -50,7 +54,15 @@ pub(super) fn open(explorer: &Explorer, home: &Path) -> Result<RecoveryJournal, 
     ));
     let journal = match fs::symlink_metadata(&directory) {
         Ok(_) => RecoveryJournal::open(directory),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RecoveryJournal::create(directory),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            for (index, entry) in fs::read_dir(&home)?.enumerate() {
+                entry?;
+                if index + 1 == MAX_STORES {
+                    return Err(FileError::InvalidRecoveryHome);
+                }
+            }
+            RecoveryJournal::create(directory)
+        }
         Err(e) => Err(e.into()),
     }?;
     journal.bind_home(parent, project)

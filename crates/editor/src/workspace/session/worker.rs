@@ -27,13 +27,29 @@ pub struct RecoveryWorker {
 }
 
 impl RecoveryWorker {
-    /// Explicit opt-in. The trusted host must verify the private home before
-    /// every start, including Windows ACLs. Never take it from project settings.
+    /// Bind trusted platform checks to every tab, including restored drafts,
+    /// search results, and documents rebound by a rename or Save As.
+    pub fn start_with_host(
+        project: impl AsRef<Path>,
+        host: impl crate::workspace::FileHost,
+    ) -> Result<Self, FileError> {
+        let home = host.private_home()?;
+        let mut session = Session::new(project.as_ref(), &home)?;
+        session.explorer.host = Some(std::sync::Arc::new(host));
+        Self::spawn(session)
+    }
+
+    /// Low-level entry for controlled fixtures or independently verified
+    /// storage. The caller must verify home privacy and replacement metadata.
+    /// Use [`Self::start_with_host`] to enforce these checks within the worker.
     pub fn start(
         project: impl AsRef<Path>,
         verified_home: impl AsRef<Path>,
     ) -> Result<Self, FileError> {
-        let session = Session::new(project.as_ref(), verified_home.as_ref())?;
+        Self::spawn(Session::new(project.as_ref(), verified_home.as_ref())?)
+    }
+
+    fn spawn(session: Session) -> Result<Self, FileError> {
         let (commands, receiver) = mpsc::sync_channel(RECOVERY_SLOTS);
         let thread = thread::Builder::new()
             .name("rustide-workspace".into())

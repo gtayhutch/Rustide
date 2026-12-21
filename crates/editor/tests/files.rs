@@ -706,6 +706,48 @@ fn invalid_output_and_failed_save_as_keep_the_same_undoable_buffer() {
 }
 
 #[test]
+fn prepared_save_rejects_metadata_drift_even_when_bytes_and_identity_match() {
+    let dir = Fixture::new();
+    let path = dir.file(b"base");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut file = FileBuffer::open(&path).unwrap();
+    let id = file.file_id();
+    file.replace(0..4, "private edit").unwrap();
+    let pending = file.prepare_save().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
+    }
+    assert!(matches!(
+        pending.commit(&mut file),
+        Err(FileError::UnsupportedMetadata)
+    ));
+    assert_eq!(file.file_id(), id);
+    assert_eq!(fs::read(&path).unwrap(), b"base");
+    assert!(file.document().is_dirty());
+    assert!(file.undo().unwrap());
+    assert!(file.redo().unwrap());
+    dir.assert_only(1);
+    file.save_as(dir.0.join("copy")).unwrap();
+    assert_eq!(fs::read(dir.0.join("copy")).unwrap(), b"private edit");
+}
+
+#[test]
 fn permission_change_after_preparation_preserves_original_and_allows_retry() {
     let dir = Fixture::new();
     let path = dir.file(b"old");

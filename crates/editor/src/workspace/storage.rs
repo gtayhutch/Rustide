@@ -278,7 +278,10 @@ impl DiskFile {
         }
     }
 
-    pub(super) fn check_replacement(&self, binding: &FileBuffer) -> Result<(), FileError> {
+    pub(super) fn check_replacement(
+        &self,
+        binding: &FileBuffer,
+    ) -> Result<fs::Metadata, FileError> {
         if self.id != binding.file_id() {
             return Err(FileError::StaleSave);
         }
@@ -293,7 +296,7 @@ impl DiskFile {
         check_metadata(&meta)?;
         #[cfg(windows)]
         check_zone_marker(binding.path())?;
-        Ok(())
+        Ok(meta)
     }
 }
 
@@ -400,8 +403,11 @@ impl Staged {
         binding: &FileBuffer,
         disk: &DiskFile,
         text: &str,
+        prepared: &fs::Metadata,
     ) -> Result<Anchor, FileError> {
-        disk.check_replacement(binding)?;
+        // A pending edit must not silently acquire different permissions
+        // while waiting for commit. Copy only the checked, original values.
+        verify_metadata(prepared, &disk.check_replacement(binding)?)?;
         if binding.path().parent() != Some(self.parent.root()) || !self.owns_name() {
             return Err(FileError::ChangedTemporaryFile);
         }
@@ -410,9 +416,9 @@ impl Staged {
             return Err(FileError::MultipleLinks);
         }
         let anchor = Anchor::checked(&self.path, file)?;
-        preserve_metadata(&disk.handle, file)?;
+        preserve_metadata(prepared, file)?;
         file.sync_all()?;
-        self.publish_replacement(binding, disk, text, anchor)
+        self.publish_replacement(binding, disk, text, anchor, prepared)
     }
 
     fn publish_replacement(
@@ -421,6 +427,7 @@ impl Staged {
         disk: &DiskFile,
         text: &str,
         anchor: Anchor,
+        prepared: &fs::Metadata,
     ) -> Result<Anchor, FileError> {
         // Comparison and metadata sync can take time. Recheck both held
         // files before the final name checks. These are still separate I/O.
@@ -439,9 +446,9 @@ impl Staged {
             binding.anchor.record_multiple_links();
             return Err(FileError::MultipleLinks);
         }
-        disk.check_replacement(binding)?;
+        verify_metadata(prepared, &disk.check_replacement(binding)?)?;
         let staged = self.handle.as_ref().expect("staged file");
-        verify_metadata(&disk.handle.metadata()?, &staged.metadata()?)?;
+        verify_metadata(prepared, &staged.metadata()?)?;
         if !self.owns_name() || Info::of(staged)?.links != 1 {
             return Err(FileError::ChangedTemporaryFile);
         }
@@ -561,9 +568,8 @@ fn check_metadata(meta: &fs::Metadata) -> Result<(), FileError> {
     Ok(())
 }
 
-fn preserve_metadata(original: &File, staged: &File) -> Result<(), FileError> {
-    let meta = original.metadata()?;
-    check_metadata(&meta)?;
+fn preserve_metadata(meta: &fs::Metadata, staged: &File) -> Result<(), FileError> {
+    check_metadata(meta)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTimesExt;
@@ -579,7 +585,7 @@ fn preserve_metadata(original: &File, staged: &File) -> Result<(), FileError> {
         }
         staged.set_permissions(meta.permissions())?;
     }
-    verify_metadata(&meta, &staged.metadata()?)
+    verify_metadata(meta, &staged.metadata()?)
 }
 
 // Copying metadata and comparing file contents can both take time. Recheck
@@ -803,7 +809,8 @@ mod tests {
             let stage = Staged::write(&target, "draft").unwrap();
             let file = stage.handle.as_ref().unwrap();
             let anchor = Anchor::checked(&stage.path, file).unwrap();
-            preserve_metadata(&disk.handle, file).unwrap();
+            let prepared = disk.handle.metadata().unwrap();
+            preserve_metadata(&prepared, file).unwrap();
             file.sync_all().unwrap();
             if change_source {
                 fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
@@ -811,7 +818,7 @@ mod tests {
                 file.set_permissions(fs::Permissions::from_mode(0o644))
                     .unwrap();
             }
-            let result = stage.publish_replacement(&binding, &disk, "draft", anchor);
+            let result = stage.publish_replacement(&binding, &disk, "draft", anchor, &prepared);
             assert!(matches!(result, Err(FileError::UnsupportedMetadata)));
             assert_eq!(fs::read(&target).unwrap(), b"base");
             assert_eq!(
@@ -836,11 +843,12 @@ mod tests {
         let stage = Staged::write(&target, "draft").unwrap();
         let file = stage.handle.as_ref().unwrap();
         let anchor = Anchor::checked(&stage.path, file).unwrap();
-        preserve_metadata(&disk.handle, file).unwrap();
+        let prepared = disk.handle.metadata().unwrap();
+        preserve_metadata(&prepared, file).unwrap();
         file.set_times(fs::FileTimes::new().set_created(std::time::SystemTime::UNIX_EPOCH))
             .unwrap();
         file.sync_all().unwrap();
-        let result = stage.publish_replacement(&binding, &disk, "draft", anchor);
+        let result = stage.publish_replacement(&binding, &disk, "draft", anchor, &prepared);
         drop(disk);
         drop(binding);
         let bytes = fs::read(&target).unwrap();
@@ -861,10 +869,11 @@ mod tests {
         let stage = Staged::write(&target, "draft").unwrap();
         let file = stage.handle.as_ref().unwrap();
         let anchor = Anchor::checked(&stage.path, file).unwrap();
-        preserve_metadata(&disk.handle, file).unwrap();
+        let prepared = disk.handle.metadata().unwrap();
+        preserve_metadata(&prepared, file).unwrap();
         file.sync_all().unwrap();
         fs::hard_link(&target, &alias).unwrap();
-        let result = stage.publish_replacement(&binding, &disk, "draft", anchor);
+        let result = stage.publish_replacement(&binding, &disk, "draft", anchor, &prepared);
         drop(disk);
         fs::remove_file(&target).unwrap();
         let explorer = Explorer::open(&dir).unwrap();
@@ -892,7 +901,7 @@ mod tests {
         let mut writer = stage.handle.as_ref().unwrap();
         writer.rewind().unwrap();
         writer.write_all(b"other").unwrap();
-        let result = stage.replace(&binding, &disk, "draft");
+        let result = stage.replace(&binding, &disk, "draft", &disk.handle.metadata().unwrap());
         drop(disk);
         drop(binding);
         let contents = fs::read(&target).unwrap();
@@ -912,7 +921,7 @@ mod tests {
         let stage = Staged::write(&target, "draft").unwrap();
         let disk = DiskFile::for_replacement(&target).unwrap();
         fs::write(&target, "late").unwrap();
-        let result = stage.replace(&binding, &disk, "draft");
+        let result = stage.replace(&binding, &disk, "draft", &disk.handle.metadata().unwrap());
         let contents = fs::read(&target).unwrap();
         fs::remove_file(target).unwrap();
         fs::remove_dir(dir).unwrap();

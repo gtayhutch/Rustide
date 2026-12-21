@@ -40,6 +40,19 @@ use storage::{DiskFile, Staged};
 /// Limit for one local text file, including the UTF-8 BOM if present.
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Trusted platform checks for a local session. Implement these in the host,
+/// never with a plug-in, project command or project-supplied recovery path.
+/// Reject unknown results. Keep the selected directories stable while in use.
+pub trait FileHost: Send + Sync + 'static {
+    /// Provision or verify ownership, permissions and layout before each start.
+    fn private_home(&self) -> Result<PathBuf, FileError>;
+
+    /// Check metadata outside Rust's portable file APIs, including ACLs and
+    /// additional streams or attributes. Called only for explicit replacement,
+    /// both before staging and at commit. Never modify the selected file.
+    fn check_replacement(&self, path: &Path) -> Result<(), FileError>;
+}
+
 /// Three versions for comparison. Disk bytes can include unsupported encodings.
 pub struct Conflict {
     /// Last opened or successfully written version.
@@ -308,6 +321,16 @@ impl FileBuffer {
         Ok(())
     }
 
+    fn check_host(&self) -> Result<(), FileError> {
+        if let Some(workspace) = &self.workspace
+            && let Some(host) = &workspace.host
+        {
+            workspace.validate_path(&self.path)?;
+            host.check_replacement(&self.path)?;
+        }
+        Ok(())
+    }
+
     /// Check for external changes, even if the editor has no pending edits.
     pub fn check_disk(&self) -> Result<(), FileError> {
         self.check_disk_with(DiskFile::read)
@@ -322,16 +345,21 @@ impl FileBuffer {
     }
 
     /// Write and sync the current snapshot to an exclusively created sibling.
+    /// For standalone files the caller must first verify replacement eligibility,
+    /// including ACLs and streams. Hosted sessions perform that check here.
     /// The original remains untouched until [`PendingSave::commit`].
     pub fn prepare_save(&self) -> Result<PendingSave, FileError> {
         self.check_workspace(&self.path)?;
         let written = self.document.snapshot();
         validate(written.text())?;
-        self.compare(DiskFile::read(&self.path))?
+        let metadata = self
+            .compare(DiskFile::read(&self.path))?
             .check_replacement(self)?;
+        self.check_host()?;
         self.check_workspace(&self.path)?;
         let staged = Staged::write(&self.path, written.text())?;
         Ok(PendingSave {
+            metadata,
             path: self.path.clone(),
             id: self.file_id(),
             base: self.document.saved.clone(),
@@ -371,6 +399,7 @@ impl FileBuffer {
 /// Drop to cancel. Removal of the temporary name is best effort.
 #[must_use = "commit this save or drop it to cancel"]
 pub struct PendingSave {
+    metadata: std::fs::Metadata,
     path: PathBuf,
     id: FileId,
     base: Snapshot,
@@ -379,7 +408,8 @@ pub struct PendingSave {
 }
 
 impl PendingSave {
-    /// Recheck the baseline after staging. Later edits remain in the editor.
+    /// Recheck the baseline and supported metadata after staging. Later edits
+    /// remain in the editor. Keep the directory stable through publication.
     pub fn commit(self, file: &mut FileBuffer) -> Result<(), FileError> {
         if file.document.id() != self.base.id()
             || file.file_id() != self.id
@@ -391,7 +421,11 @@ impl PendingSave {
         file.check_workspace(&self.path)?;
         self.staged.verify(self.written.text())?;
         let disk = file.compare(DiskFile::for_replacement(&self.path))?;
-        file.anchor = match self.staged.replace(file, &disk, self.written.text()) {
+        file.check_host()?;
+        file.anchor = match self
+            .staged
+            .replace(file, &disk, self.written.text(), &self.metadata)
+        {
             Err(FileError::StaleSave) => {
                 // Surface a late external edit through the normal comparison
                 // workflow. Even if the bytes changed back, require a retry.
