@@ -42,9 +42,9 @@ refuse "$file"
 /bin/chmod +a 'everyone deny add_file' "$root"
 refuse "$file"
 /bin/chmod -N "$root"
-/bin/chflags hidden "$file"
+command chflags hidden "$file"
 refuse "$file"
-/bin/chflags nohidden "$file"
+command chflags nohidden "$file"
 /bin/bash -p "$preflight" "$file"
 [[ $(/bin/cat "$file") == original ]]
 echo 'macOS replacement eligibility passed.'
