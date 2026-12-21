@@ -86,8 +86,8 @@ fn deliver_edit(response: Response) {
     body.finish(End::Complete).unwrap();
 }
 
-fn approve_and_undo(s: &mut Session, id: ReviewId) {
-    let proposal = (0..32)
+fn await_proposal(s: &mut Session, id: ReviewId) -> rustide_editor::agent::ProposalId {
+    (0..32)
         .find_map(|_| {
             let turn = s.step_responses().unwrap();
             assert_eq!(turn.review, id);
@@ -99,7 +99,11 @@ fn approve_and_undo(s: &mut Session, id: ReviewId) {
                 _ => panic!(),
             }
         })
-        .unwrap();
+        .unwrap()
+}
+
+fn approve_and_undo(s: &mut Session, id: ReviewId) {
+    let proposal = await_proposal(s, id);
     assert!(s.accept_review(&current(s), id, proposal).is_err());
     s.focus_review(s.review_panel(id).unwrap().focus_target())
         .unwrap();

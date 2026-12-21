@@ -224,6 +224,33 @@ fn workspace_fixture(label: &str) -> (std::path::PathBuf, std::path::PathBuf, st
 }
 
 #[test]
+fn checkpoint_arriving_during_a_graphical_close_requires_a_new_decision() {
+    use crate::workbench::{Input, Key, TabDecision, Target, Workbench};
+    use std::fs;
+    let (root, project, home) = workspace_fixture("prompt-checkpoint");
+    fs::write(project.join("file"), "base").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("file").unwrap();
+    s.replace(id, 0..0, "draft ").unwrap();
+    let mut ui = Workbench::from_tabs(s.tab_strip(), 480, 320).unwrap();
+    let close = ui.capture(Input::Key(Key::CloseTab)).unwrap();
+    assert!(ui.dispatch(close).unwrap().is_none());
+    s.service(s.due().unwrap());
+    let discard = ui
+        .capture(Input::Activate(Target::Decision(TabDecision::Discard)))
+        .unwrap();
+    assert!(ui.dispatch(discard).unwrap().is_none());
+    assert!(matches!(
+        s.apply_tab_request(ui.take_tab_request().unwrap()),
+        Err(FileError::StaleClose)
+    ));
+    assert_eq!(s.active_tab(), Some(id));
+    assert_eq!(s.inspect(0).unwrap().unwrap().text(), "draft base");
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_large_idle_checkpoint_yields_once_and_writes_the_latest_pending_text() {
     use super::{CheckpointState, IDLE};
     use std::fs;

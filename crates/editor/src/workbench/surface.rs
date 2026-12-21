@@ -50,6 +50,7 @@ impl Workbench<'_> {
     /// uncertain paint order, failed input delivery or an unexpected repaint.
     pub fn invalidate_surface(&mut self) {
         self.pressed = None;
+        self.tabs.dismiss();
         self.cancel_drag();
         self.frame.display = Display::AwaitingPaint;
         self.refresh();
@@ -70,7 +71,8 @@ impl Workbench<'_> {
 
     fn paint_failed(&mut self) {
         self.frame.display = Display::Failed;
-        if self.is_dragging() {
+        if self.is_dragging() || self.tabs.has_prompt() {
+            self.tabs.dismiss();
             self.cancel_drag();
             self.refresh();
         }

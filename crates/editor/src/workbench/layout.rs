@@ -54,28 +54,30 @@ fn heading(f: &mut Frame, x: u32, width: u32, title: &str, count: String) {
     );
 }
 
-fn chrome(f: &mut Frame, split: u32, dragging: bool) {
+fn chrome(f: &mut Frame, split: u32, dragging: bool, tabs: &super::tabs::Tabs) {
     let (w, h) = f.size();
     f.fill(Rect::new(0, 0, w, h), 0, 0xeff3f0);
     f.fill(Rect::new(0, 0, w, 56), 0, INK);
-    // Three staggered bars form the workbench mark.
-    for (i, len) in [22, 15, 9].into_iter().enumerate() {
-        f.fill(Rect::new(20 + i as u32 * 7, 17, 5, len), 2, 0xffac7e);
+    if !tabs.header(f) {
+        // Three staggered bars form the workbench mark.
+        for (i, len) in [22, 15, 9].into_iter().enumerate() {
+            f.fill(Rect::new(20 + i as u32 * 7, 17, 5, len), 2, 0xffac7e);
+        }
+        f.label(Rect::new(54, 10, 100, 36), Font::Heading, LIGHT, "Rustide");
+        f.fill(Rect::new(154, 16, 1, 24), 0, 0x466065);
+        f.label(
+            Rect::new(176, 10, 190, 36),
+            Font::Body,
+            LIGHT,
+            "Compose explorer",
+        );
+        f.label(
+            Rect::new(w - 102, 12, 90, 32),
+            Font::Caption,
+            0x9bdbbf,
+            "OFFLINE",
+        );
     }
-    f.label(Rect::new(54, 10, 100, 36), Font::Heading, LIGHT, "Rustide");
-    f.fill(Rect::new(154, 16, 1, 24), 0, 0x466065);
-    f.label(
-        Rect::new(176, 10, 190, 36),
-        Font::Body,
-        LIGHT,
-        "Compose explorer",
-    );
-    f.label(
-        Rect::new(w - 102, 12, 90, 32),
-        Font::Caption,
-        0x9bdbbf,
-        "OFFLINE",
-    );
     f.fill(Rect::new(0, 56, split, h - 92), 0, LIGHT);
     let b = f.divider().bounds;
     let center = b.y + b.height / 2;
@@ -211,18 +213,24 @@ fn card(f: &mut Frame, item: Item, title: &str, caption: &str, accent: u32) {
 pub(super) fn draw(ui: &mut Workbench<'_>) {
     let dragging = ui.is_dragging();
     let f = &mut ui.frame;
+    if ui.tabs.foreground(f) {
+        return;
+    }
+    let Some(facts) = ui.facts else {
+        ui.tabs.empty_body(f);
+        return;
+    };
     let (w, _) = f.size();
     let list = *f.pane(Pane::Services);
     let details = *f.pane(Pane::Dependencies);
     let split = list.bounds().width;
     let wide = w - split >= WIDE_CANVAS;
-    let facts = ui.facts;
     let services = facts.services();
     let current = &services[ui.selected];
     let rows = list.visible();
     let links = details.visible();
     let height = details.row_height();
-    chrome(f, split, dragging);
+    chrome(f, split, dragging, &ui.tabs);
     for pane in [Pane::Services, Pane::Dependencies] {
         if let Some(thumb) = f.pane(pane).thumb() {
             f.fill(

@@ -8,10 +8,14 @@ mod frame;
 mod layout;
 mod pane;
 mod surface;
+mod tabs;
 pub use divider::Divider;
 pub use frame::{Font, Frame, Item, Label, Rect, Tile};
 pub use pane::{Pane, PaneLayout};
 pub use surface::{PaintAttempt, PaintResult, PaintWatch};
+#[cfg(feature = "local-files")]
+pub(crate) use tabs::StripBinding;
+pub use tabs::{TabAction, TabDecision, TabRequest, TabStrip};
 
 use crate::compose::{Analysis, Evidence};
 #[cfg(feature = "local-files")]
@@ -28,6 +32,7 @@ pub enum Error {
     Inactive,
     Unpresented,
     Dragging,
+    InvalidTabs,
 }
 
 impl std::fmt::Display for Error {
@@ -41,22 +46,32 @@ impl std::fmt::Display for Error {
             Self::Inactive => "The workbench cannot accept input while inactive.",
             Self::Unpresented => "Wait for a complete repaint of the current view.",
             Self::Dragging => "Finish or cancel the divider drag first.",
+            Self::InvalidTabs => "Choose an active tab from at most four files.",
         })
     }
 }
 
 impl std::error::Error for Error {}
 
-/// Indices into one immutable analysis. Never route a bare index across views.
+/// Indices into one displayed frame. Never route a bare index across views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Service(usize),
     Declaration,
     Dependency(usize),
+    Tab(usize),
+    CloseTab(usize),
+    Decision(TabDecision),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
+    /// Ctrl+Tab, in displayed order.
+    NextTab,
+    /// Ctrl+Shift+Tab, in reverse displayed order.
+    PreviousTab,
+    /// Primary+W. A window close request is a separate host operation.
+    CloseTab,
     Tab,
     BackTab,
     Up,
@@ -127,7 +142,8 @@ impl Reveal {
 }
 
 pub struct Workbench<'a> {
-    facts: &'a Analysis,
+    facts: Option<&'a Analysis>,
+    tabs: tabs::Tabs,
     #[cfg(feature = "local-files")]
     binding: Option<DiagramBinding>,
     selected: usize,
@@ -146,15 +162,21 @@ pub struct Workbench<'a> {
 
 impl<'a> Workbench<'a> {
     pub fn new(facts: &'a Analysis, width: u32, height: u32) -> Result<Self, Error> {
-        Self::open(facts, 0, width, height)
+        Self::open(Some(facts), 0, width, height)
     }
 
-    fn open(facts: &'a Analysis, selected: usize, width: u32, height: u32) -> Result<Self, Error> {
-        if facts.services().get(selected).is_none() {
+    fn open(
+        facts: Option<&'a Analysis>,
+        selected: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, Error> {
+        if facts.is_some_and(|a| a.services().get(selected).is_none()) {
             return Err(Error::Empty);
         }
         let mut ui = Self {
             facts,
+            tabs: tabs::Tabs::Absent,
             #[cfg(feature = "local-files")]
             binding: None,
             selected,
@@ -168,11 +190,13 @@ impl<'a> Workbench<'a> {
             suspended: false,
             frame: Frame::new(width, height)?,
         };
-        ui.frame
-            .pane_mut(Pane::Services)
-            .fit(facts.services().len(), 0);
-        ui.select(selected);
-        ui.show_focus();
+        if let Some(facts) = facts {
+            ui.frame
+                .pane_mut(Pane::Services)
+                .fit(facts.services().len(), 0);
+            ui.select(selected);
+            ui.show_focus();
+        }
         ui.refresh();
         Ok(ui)
     }
@@ -188,7 +212,7 @@ impl<'a> Workbench<'a> {
             Some(DiagramItem::Dependency(i)) => view.edges()[i].from,
             None => 0,
         };
-        let mut ui = Self::open(facts, selected, width, height)?;
+        let mut ui = Self::open(Some(facts), selected, width, height)?;
         ui.binding = Some(view.binding());
         if let Some(DiagramItem::Dependency(i)) = view.selected() {
             ui.detail = ui.links.iter().position(|&index| index == i).map(|n| n + 1);
@@ -234,7 +258,10 @@ impl<'a> Workbench<'a> {
         self.cancel_drag();
         let result = self.frame.resize(width, height, self.preferred);
         self.suspended = result.is_err();
-        if !self.suspended {
+        if self.suspended {
+            self.tabs.dismiss();
+        }
+        if !self.suspended && self.facts.is_some() {
             self.show_focus();
         }
         self.refresh();
@@ -245,18 +272,22 @@ impl<'a> Workbench<'a> {
     pub fn set_active(&mut self, active: bool) {
         self.cancel_drag();
         self.active = active;
+        if !active {
+            self.tabs.dismiss();
+        }
         self.pressed = None;
         self.refresh();
     }
 
     fn select(&mut self, index: usize) {
+        let Some(facts) = self.facts else { return };
         self.detail = None;
         let same = self.selected == index;
         self.selected = index;
-        let name = self.facts.services()[index].name();
+        let name = facts.services()[index].name();
         self.links.clear();
         self.links.extend(
-            self.facts
+            facts
                 .dependencies()
                 .iter()
                 .enumerate()
@@ -286,7 +317,11 @@ impl<'a> Workbench<'a> {
     }
 
     fn refresh(&mut self) {
-        let focus = (self.active && !self.suspended).then(|| self.focus());
+        let focus = if self.active && !self.suspended {
+            self.tabs.focus(self.facts.map(|_| self.focus()))
+        } else {
+            None
+        };
         self.frame.reset(focus);
         layout::draw(self);
     }
@@ -311,8 +346,14 @@ impl<'a> Workbench<'a> {
                 self.pressed = held;
                 return Ok(None);
             }
-            Input::Cancel => None,
+            Input::Cancel => {
+                self.tabs.dismiss();
+                None
+            }
             Input::Scroll { x, y, rows } => {
+                if self.frame.keyboard_pane().is_none() {
+                    return Ok(None);
+                }
                 // The wider grab band is for presses. Preserve both panes'
                 // wheel regions right up to the separator itself.
                 if let Some(pane) = self
@@ -356,11 +397,15 @@ impl<'a> Workbench<'a> {
             }
             Target::Declaration => {
                 self.detail = Some(0);
-                self.facts.services()[self.selected].declaration()
+                self.facts?.services()[self.selected].declaration()
             }
             Target::Dependency(i) => {
                 self.detail = Some(1 + self.links.iter().position(|&item| item == i)?);
-                self.facts.dependencies()[i].target_source()
+                self.facts?.dependencies()[i].target_source()
+            }
+            Target::Tab(_) | Target::CloseTab(_) | Target::Decision(_) => {
+                self.tabs.activate(id);
+                return None;
             }
         };
         Some(Reveal {
@@ -372,7 +417,12 @@ impl<'a> Workbench<'a> {
 
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
+        if self.tabs.handle_key(key) {
+            return None;
+        }
+        let facts = self.facts?;
         match key {
+            NextTab | PreviousTab | CloseTab => return None,
             ResizeLeft | ResizeRight | ResetDivider => {
                 self.resize_key(key);
                 return None;
@@ -390,11 +440,7 @@ impl<'a> Workbench<'a> {
             Up | Down | Home | End | PageUp | PageDown => {
                 let (at, last, pane) = match self.detail {
                     Some(n) => (n, self.links.len(), Pane::Dependencies),
-                    None => (
-                        self.selected,
-                        self.facts.services().len() - 1,
-                        Pane::Services,
-                    ),
+                    None => (self.selected, facts.services().len() - 1, Pane::Services),
                 };
                 let viewport = self.frame.pane_mut(pane);
                 let next = match key {

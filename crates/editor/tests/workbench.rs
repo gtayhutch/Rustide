@@ -2,6 +2,8 @@
 
 #[path = "workbench/divider.rs"]
 mod divider;
+#[path = "workbench/tabs.rs"]
+mod tabs;
 
 use rustide_editor::Document;
 use rustide_editor::compose::{Analysis, Input as Source};

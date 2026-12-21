@@ -35,6 +35,12 @@ pub(crate) struct DiagramBinding {
     command: Arc<()>,
 }
 
+impl DiagramBinding {
+    pub(crate) fn matches(&self, command: &Arc<()>, diagram: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.command, command) && Arc::ptr_eq(&self.diagram, diagram)
+    }
+}
+
 impl DiagramView {
     pub(crate) fn binding(&self) -> DiagramBinding {
         DiagramBinding {
@@ -87,6 +93,9 @@ pub(super) struct Diagram {
 }
 
 impl Diagram {
+    pub(super) fn current_epoch(&self, revision: u64) -> Option<Arc<()>> {
+        (self.status(revision) == DiagramStatus::Current).then(|| self.epoch.clone())
+    }
     fn status(&self, revision: u64) -> DiagramStatus {
         if revision != self.source.revision() {
             return DiagramStatus::Changed;

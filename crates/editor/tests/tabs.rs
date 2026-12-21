@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "tabs/strip.rs"]
+mod strip;
 mod support;
 
 use rustide_editor::workspace::{CloseChoice, FileError, TabClose, ViewState};

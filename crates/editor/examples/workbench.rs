@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 //! Replay a source jump without a display, file access or a running service.
-//! Pass --svg, --compact, --scrolled, --divider or --resized for a static preview.
+//! Static previews include --svg, --compact, --scrolled, --divider,
+//! --resized, --tabs and --close.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
-use rustide_editor::workbench::{Font, Frame, Input, Key, Pane, Rect, Target, Workbench};
+use rustide_editor::workbench::{Font, Frame, Input, Key, Pane, Rect, TabStrip, Target, Workbench};
 
 const COMPOSE: &str = "\
 services:
@@ -140,7 +141,9 @@ fn main() {
     let dragging = mode.as_deref() == Some("--divider".as_ref());
     let resized = mode.as_deref() == Some("--resized".as_ref());
     let scrolled = dragging || resized || mode.as_deref() == Some("--scrolled".as_ref());
-    let (w, h) = if scrolled {
+    let close = mode.as_deref() == Some("--close".as_ref());
+    let tabs = close || mode.as_deref() == Some("--tabs".as_ref());
+    let (w, h) = if scrolled || tabs {
         (1040, 610)
     } else if mode.as_deref() == Some("--compact".as_ref()) {
         (590, 600)
@@ -181,10 +184,29 @@ fn main() {
         }
         assert_eq!(ui.frame().focus(), Some(Target::Dependency(0)));
     }
+    if tabs {
+        ui.set_tabs(
+            TabStrip::preview(
+                &[
+                    ("src/main.rs", true),
+                    ("compose.yaml", true),
+                    ("src/routes.rs", false),
+                    ("tests/checkout.rs", false),
+                ],
+                1,
+            )
+            .unwrap(),
+        );
+        if close {
+            let event = ui.capture(Input::Key(Key::CloseTab)).unwrap();
+            assert!(ui.dispatch(event).unwrap().is_none());
+        }
+    }
     let frame = ui.frame();
     let mut pixels = vec![0; (w * h) as usize];
     frame.paint(&mut pixels).unwrap();
-    if scrolled
+    if tabs
+        || scrolled
         || mode
             .as_deref()
             .is_some_and(|arg| arg == "--svg" || arg == "--compact")

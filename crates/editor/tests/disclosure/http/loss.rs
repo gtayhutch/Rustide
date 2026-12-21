@@ -1,6 +1,9 @@
-//! A test parent can reap both siblings after forcibly terminating the host.
-//! A private pipe ties the synthetic setup worker's lifetime to that host.
+//! A test parent kills a host with an outstanding setup worker or a focused
+//! edit approval. Only setup needs a sibling tied to the host's lifetime.
 use super::*;
+use rustide_editor::workspace::controls::{
+    Action, ApprovalPrompt, CommandItem, Disabled, Invocation, Menu, Platform,
+};
 use rustide_editor::workspace::{InterruptedPhase, RecoveryWorker};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -10,14 +13,70 @@ const ROLE: &str = "RUSTIDE_SETUP_LOSS_FIXTURE";
 const TEST: &str =
     "http::setup::loss::host_loss_around_card_publication_requires_an_explicit_retry";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Boundary {
+    BeforePublication = b'A',
+    Published = b'P',
+    Approval = b'C',
+}
+
+fn accept_command(s: &Session) -> CommandItem {
+    s.controls(Platform::Windows)
+        .unwrap()
+        .menu(Menu::Review)
+        .find(|item| item.action() == Action::AcceptProposal)
+        .unwrap()
+        .clone()
+}
+
+fn focused_prompt(s: &mut Session, id: ReviewId) -> ApprovalPrompt {
+    let panel = s.review_panel(id).unwrap();
+    assert_eq!(panel.state, State::Reviewing);
+    let diff = panel.diff.as_ref().unwrap();
+    assert_eq!(diff.range(), 8..23);
+    assert_eq!(diff.revision(), 0);
+    assert_eq!(diff.before(), "service_started");
+    assert_eq!(diff.after(), "service_healthy");
+    s.focus_review(panel.focus_target()).unwrap();
+    let Invocation::Approval(prompt) = s.invoke(&accept_command(s)).unwrap() else {
+        panic!("missing approval prompt");
+    };
+    assert_eq!(prompt.review(), id);
+    assert_eq!(prompt.proposal(), diff.id());
+    prompt
+}
+
+fn unapproved_edit(s: &mut Session, id: ReviewId) -> ApprovalPrompt {
+    let proposal = await_proposal(s, id);
+    assert_eq!(accept_command(s).disabled(), Some(Disabled::FocusReview));
+    assert!(matches!(
+        s.accept_review(&current(s), id, proposal),
+        Err(ReviewError::Stale)
+    ));
+    let prompt = focused_prompt(s, id);
+    assert_eq!(prompt.proposal(), proposal);
+    let doc = s.file(id.document).unwrap().document();
+    assert_eq!(doc.text(), TEXT);
+    assert_eq!(doc.undo_depth(), 0);
+    prompt
+}
+
+fn hold_for_kill(mut input: impl Read) {
+    // The parent ends the process without unwinding or acknowledgment.
+    io::stderr().write_all(b"R").unwrap();
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+}
+
 fn host() {
     let mut input = io::stdin().lock();
     let mut signal = [0];
     input.read_exact(&mut signal).unwrap();
-    let publish = match signal[0] {
-        b'A' => false,
-        b'P' => true,
-        _ => panic!("unknown publication boundary"),
+    let boundary = match signal[0] {
+        b'A' => Boundary::BeforePublication,
+        b'P' => Boundary::Published,
+        b'C' => Boundary::Approval,
+        _ => panic!("unknown host loss boundary"),
     };
 
     // A stray environment flag must never attach to an existing workspace.
@@ -64,6 +123,33 @@ fn host() {
         (task, id)
     });
 
+    if boundary == Boundary::Approval {
+        deliver_edit(client.sent.try_recv().unwrap());
+        client.closed.try_recv().unwrap();
+        let pending = run(&worker, move |s| {
+            let prompt = unapproved_edit(s, id);
+            assert_eq!(s.review_panel(id).unwrap().task, Some(task));
+            let plan = s.plan().unwrap();
+            let reviews = s.card_reviews(&plan, task).unwrap();
+            assert_eq!(reviews.len(), 1);
+            assert_eq!(reviews[0].state, State::Reviewing);
+            assert!(!reviews[0].published);
+            assert_eq!(plan.task(task).unwrap().attempts().len(), 1);
+            assert!(s.interrupted_reviews().unwrap().is_empty());
+            prompt
+        });
+        // Report only the durable attempt number. The decision and proposal
+        // stay in this process until the parent forcibly terminates it.
+        io::stdout().write_all(&[0]).unwrap();
+        io::stdout()
+            .write_all(&id.run.attempt_number().unwrap().to_le_bytes())
+            .unwrap();
+        io::stdout().flush().unwrap();
+        hold_for_kill(input);
+        assert_eq!(pending.review(), id);
+        return;
+    }
+
     let mut pool = Supervisor::default();
     let ticket = pool.enqueue(client.sent.try_recv().unwrap()).unwrap();
     assert!(pool.start_next().unwrap() == ticket);
@@ -89,7 +175,7 @@ fn host() {
         assert_eq!(reviews[0].state, State::Failed(Failure::Interrupted));
         assert!(!reviews[0].published);
         assert_eq!(plan.task(task).unwrap().attempts().len(), 1);
-        if publish {
+        if boundary == Boundary::Published {
             s.save_plan(&mut plan).unwrap();
             assert_eq!(plan.task(task).unwrap().attempts().len(), 2);
             assert!(s.card_reviews(&plan, task).unwrap()[0].published);
@@ -99,13 +185,11 @@ fn host() {
         assert_eq!(Some(notices[0].attempt_number()), id.run.attempt_number());
     });
 
-    // Deliberately hold both the journal lock and the worker slot. Only
-    // the test parent ends the process, without unwinding or acknowledgment.
-    io::stderr().write_all(b"R").unwrap();
-    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+    // Deliberately hold both the journal lock and the worker slot.
+    hold_for_kill(input);
 }
 
-fn lose_host(root: &Path, publish: bool) {
+fn lose_host(root: &Path, boundary: Boundary) -> Option<u64> {
     let exe = std::env::current_exe().unwrap();
     let child = |role: &str| {
         let mut cmd = Command::new(&exe);
@@ -124,6 +208,16 @@ fn lose_host(root: &Path, publish: bool) {
     let mut signal = process.stdin.take().unwrap();
     let lifetime = process.stdout.take().unwrap();
     let mut host = Helper::watch(process);
+    if boundary == Boundary::Approval {
+        signal.write_all(&[boundary as u8]).unwrap();
+        assert!(host.ready() && host.running());
+        assert!(!host.finish(true));
+        let mut output = after_banner(io::BufReader::new(lifetime));
+        let mut number = [0; 8];
+        output.read_exact(&mut number).unwrap();
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        return Some(u64::from_le_bytes(number));
+    }
     let mut setup = Helper::watch(
         child("worker")
             .current_dir(exe.parent().unwrap())
@@ -132,7 +226,7 @@ fn lose_host(root: &Path, publish: bool) {
             .spawn()
             .unwrap(),
     );
-    signal.write_all(if publish { b"P" } else { b"A" }).unwrap();
+    signal.write_all(&[boundary as u8]).unwrap();
     assert!(setup.ready());
     signal.write_all(b"R").unwrap();
     assert!(host.ready() && host.running() && setup.running());
@@ -140,6 +234,15 @@ fn lose_host(root: &Path, publish: bool) {
     // No release from the parent. Losing the host writer must produce
     // EOF and a clean setup exit, with no duplicate protocol bytes.
     assert!(setup.finish(false));
+    None
+}
+
+// Ignore a bounded test-harness banner before the NUL marker.
+fn after_banner(mut pipe: impl BufRead) -> impl Read {
+    let mut banner = Vec::new();
+    pipe.by_ref().take(4096).read_until(0, &mut banner).unwrap();
+    assert_eq!(banner.last(), Some(&0));
+    pipe
 }
 
 #[test]
@@ -147,38 +250,55 @@ fn host_loss_around_card_publication_requires_an_explicit_retry() {
     match std::env::var(ROLE).as_deref() {
         Ok("host") => return host(),
         Ok("worker") => {
-            // Ignore a bounded test-harness banner before the NUL marker.
-            let mut lifetime = io::stdin().lock().take(4096);
-            let mut banner = Vec::new();
-            lifetime.read_until(0, &mut banner).unwrap();
-            assert_eq!(banner.last(), Some(&0));
-            assert!(lifetime.limit() > 0);
+            let mut lifetime = after_banner(io::stdin().lock());
             io::stderr().write_all(b"R").unwrap();
             assert_eq!(lifetime.read(&mut [0]).unwrap(), 0);
             return;
         }
         _ => {}
     }
-    verify_recovery(false);
-    verify_recovery(true);
+    verify_recovery(Boundary::BeforePublication);
+    verify_recovery(Boundary::Published);
 }
 
-fn verify_recovery(publish: bool) {
+#[test]
+fn host_loss_with_a_focused_edit_approval_never_restores_the_decision() {
+    verify_recovery(Boundary::Approval);
+}
+
+fn verify_recovery(boundary: Boundary) {
     let dir = Fixture::new();
     let root = dir.root.join("loss");
     fs::create_dir(&root).unwrap();
-    lose_host(&root, publish);
+    let expected_attempt = lose_host(&root, boundary);
+    let publish = boundary == Boundary::Published;
+    let phase = match boundary {
+        Boundary::BeforePublication | Boundary::Published => InterruptedPhase::Running,
+        Boundary::Approval => InterruptedPhase::Reviewing,
+    };
     let project = root.join("project");
     let file = project.join("file");
     let home = root.join("private");
     assert_eq!(fs::read(&file).unwrap(), TEXT.as_bytes());
+    let store = fs::read_dir(&home).unwrap().next().unwrap().unwrap().path();
+    let log = fs::read(store.join("attempts")).unwrap();
+    assert!(log.len() <= 1024);
+    for text in ["service_started", "service_healthy", "local task"] {
+        assert!(!log.windows(text.len()).any(|part| part == text.as_bytes()));
+    }
     let mut worker = RecoveryWorker::start(&project, &home).unwrap();
     let (old, prior) = run(&worker, move |s| {
         assert!(s.active_tab().is_none() && s.step_responses().is_none());
+        for slot in 0..RECOVERY_SLOTS {
+            assert!(s.inspect(slot).unwrap().is_none());
+        }
         let mut records = s.interrupted_reviews().unwrap();
         assert_eq!(records.len(), 1);
         let notice = records.pop().unwrap();
-        assert_eq!(notice.phase(), InterruptedPhase::Running);
+        assert_eq!(notice.phase(), phase);
+        if let Some(number) = expected_attempt {
+            assert_eq!(notice.attempt_number(), number);
+        }
         assert_eq!(notice.revision(), 0);
         let plan = s.plan().unwrap();
         assert_eq!(plan.tasks().len(), 1);
@@ -207,10 +327,14 @@ fn verify_recovery(publish: bool) {
         assert_eq!(records.len(), 1);
         let notice = &records[0];
         assert_eq!(notice.attempt_number(), old.attempt_number());
+        assert_eq!(notice.phase(), phase);
+        assert_eq!(notice.revision(), old.revision());
         open(s);
         let doc = current(s).id();
         assert!(notice.matches_file(s.file(doc).unwrap().file_id()));
         assert!(s.tab_review(doc).unwrap().is_none());
+        assert_eq!(accept_command(s).disabled(), Some(Disabled::NoReview));
+        assert_eq!(s.file(doc).unwrap().document().text(), TEXT);
         assert_eq!(s.file(doc).unwrap().document().undo_depth(), 0);
         s.acknowledge_interruption(notice).unwrap();
         assert!(s.acknowledge_interruption(notice).is_err());
@@ -228,7 +352,26 @@ fn verify_recovery(publish: bool) {
         assert!(retry.run.attempt_number().unwrap() > notice.attempt_number());
         deliver_edit(fresh.sent.try_recv().unwrap());
         fresh.closed.try_recv().unwrap();
-        approve_and_undo(s, retry);
+        let stale = unapproved_edit(s, retry);
+        s.leave_review();
+        let approval = focused_prompt(s, retry);
+        assert!(matches!(
+            stale.confirm(s),
+            Err(ReviewError::File(FileError::StaleView))
+        ));
+        assert_eq!(s.review_panel(retry).unwrap().state, State::Reviewing);
+        assert_eq!(s.file(doc).unwrap().document().text(), TEXT);
+        assert_eq!(s.file(doc).unwrap().document().undo_depth(), 0);
+        let proposal = approval.proposal();
+        approval.confirm(s).unwrap();
+        assert!(s.accept_review(&current(s), retry, proposal).is_err());
+        assert_eq!(
+            s.file(doc).unwrap().document().text(),
+            "private service_healthy other"
+        );
+        assert_eq!(s.file(doc).unwrap().document().undo_depth(), 1);
+        assert!(s.undo(doc).unwrap());
+        assert_eq!(s.file(doc).unwrap().document().text(), TEXT);
         assert!(fresh.sent.try_recv().is_err() && fresh.closed.try_recv().is_err());
         s.save_plan(&mut plan).unwrap();
         close(s);

@@ -163,9 +163,10 @@ impl Frame {
 
     /// Keyboard ownership survives scrolling the focused row out of view.
     pub fn keyboard_pane(&self) -> Option<Pane> {
-        self.focus.map(|target| match target {
-            Target::Service(_) => Pane::Services,
-            Target::Declaration | Target::Dependency(_) => Pane::Dependencies,
+        self.focus.and_then(|target| match target {
+            Target::Service(_) => Some(Pane::Services),
+            Target::Declaration | Target::Dependency(_) => Some(Pane::Dependencies),
+            Target::Tab(_) | Target::CloseTab(_) | Target::Decision(_) => None,
         })
     }
 

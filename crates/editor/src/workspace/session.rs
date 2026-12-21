@@ -11,6 +11,7 @@ mod home;
 mod planning;
 pub mod review;
 pub(super) mod search;
+mod strip;
 mod tabs;
 mod worker;
 
@@ -390,12 +391,17 @@ impl Session {
 
     pub fn request_close(&self, id: DocumentId) -> Result<CloseRequest, FileError> {
         let item = &self.open[self.index(id)?];
-        Ok(CloseRequest {
+        Ok(self.capture_close(item))
+    }
+
+    fn capture_close(&self, item: &OpenFile) -> CloseRequest {
+        let id = item.file.document().id();
+        CloseRequest {
             id,
             generation: item.generation.clone(),
             dirty: item.file.document().is_dirty(),
             has_recovery: self.journal.owned_slot(id).is_some(),
-        })
+        }
     }
 
     /// Returns false on cancellation. On any failure the live buffer stays open.

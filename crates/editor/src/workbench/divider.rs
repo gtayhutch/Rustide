@@ -40,7 +40,7 @@ impl Frame {
     }
 
     pub fn hit_divider(&self, x: u32, y: u32) -> bool {
-        self.focus.is_some() && self.display.ready() && self.divider.bounds.contains(x, y)
+        self.keyboard_pane().is_some() && self.display.ready() && self.divider.bounds.contains(x, y)
     }
 }
 
