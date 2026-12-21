@@ -2,7 +2,7 @@
 
 use rustide_editor::Document;
 use rustide_editor::compose::{Analysis, Input as Source};
-use rustide_editor::workbench::{Error, Input, Key, Rect, Reveal, Target, Workbench};
+use rustide_editor::workbench::{Error, Input, Key, Pane, Rect, Reveal, Target, Workbench};
 
 const EXAMPLE: &str = concat!(
     "# 会社\r\nservices:\r\n  worker:\r\n    depends_on:\r\n      db:\r\n",
@@ -234,4 +234,275 @@ fn limits_fail_before_writing_and_relayout_keeps_the_focused_row_visible() {
     route(&mut ui, Input::Key(Key::End));
     assert_eq!(ui.frame().focus(), Some(Target::Service(50)));
     let _ = rect(&ui, Target::Service(50));
+}
+
+fn large() -> (Source, Analysis) {
+    let mut text =
+        String::from("services:\n  seed:\n    depends_on:\n      - api\n  api:\n    depends_on:\n");
+    for i in 0..24 {
+        text += &format!("      - worker{i}\n");
+    }
+    for i in 0..24 {
+        text += &format!("  worker{i}:\n    image: local\n");
+    }
+    fixture(&text)
+}
+
+fn wheel(ui: &mut Workbench<'_>, pane: Pane, rows: i32) {
+    let Rect { x, y, .. } = ui.frame().pane(pane).bounds();
+    assert!(route(ui, Input::Scroll { x, y, rows }).is_none());
+}
+
+fn press(ui: &mut Workbench<'_>, key: Key) {
+    assert!(route(ui, Input::Key(key)).is_none());
+}
+
+#[test]
+fn scrolling_preserves_selection_and_hidden_focus_cannot_open_a_file() {
+    let (source, facts) = large();
+    let mut ui = Workbench::new(&facts, 480, 320).unwrap();
+    press(&mut ui, Key::Down);
+    assert_eq!(ui.frame().pane(Pane::Services).visible(), 0..3);
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 0..1);
+    let queued = ui.capture(Input::Activate(Target::Service(1))).unwrap();
+    wheel(&mut ui, Pane::Services, i32::MAX);
+    assert_eq!(ui.frame().pane(Pane::Services).visible(), 23..26);
+    assert_eq!(ui.frame().keyboard_pane(), Some(Pane::Services));
+    assert_eq!(ui.frame().focus(), None);
+    assert_eq!(
+        ui.capture(Input::Activate(Target::Service(1))).err(),
+        Some(Error::Hidden)
+    );
+    assert_eq!(ui.frame().pane(Pane::Dependencies).total(), 24);
+    let b = rect(&ui, Target::Service(25));
+    assert_eq!(ui.frame().hit(b.x, b.y), Some(Target::Service(25)));
+    wheel(&mut ui, Pane::Dependencies, i32::MAX);
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 23..24);
+    press(&mut ui, Key::Enter);
+    assert_eq!(ui.frame().focus(), Some(Target::Service(1)));
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 23..24);
+    let reveal = route(&mut ui, Input::Key(Key::Enter)).unwrap();
+    assert_eq!(reveal.evidence().resolve(&source), Some("api"));
+    wheel(&mut ui, Pane::Services, i32::MIN);
+    assert_eq!(ui.dispatch(queued).err(), Some(Error::Stale));
+    press(&mut ui, Key::Down);
+    assert_eq!(ui.frame().focus(), Some(Target::Dependency(24)));
+    wheel(&mut ui, Pane::Dependencies, i32::MIN);
+    assert_eq!(ui.frame().focus(), None);
+    press(&mut ui, Key::Enter);
+    assert_eq!(ui.frame().focus(), Some(Target::Dependency(24)));
+    let jump = route(&mut ui, Input::Key(Key::Enter)).unwrap();
+    assert_eq!(jump.evidence().resolve(&source), Some("worker23"));
+    assert_eq!(
+        jump.evidence().range(),
+        facts.dependencies()[24].target_source().range()
+    );
+}
+
+#[test]
+fn page_keys_use_the_focused_panes_edges_then_move_one_viewport() {
+    let (_, facts) = large();
+    let mut ui = Workbench::new(&facts, 480, 320).unwrap();
+    for (key, i) in [
+        (Key::PageDown, 2),
+        (Key::PageDown, 5),
+        (Key::PageUp, 3),
+        (Key::PageUp, 0),
+    ] {
+        press(&mut ui, key);
+        assert_eq!(ui.frame().focus(), Some(Target::Service(i)));
+    }
+    press(&mut ui, Key::Down);
+    press(&mut ui, Key::Tab);
+    for i in 1..=24 {
+        press(&mut ui, Key::PageDown);
+        assert_eq!(ui.frame().focus(), Some(Target::Dependency(i)));
+    }
+    press(&mut ui, Key::PageDown);
+    assert_eq!(ui.frame().focus(), Some(Target::Dependency(24)));
+    ui.resize(1160, 680).unwrap();
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 19..24);
+    for i in [20, 15, 10, 5, 1] {
+        press(&mut ui, Key::PageUp);
+        assert_eq!(ui.frame().focus(), Some(Target::Dependency(i)));
+    }
+    press(&mut ui, Key::PageUp);
+    assert_eq!(ui.frame().focus(), Some(Target::Declaration));
+    press(&mut ui, Key::PageDown);
+    assert_eq!(ui.frame().focus(), Some(Target::Dependency(5)));
+    press(&mut ui, Key::PageDown);
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 5..10);
+    press(&mut ui, Key::Escape);
+    press(&mut ui, Key::Down);
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 0..0);
+    press(&mut ui, Key::Tab);
+    press(&mut ui, Key::PageDown);
+    assert_eq!(ui.frame().focus(), Some(Target::Declaration));
+    press(&mut ui, Key::Escape);
+    press(&mut ui, Key::Up);
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 0..5);
+}
+
+#[test]
+fn wheel_targets_only_a_pane_and_cancels_pointer_capture_even_at_a_limit() {
+    let (_, facts) = large();
+    let mut ui = Workbench::new(&facts, 480, 320).unwrap();
+    let split = ui.frame().pane(Pane::Services).bounds().width;
+    for (x, y) in [
+        (split, 120),
+        (20, 55),
+        (10, 284),
+        (u32::MAX, 120),
+        (100, 320),
+    ] {
+        route(&mut ui, Input::Scroll { x, y, rows: 1 });
+        assert_eq!(ui.frame().pane(Pane::Services).visible(), 0..3);
+    }
+    let Rect { x, y, .. } = rect(&ui, Target::Service(1));
+    route(&mut ui, Input::Press { x, y });
+    let late = ui.capture(Input::Release { x, y }).unwrap();
+    wheel(&mut ui, Pane::Services, -1);
+    assert_eq!(ui.dispatch(late).err(), Some(Error::Stale));
+    route(&mut ui, Input::Release { x, y });
+    assert_eq!(ui.frame().focus(), Some(Target::Service(0)));
+    route(&mut ui, Input::Press { x, y });
+    wheel(&mut ui, Pane::Services, 1);
+    route(&mut ui, Input::Release { x, y });
+    assert_eq!(ui.frame().focus(), None);
+    assert_eq!(ui.frame().pane(Pane::Services).visible(), 1..4);
+    wheel(&mut ui, Pane::Services, 0);
+    assert_eq!(ui.frame().pane(Pane::Services).visible(), 1..4);
+    ui.set_active(false);
+    assert_eq!(
+        ui.capture(Input::Scroll { x, y, rows: 1 }).err(),
+        Some(Error::Inactive)
+    );
+    ui.set_active(true);
+    route(&mut ui, Input::Press { x, y });
+    route(&mut ui, Input::Release { x, y });
+    assert_eq!(ui.frame().focus(), Some(Target::Service(2)));
+}
+
+#[test]
+fn only_a_confirmed_full_paint_of_the_current_attempt_enables_input() {
+    use rustide_editor::workbench::PaintResult::*;
+    let (_, facts) = large();
+    let mut ui = Workbench::new(&facts, 480, 320).unwrap();
+    let mut pixels = vec![0; 480 * 320];
+    let full = FullClient {
+        width: 480,
+        height: 320,
+    };
+    let Rect { x, y, .. } = rect(&ui, Target::Declaration);
+    let enter = Input::Key(Key::Enter);
+    let old = ui.capture(enter).unwrap();
+    ui.invalidate_surface();
+    assert_eq!(ui.dispatch(old).err(), Some(Error::Stale));
+    assert_eq!(ui.capture(enter).err(), Some(Error::Unpresented));
+    assert_eq!(ui.frame().hit(x, y), None);
+    for outcome in [
+        Failed,
+        Partial,
+        FullClient {
+            width: 960,
+            height: 640,
+        },
+    ] {
+        let attempt = ui.begin_paint(&mut pixels).unwrap();
+        assert_eq!(
+            ui.capture(Input::Activate(Target::Declaration)).err(),
+            Some(Error::Unpresented)
+        );
+        assert_eq!(ui.finish_paint(attempt, outcome), Err(Error::Unpresented));
+        assert_eq!(ui.capture(enter).err(), Some(Error::Unpresented));
+    }
+    let first = ui.begin_paint(&mut pixels).unwrap();
+    let retry = ui.begin_paint(&mut pixels).unwrap();
+    assert_eq!(ui.finish_paint(first, full), Err(Error::Stale));
+    assert_eq!(ui.capture(enter).err(), Some(Error::Unpresented));
+    ui.finish_paint(retry, full).unwrap();
+    assert_eq!(ui.frame().hit(x, y), Some(Target::Declaration));
+    route(&mut ui, Input::Press { x, y });
+    let up = ui.capture(Input::Release { x, y }).unwrap();
+    assert_eq!(ui.begin_paint(&mut []).err(), Some(Error::Buffer));
+    assert_eq!(ui.dispatch(up).err(), Some(Error::Stale));
+    assert_eq!(ui.capture(enter).err(), Some(Error::Unpresented));
+    let good = ui.begin_paint(&mut pixels).unwrap();
+    ui.finish_paint(good, full).unwrap();
+    assert!(route(&mut ui, Input::Release { x, y }).is_none());
+    assert_eq!(ui.capture(enter).err(), Some(Error::Unpresented));
+}
+
+#[test]
+fn paint_confirmation_cannot_cross_focus_resize_scroll_or_views() {
+    use rustide_editor::workbench::PaintResult::FullClient;
+    let (_, facts) = large();
+    let mut a = Workbench::new(&facts, 480, 320).unwrap();
+    let mut b = Workbench::new(&facts, 480, 320).unwrap();
+    let full = FullClient {
+        width: 480,
+        height: 320,
+    };
+    let mut pixels = vec![0; 480 * 320];
+    let attempt = a.begin_paint(&mut pixels).unwrap();
+    b.invalidate_surface();
+    assert_eq!(b.finish_paint(attempt, full), Err(Error::Stale));
+    let attempt = a.begin_paint(&mut pixels).unwrap();
+    a.set_active(false);
+    a.set_active(true);
+    assert_eq!(a.finish_paint(attempt, full), Err(Error::Stale));
+    let attempt = a.begin_paint(&mut pixels).unwrap();
+    assert_eq!(a.resize(0, 0), Err(Error::Size));
+    assert_eq!(a.begin_paint(&mut pixels).err(), Some(Error::Inactive));
+    a.resize(480, 320).unwrap();
+    assert_eq!(a.finish_paint(attempt, full), Err(Error::Stale));
+    let attempt = a.begin_paint(&mut pixels).unwrap();
+    a.finish_paint(attempt, full).unwrap();
+    wheel(&mut a, Pane::Services, 1);
+    assert_eq!(
+        a.capture(Input::Key(Key::Enter)).err(),
+        Some(Error::Unpresented)
+    );
+    assert_eq!(
+        b.capture(Input::Key(Key::Enter)).err(),
+        Some(Error::Unpresented)
+    );
+}
+
+#[test]
+fn the_pinned_declaration_never_pages_up_into_a_lower_row() {
+    let (_, facts) = large();
+    let mut ui = Workbench::new(&facts, 839, 600).unwrap();
+    press(&mut ui, Key::Down);
+    press(&mut ui, Key::Tab);
+    let pending = ui.capture(Input::Activate(Target::Dependency(1))).unwrap();
+    wheel(&mut ui, Pane::Dependencies, 8);
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 8..13);
+    press(&mut ui, Key::PageUp);
+    assert_eq!(ui.frame().focus(), Some(Target::Declaration));
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 0..5);
+    assert_eq!(ui.dispatch(pending).err(), Some(Error::Stale));
+    press(&mut ui, Key::End);
+    for (width, height) in [(840, 600), (4096, 320), (480, 4096), (480, 320), (839, 600)] {
+        ui.resize(width, height).unwrap();
+        let f = ui.frame();
+        assert_eq!(f.focus(), Some(Target::Dependency(24)));
+        for pane in [Pane::Services, Pane::Dependencies] {
+            let layout = f.pane(pane);
+            assert_eq!(
+                layout.visible().len(),
+                layout.capacity().min(layout.total())
+            );
+            let indices: Vec<_> = f
+                .items()
+                .iter()
+                .filter_map(|item| match (pane, item.target) {
+                    (Pane::Services, Target::Service(i)) => Some(i),
+                    (Pane::Dependencies, Target::Dependency(i)) => Some(i - 1),
+                    _ => None,
+                })
+                .collect();
+            assert!(indices.into_iter().eq(layout.visible()));
+        }
+    }
 }

@@ -5,7 +5,11 @@
 
 mod frame;
 mod layout;
+mod pane;
+mod surface;
 pub use frame::{Font, Frame, Item, Label, Rect, Tile};
+pub use pane::{Pane, PaneLayout};
+pub use surface::{PaintAttempt, PaintResult};
 
 use crate::compose::{Analysis, Evidence};
 #[cfg(feature = "local-files")]
@@ -20,6 +24,7 @@ pub enum Error {
     Stale,
     Hidden,
     Inactive,
+    Unpresented,
 }
 
 impl std::fmt::Display for Error {
@@ -31,6 +36,7 @@ impl std::fmt::Display for Error {
             Self::Stale => "The workbench view changed. Refresh before trying again.",
             Self::Hidden => "This item is outside the visible page.",
             Self::Inactive => "The workbench cannot accept input while inactive.",
+            Self::Unpresented => "Wait for a complete repaint of the current view.",
         })
     }
 }
@@ -51,6 +57,8 @@ pub enum Key {
     BackTab,
     Up,
     Down,
+    PageUp,
+    PageDown,
     Home,
     End,
     Enter,
@@ -70,6 +78,12 @@ pub enum Input {
         y: u32,
     },
     Cancel,
+    /// Whole rows over the pane at (x, y). Positive moves toward the end.
+    Scroll {
+        x: u32,
+        y: u32,
+        rows: i32,
+    },
     Key(Key),
     /// Invoke a currently visible semantic item.
     Activate(Target),
@@ -133,7 +147,11 @@ impl<'a> Workbench<'a> {
             suspended: false,
             frame: Frame::new(width, height)?,
         };
+        ui.frame
+            .pane_mut(Pane::Services)
+            .fit(facts.services().len(), 0);
         ui.select(selected);
+        ui.show_focus();
         ui.refresh();
         Ok(ui)
     }
@@ -153,6 +171,7 @@ impl<'a> Workbench<'a> {
         ui.binding = Some(view.binding());
         if let Some(DiagramItem::Dependency(i)) = view.selected() {
             ui.detail = ui.links.iter().position(|&index| index == i).map(|n| n + 1);
+            ui.show_focus();
             ui.refresh();
         }
         Ok(ui)
@@ -172,6 +191,9 @@ impl<'a> Workbench<'a> {
         self.pressed = None;
         let result = self.frame.resize(width, height);
         self.suspended = result.is_err();
+        if !self.suspended {
+            self.show_focus();
+        }
         self.refresh();
         result
     }
@@ -184,8 +206,9 @@ impl<'a> Workbench<'a> {
     }
 
     fn select(&mut self, index: usize) {
-        self.selected = index;
         self.detail = None;
+        let same = self.selected == index;
+        self.selected = index;
         let name = self.facts.services()[index].name();
         self.links.clear();
         self.links.extend(
@@ -195,6 +218,19 @@ impl<'a> Workbench<'a> {
                 .enumerate()
                 .filter_map(|(i, d)| (d.dependent() == name).then_some(i)),
         );
+        let pane = self.frame.pane_mut(Pane::Dependencies);
+        pane.fit(
+            self.links.len(),
+            if same { pane.visible().start } else { 0 },
+        );
+    }
+
+    fn show_focus(&mut self) {
+        match self.detail {
+            None => self.frame.pane_mut(Pane::Services).reveal(self.selected),
+            Some(0) => (),
+            Some(n) => self.frame.pane_mut(Pane::Dependencies).reveal(n - 1),
+        }
     }
 
     fn focus(&self) -> Target {
@@ -221,6 +257,17 @@ impl<'a> Workbench<'a> {
         let held = self.pressed.take();
         let reveal = match pending.input {
             Input::Cancel => None,
+            Input::Scroll { x, y, rows } => {
+                if let Some(pane) = self
+                    .frame
+                    .panes
+                    .iter_mut()
+                    .find(|p| p.bounds().contains(x, y))
+                {
+                    pane.scroll(rows);
+                }
+                None
+            }
             Input::Press { x, y } => {
                 if held.is_none()
                     && let Some(id) = self.frame.hit(x, y)
@@ -234,7 +281,11 @@ impl<'a> Workbench<'a> {
                 .filter(|&id| self.frame.hit(x, y) == Some(id))
                 .and_then(|id| self.activate(id)),
             Input::Activate(id) => self.activate(id),
-            Input::Key(key) => self.key(key),
+            Input::Key(key) => {
+                let result = self.key(key);
+                self.show_focus();
+                result
+            }
         };
         self.refresh();
         Ok(reveal)
@@ -265,6 +316,7 @@ impl<'a> Workbench<'a> {
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
         match key {
+            Enter if self.frame.focus().is_none() => return None,
             Enter => {
                 return self.activate(if self.detail.is_none() {
                     Target::Declaration
@@ -274,15 +326,35 @@ impl<'a> Workbench<'a> {
             }
             Escape => self.detail = None,
             Tab | BackTab => self.detail = self.detail.is_none().then_some(0),
-            Up | Down | Home | End => {
-                let (at, last) = match self.detail {
-                    Some(n) => (n, self.links.len()),
-                    None => (self.selected, self.facts.services().len() - 1),
+            Up | Down | Home | End | PageUp | PageDown => {
+                let (at, last, pane) = match self.detail {
+                    Some(n) => (n, self.links.len(), Pane::Dependencies),
+                    None => (
+                        self.selected,
+                        self.facts.services().len() - 1,
+                        Pane::Services,
+                    ),
                 };
+                let viewport = self.frame.pane_mut(pane);
                 let next = match key {
                     Up => at.saturating_sub(1),
+                    Down if self.detail == Some(0) && last > 0 => viewport.visible().start + 1,
                     Down => (at + 1).min(last),
-                    Home => 0,
+                    Home => {
+                        viewport.fit(viewport.total(), 0);
+                        0
+                    }
+                    PageUp if self.detail == Some(0) => {
+                        viewport.fit(viewport.total(), 0);
+                        0
+                    }
+                    PageUp if self.detail == Some(1) && viewport.visible().start == 0 => 0,
+                    PageUp | PageDown => {
+                        let pinned = usize::from(self.detail.is_some());
+                        viewport
+                            .page(at.checked_sub(pinned), key == PageDown)
+                            .map_or(0, |i| i + pinned)
+                    }
                     _ => last,
                 };
                 if self.detail.is_some() {

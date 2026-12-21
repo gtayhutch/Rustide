@@ -157,15 +157,8 @@ fn interrupted_setup_holds_its_slot_while_a_peer_card_completes_without_replay()
     assert!(blocked.helper.running());
     assert!(blocked.helper.ready());
     assert!(!pool.ready(&left));
-    let mut body = live
-        .reap(&mut pool, false)
-        .unwrap()
-        .begin(head(200))
-        .unwrap();
+    deliver_edit(live.reap(&mut pool, false).unwrap());
     assert_eq!(pool.running(), 1);
-    let bytes = envelopes::wire(&envelopes::records());
-    assert_eq!(body.write(bytes.as_bytes()), Ok(Flow::Ready));
-    body.finish(End::Complete).unwrap();
     peer.closed.try_recv().unwrap();
     run(&worker, move |s| {
         assert!(matches!(
@@ -173,28 +166,7 @@ fn interrupted_setup_holds_its_slot_while_a_peer_card_completes_without_replay()
             Err(ReviewError::Agent(Failure::Interrupted))
         ));
         assert!(s.review_panel(failed).unwrap().diff.is_none());
-        let proposal = (0..32)
-            .find_map(|_| {
-                let step = s.step_responses().unwrap();
-                assert_eq!(step.review, accepted);
-                match step.result.unwrap() {
-                    ResponseStep::Delivery(DeliveryStep::Event(Event::Reviewing(p))) => Some(p),
-                    ResponseStep::Delivery(DeliveryStep::Event(
-                        Event::Receiving | Event::Ignored,
-                    )) => None,
-                    _ => panic!(),
-                }
-            })
-            .unwrap();
-        assert!(s.accept_review(&current(s), accepted, proposal).is_err());
-        s.focus_review(s.review_panel(accepted).unwrap().focus_target())
-            .unwrap();
-        s.accept_review(&current(s), accepted, proposal).unwrap();
-        assert_eq!(
-            s.file(accepted.document).unwrap().document().text(),
-            "private service_healthy other"
-        );
-        assert!(s.undo(accepted.document).unwrap());
+        approve_and_undo(s, accepted);
         assert_eq!(s.file(failed.document).unwrap().document().undo_depth(), 0);
         let mut plan = s.plan().unwrap();
         s.save_plan(&mut plan).unwrap();
@@ -233,6 +205,203 @@ fn interrupted_setup_holds_its_slot_while_a_peer_card_completes_without_replay()
         assert!(client.sent.try_recv().is_err());
         assert!(client.closed.try_recv().is_err());
     }
+    for name in ["file", "peer"] {
+        assert_eq!(
+            std::fs::read(dir.project.join(name)).unwrap(),
+            TEXT.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn expiry_while_draining_requires_a_fresh_card_decision_after_restart() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const TEST: &str =
+        "http::setup::expiry_while_draining_requires_a_fresh_card_decision_after_restart";
+    if Helper::serve() {
+        return;
+    }
+    let dir = fixture();
+    std::fs::write(dir.project.join("peer"), TEXT).unwrap();
+    let mut worker = dir.worker();
+    let seconds = Arc::new(AtomicU64::new(0));
+    let clock = seconds.clone();
+    let host =
+        CredentialHost::with_clock(move || Duration::from_secs(clock.load(Ordering::Acquire)));
+    let mut client = Client::with_host(host, Ok(()));
+    let mut peer = Client::new(Ok(()));
+    let old_selection = client.options();
+    let (a, b) = (client.options(), peer.options());
+    let (task, card, other) = run(&worker, move |s| {
+        open(s);
+        let mut plan = s.plan().unwrap();
+        let task = plan.create("local task", "change").unwrap();
+        s.save_plan(&mut plan).unwrap();
+        let focus = plan.focus_card(task).unwrap();
+        let card = s
+            .prepare_card_response(&plan, focus, &current(s), a)
+            .unwrap()
+            .confirm(s, Some(&plan))
+            .unwrap();
+        let view = current(s).view();
+        s.open_tab("peer").unwrap();
+        s.set_view(&current(s), view).unwrap();
+        let other = s
+            .prepare_tab_response(&current(s), "change", &[], b)
+            .unwrap()
+            .confirm(s, None)
+            .unwrap();
+        (task, card, other)
+    });
+
+    let mut pool = Supervisor::default();
+    let expired = pool.enqueue(client.sent.try_recv().unwrap()).unwrap();
+    let stopped = pool.enqueue(peer.sent.try_recv().unwrap()).unwrap();
+    let live = Setup::launch(&mut pool, TEST, "ready").unwrap();
+    let mut delayed = Setup::launch(&mut pool, TEST, "ready").unwrap();
+    assert!(live.ticket == expired && delayed.ticket == stopped);
+    assert!(live.helper.ready() && pool.ready(&expired));
+    pool.interrupt(&stopped);
+    peer.closed.try_recv().unwrap();
+    // The peer's exit is still outstanding. Only the trusted setup clock
+    // advances, so expiry cannot be masked by the editor's own timer.
+    seconds.store(LIMIT.as_secs() - 1, Ordering::Release);
+    pool.tick();
+    assert_eq!(pool.status(&expired), Some(Status::Ready));
+    assert!(client.closed.try_recv().is_err());
+    seconds.store(LIMIT.as_secs(), Ordering::Release);
+    pool.tick();
+    client.closed.try_recv().unwrap();
+    for ticket in [&expired, &stopped] {
+        assert_eq!(pool.status(ticket), Some(Status::Stopping));
+    }
+
+    // A separate HTTP fixture is past its headers, waiting for body bytes.
+    // Session shutdown must close it independently of the two children.
+    let mut delivery = Client::new(Ok(()));
+    let options = delivery.options();
+    let pending = client.options();
+    let (in_flight, stale_prompt) = run(&worker, move |s| {
+        for id in [other, card] {
+            assert!(matches!(
+                s.poll_response(id),
+                Err(ReviewError::Agent(Failure::Interrupted))
+            ));
+            assert!(s.review_panel(id).unwrap().diff.is_none());
+        }
+        let mut plan = s.plan().unwrap();
+        s.save_plan(&mut plan).unwrap();
+        let in_flight = s
+            .prepare_tab_response(&current(s), "change", &[], options)
+            .unwrap()
+            .confirm(s, None)
+            .unwrap();
+        s.select_tab(card.document).unwrap();
+        let focus = plan.focus_card(task).unwrap();
+        let stale = s
+            .prepare_card_response(&plan, focus, &current(s), pending)
+            .unwrap();
+        (in_flight, stale)
+    });
+    let mut old_body = delivery.sent.try_recv().unwrap().begin(head(200)).unwrap();
+    run(&worker, move |s| {
+        assert_eq!(s.shutdown_responses(), 1);
+        assert_eq!(s.shutdown_responses(), 0);
+        assert_eq!(s.review_panel(in_flight).unwrap().state, State::Cancelled);
+        assert!(s.step_responses().is_none());
+        close(s);
+    });
+    delivery.closed.try_recv().unwrap();
+    pool.shutdown();
+    worker.shutdown().unwrap();
+    assert_eq!(pool.running(), 2);
+    assert!(delayed.helper.running() && delayed.helper.ready());
+    assert!(!pool.ready(&stopped));
+    assert!(delayed.reap(&mut pool, false).is_none());
+    assert_eq!(pool.running(), 1);
+    assert!(live.reap(&mut pool, false).is_none());
+    assert_eq!(pool.running(), 0);
+
+    // Reselect the exact same recipients on the same host, before login
+    // expiry, so the old broker would still work if selection leaked.
+    let mut fresh = Client::with_host(client.host, Ok(()));
+    let options = fresh.options();
+    let mut worker = dir.worker();
+    let (plan, prompt) = run(&worker, move |s| {
+        assert!(s.active_tab().is_none() && s.step_responses().is_none());
+        let notices = s.interrupted_reviews().unwrap();
+        assert_eq!(notices.len(), 2);
+        for id in [other, card] {
+            let notice = notices
+                .iter()
+                .find(|n| Some(n.attempt_number()) == id.run.attempt_number())
+                .unwrap();
+            s.acknowledge_interruption(notice).unwrap();
+        }
+        open(s);
+        let mut plan = s.plan().unwrap();
+        assert_eq!(
+            plan.task(task).unwrap().attempts()[0].outcome(),
+            Outcome::Interrupted
+        );
+        assert!(matches!(
+            stale_prompt.confirm(s, Some(&plan)),
+            Err(ReviewError::File(FileError::NotOpen))
+        ));
+        let focus = plan.focus_card(task).unwrap();
+        let stale = s
+            .prepare_card_response(&plan, focus, &current(s), old_selection)
+            .unwrap();
+        assert!(matches!(
+            stale.confirm(s, Some(&plan)),
+            Err(ReviewError::Response(Error::Agent(
+                Failure::PermissionRevoked
+            )))
+        ));
+        let focus = plan.focus_card(task).unwrap();
+        let prompt = s
+            .prepare_card_response(&plan, focus, &current(s), options)
+            .unwrap();
+        (plan, prompt)
+    });
+    assert!(client.sent.try_recv().is_err() && fresh.sent.try_recv().is_err());
+    let retry = run(&worker, move |s| prompt.confirm(s, Some(&plan)).unwrap());
+    assert_ne!(retry.run.attempt_number(), card.run.attempt_number());
+    let mut next = Supervisor::default();
+    let ticket = next.enqueue(fresh.sent.try_recv().unwrap()).unwrap();
+    let setup = Setup::launch(&mut next, TEST, "ready").unwrap();
+    for stale in [&expired, &stopped] {
+        assert!(!next.ready(stale));
+        next.interrupt(stale);
+        assert!(next.reaped(stale, Exit::Clean).is_none());
+    }
+    assert_eq!(next.status(&ticket), Some(Status::Starting));
+    let late = envelopes::wire(&envelopes::records());
+    assert_eq!(old_body.write(late.as_bytes()), Err(Failure::NotRunning));
+    assert_eq!(old_body.finish(End::Complete), Err(Failure::NotRunning));
+    assert!(setup.helper.ready() && next.ready(&ticket));
+    deliver_edit(setup.reap(&mut next, false).unwrap());
+    fresh.closed.try_recv().unwrap();
+    run(&worker, move |s| {
+        for stale in [card, other, in_flight] {
+            assert!(s.poll_response(stale).is_err());
+        }
+        approve_and_undo(s, retry);
+        assert!(s.interrupted_reviews().unwrap().is_empty());
+        let mut plan = s.plan().unwrap();
+        s.save_plan(&mut plan).unwrap();
+        let attempts = plan.task(task).unwrap().attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].outcome(), Outcome::Interrupted);
+        assert_eq!(attempts[1].outcome(), Outcome::Accepted);
+        close(s);
+    });
+    worker.shutdown().unwrap();
+    for c in [&peer, &delivery, &fresh] {
+        assert!(c.sent.try_recv().is_err() && c.closed.try_recv().is_err());
+    }
+    assert!(client.sent.try_recv().is_err() && client.closed.try_recv().is_err());
     for name in ["file", "peer"] {
         assert_eq!(
             std::fs::read(dir.project.join(name)).unwrap(),

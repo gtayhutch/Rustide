@@ -1,5 +1,5 @@
 //! One bounded page per pane. Only visible rows generate paint or hit targets.
-use super::{Font, Frame, Item, Rect, Target, Workbench};
+use super::{Font, Frame, Item, Pane, PaneLayout, Rect, Target, Workbench};
 use crate::compose::Condition;
 use std::ops::Range;
 
@@ -11,10 +11,20 @@ const TEAL: u32 = 0x09675f;
 const FOCUS: u32 = 0xc3491f;
 const WIRE: u32 = 0x72938f;
 
-fn page(len: usize, at: usize, count: u32) -> Range<usize> {
-    let count = count.max(1) as usize;
-    let start = at / count * count;
-    start..len.min(start + count)
+const WIDE: u32 = 840;
+
+pub(super) fn panes(w: u32, h: u32) -> [PaneLayout; 2] {
+    let split = (w / 4).clamp(182, 292);
+    let services = Rect::new(0, 56, split, h - 92);
+    let details = Rect::new(split + 1, 56, w - split - 1, h - 92);
+    [
+        PaneLayout::new(services, 110, 40, 6),
+        if w >= WIDE {
+            PaneLayout::new(details, 112, 76, 20)
+        } else {
+            PaneLayout::new(details, 190, 62, 12)
+        },
+    ]
 }
 
 fn counter(range: &Range<usize>, len: usize) -> String {
@@ -70,6 +80,10 @@ fn chrome(f: &mut Frame, split: u32) {
     f.fill(Rect::new(0, 56, split, h - 92), 0, LIGHT);
     f.fill(Rect::new(split, 56, 1, h - 92), 0, LINE);
     f.fill(Rect::new(0, h - 36, w, 36), 0, 0xe0e9e5);
+}
+
+fn footer(f: &mut Frame) {
+    let (w, h) = f.size();
     if f.focus.is_none() {
         f.label(
             Rect::new(18, h - 33, w - 36, 30),
@@ -80,10 +94,16 @@ fn chrome(f: &mut Frame, split: u32) {
         return;
     }
     let mut x = 16;
+    let enter = if f.focus().is_some() {
+        "Open source"
+    } else {
+        "Show focus"
+    };
     for (key, action, cap, label) in [
         ("Tab", "Switch pane", 35, 76),
         ("↑ ↓", "Move", 33, 37),
-        ("Enter", "Open source", 44, 76),
+        ("Enter", enter, 44, 76),
+        ("PgUp / PgDn", "Page", 84, 34),
         ("Esc", "Services", 34, 56),
         ("Home / End", "First / last", 82, 64),
     ] {
@@ -142,23 +162,31 @@ fn card(f: &mut Frame, item: Item, title: &str, caption: &str, accent: u32) {
 
 pub(super) fn draw(ui: &mut Workbench<'_>) {
     let f = &mut ui.frame;
-    let (w, h) = f.size();
-    let split = (w / 4).clamp(182, 292);
-    let wide = w >= 840;
+    let (w, _) = f.size();
+    let list = *f.pane(Pane::Services);
+    let details = *f.pane(Pane::Dependencies);
+    let split = list.bounds().width;
+    let wide = w >= WIDE;
     let facts = ui.facts;
     let services = facts.services();
     let current = &services[ui.selected];
-    let rows = page(services.len(), ui.selected, (h - 156) / 46);
-    let top = if wide { 112 } else { 190 };
-    let pitch = if wide { 96 } else { 74 };
-    let height = if wide { 76 } else { 62 };
-    let slots = (h - 44 - top + pitch - height) / pitch;
-    let links = page(
-        ui.links.len(),
-        ui.detail.unwrap_or(0).saturating_sub(1),
-        slots,
-    );
+    let rows = list.visible();
+    let links = details.visible();
+    let height = details.row_height();
     chrome(f, split);
+    for pane in [Pane::Services, Pane::Dependencies] {
+        if let Some(thumb) = f.pane(pane).thumb() {
+            f.fill(
+                thumb,
+                2,
+                if f.keyboard_pane() == Some(pane) {
+                    TEAL
+                } else {
+                    WIRE
+                },
+            );
+        }
+    }
     heading(
         f,
         16,
@@ -174,7 +202,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
         counter(&links, ui.links.len()),
     );
     for (row, i) in rows.enumerate() {
-        let b = Rect::new(10, 110 + row as u32 * 46, split - 20, 40);
+        let b = Rect::new(10, list.row_y(row, false), split - 20, list.row_height());
         let name = services[i].name();
         let selected = i == ui.selected;
         let fill = if selected { 0xd9efe7 } else { LIGHT };
@@ -204,7 +232,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
 
     let canvas = w - split;
     let mid = split + canvas / 2;
-    let center = top + (h - 44 - top) / 2;
+    let center = details.center();
     let root = if wide {
         let cw = ((canvas - 136) / 2).min(254);
         Rect::new(mid - 48 - cw, center - 40, cw, 80)
@@ -212,15 +240,12 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
         Rect::new(split + 16, 110, canvas - 32, 60)
     };
     let count = links.len() as u32;
-    let first = if wide && count > 0 {
-        center - ((count - 1) * pitch + height) / 2
-    } else {
-        top
-    };
     if count > 0 {
+        let first = details.row_y(0, wide);
+        let last = details.row_y(count as usize - 1, wide);
         if wide {
             f.fill(Rect::new(mid - 48, center - 1, 49, 2), 0, WIRE);
-            let stem = (count - 1) * pitch;
+            let stem = last - first;
             f.fill(
                 Rect::new(mid - 1, first + height / 2 - 1, 2, stem + 2),
                 0,
@@ -232,7 +257,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
                     split + 32,
                     root.y + root.height,
                     2,
-                    first + (count - 1) * pitch + height / 2 - (root.y + root.height),
+                    last + height / 2 - (root.y + root.height),
                 ),
                 0,
                 WIRE,
@@ -256,7 +281,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
         let (x, y) = if wide {
             (mid + 16, center - 14)
         } else {
-            (split + 20, top)
+            (split + 20, root.y + root.height + 20)
         };
         f.label(
             Rect::new(x, y, w - x - 12, 28),
@@ -269,7 +294,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
     for (row, n) in links.enumerate() {
         let i = ui.links[n];
         let link = &facts.dependencies()[i];
-        let y = first + row as u32 * pitch;
+        let y = details.row_y(row, wide);
         let x = if wide { mid + 48 } else { split + 58 };
         let from = if wide { mid } else { split + 32 };
         let cy = y + height / 2;
@@ -296,4 +321,5 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
         };
         card(f, item, link.target(), &detail, accent);
     }
+    footer(f);
 }

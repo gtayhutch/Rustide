@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 //! Replay a source jump without a display, file access or a running service.
-//! Pass --svg or --compact to print a static preview of the synthetic frame.
+//! Pass --svg, --compact or --scrolled to print a synthetic static preview.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
-use rustide_editor::workbench::{Font, Frame, Input, Key, Rect, Target, Workbench};
+use rustide_editor::workbench::{Font, Frame, Input, Key, Pane, Rect, Target, Workbench};
 
 const COMPOSE: &str = "\
 services:
@@ -36,28 +36,135 @@ services:
       - api-gateway
 ";
 
+const LONG: &str = "\
+services:
+  web:
+    image: local
+  gateway:
+    image: local
+  identity:
+    image: local
+  search:
+    image: local
+  catalog:
+    image: local
+  pricing:
+    image: local
+  checkout:
+    depends_on:
+      cart:
+        condition: service_started
+      catalog:
+        condition: service_started
+      orders:
+        condition: service_started
+      pricing:
+        condition: service_started
+      inventory:
+        condition: service_healthy
+      payments:
+        condition: service_healthy
+      shipping:
+        condition: service_started
+      tax:
+        condition: service_started
+      fraud-check:
+        condition: service_started
+      audit:
+        condition: service_started
+      notifications:
+        condition: service_started
+      redis:
+        condition: service_started
+  cart:
+    image: local
+  orders:
+    image: local
+  inventory:
+    healthcheck:
+      test: [CMD, ready]
+  payments:
+    healthcheck:
+      test: [CMD, ready]
+  shipping:
+    image: local
+  tax:
+    image: local
+  fraud-check:
+    image: local
+  audit:
+    image: local
+  notifications:
+    image: local
+  redis:
+    image: local
+  reports:
+    image: local
+  worker:
+    image: local
+  scheduler:
+    image: local
+  metrics:
+    image: local
+  tracing:
+    image: local
+";
+
+fn scroll_example(ui: &mut Workbench<'_>) {
+    for input in [
+        Input::Scroll {
+            x: 50,
+            y: 180,
+            rows: 4,
+        },
+        Input::Activate(Target::Service(6)),
+        Input::Key(Key::Tab),
+        Input::Key(Key::PageDown),
+        Input::Scroll {
+            x: 750,
+            y: 240,
+            rows: 3,
+        },
+        Input::Key(Key::PageDown),
+    ] {
+        let pending = ui.capture(input).unwrap();
+        assert!(ui.dispatch(pending).unwrap().is_none());
+    }
+    assert_eq!(ui.frame().pane(Pane::Services).visible(), 4..14);
+    assert_eq!(ui.frame().pane(Pane::Dependencies).visible(), 3..7);
+    assert_eq!(ui.frame().focus(), Some(Target::Dependency(6)));
+}
+
 fn main() {
     let mode = std::env::args_os().nth(1);
-    let (w, h) = if mode.as_deref() == Some("--compact".as_ref()) {
+    let scrolled = mode.as_deref() == Some("--scrolled".as_ref());
+    let (w, h) = if scrolled {
+        (1040, 610)
+    } else if mode.as_deref() == Some("--compact".as_ref()) {
         (590, 600)
     } else {
         (1160, 680)
     };
-    let document = Document::new(COMPOSE);
+    let document = Document::new(if scrolled { LONG } else { COMPOSE });
     let input = Source::new("compose.yaml", &document.snapshot()).unwrap();
     let facts = input.analyze().unwrap();
     let mut ui = Workbench::new(&facts, w, h).unwrap();
-    for key in [Key::Tab, Key::Down] {
-        let event = ui.capture(Input::Key(key)).unwrap();
-        assert!(ui.dispatch(event).unwrap().is_none());
+    if scrolled {
+        scroll_example(&mut ui);
+    } else {
+        for key in [Key::Tab, Key::Down] {
+            let event = ui.capture(Input::Key(key)).unwrap();
+            assert!(ui.dispatch(event).unwrap().is_none());
+        }
+        assert_eq!(ui.frame().focus(), Some(Target::Dependency(0)));
     }
     let frame = ui.frame();
-    assert_eq!(frame.focus(), Some(Target::Dependency(0)));
     let mut pixels = vec![0; (w * h) as usize];
     frame.paint(&mut pixels).unwrap();
-    if mode
-        .as_deref()
-        .is_some_and(|arg| arg == "--svg" || arg == "--compact")
+    if scrolled
+        || mode
+            .as_deref()
+            .is_some_and(|arg| arg == "--svg" || arg == "--compact")
     {
         svg(frame);
         return;

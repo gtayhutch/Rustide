@@ -1,4 +1,4 @@
-use super::{Arc, Error, Input, Pending, Target};
+use super::{Arc, Error, Input, Pane, PaneLayout, Pending, Target, layout, surface::Display};
 
 /// Half-open physical pixel rectangle. Host label drawing clips to this box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +28,7 @@ impl Rect {
         )
     }
 
-    fn contains(self, x: u32, y: u32) -> bool {
+    pub(super) fn contains(self, x: u32, y: u32) -> bool {
         x >= self.x && x - self.x < self.width && y >= self.y && y - self.y < self.height
     }
 }
@@ -57,7 +57,7 @@ pub struct Label {
 }
 
 /// Pointer and accessibility targets share order, geometry and identity.
-/// The service list has one selected row even when keyboard focus is elsewhere.
+/// A selected service can be outside the visible rows after pointer scrolling.
 pub struct Item {
     pub bounds: Rect,
     pub target: Target,
@@ -67,9 +67,11 @@ pub struct Item {
 
 pub struct Frame {
     pub(super) epoch: Arc<()>,
+    pub(super) display: Display,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) focus: Option<Target>,
+    pub(super) panes: [PaneLayout; 2],
     pub(super) items: Vec<Item>,
     tiles: Vec<Tile>,
     labels: Vec<Label>,
@@ -77,26 +79,37 @@ pub struct Frame {
 
 impl Frame {
     pub(super) fn new(width: u32, height: u32) -> Result<Self, Error> {
-        let mut frame = Self {
+        Self::validate_size(width, height)?;
+        Ok(Self {
             epoch: Arc::new(()),
+            display: Display::Offline,
             width,
             height,
             focus: None,
+            panes: layout::panes(width, height),
             items: Vec::new(),
             tiles: Vec::new(),
             labels: Vec::new(),
-        };
-        frame.resize(width, height)?;
-        Ok(frame)
+        })
     }
 
-    pub(super) fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+    fn validate_size(width: u32, height: u32) -> Result<(), Error> {
         if !(480..=4096).contains(&width)
             || !(320..=4096).contains(&height)
             || width * height > 3840 * 2160
         {
             return Err(Error::Size);
         }
+        Ok(())
+    }
+
+    pub(super) fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        Self::validate_size(width, height)?;
+        let mut panes = layout::panes(width, height);
+        for (next, old) in panes.iter_mut().zip(self.panes) {
+            next.fit(old.total(), old.visible().start);
+        }
+        self.panes = panes;
         self.width = width;
         self.height = height;
         Ok(())
@@ -104,6 +117,9 @@ impl Frame {
 
     pub(super) fn reset(&mut self, focus: Option<Target>) {
         self.epoch = Arc::new(());
+        if self.display == Display::Presented {
+            self.display = Display::AwaitingPaint;
+        }
         self.focus = focus;
         self.items.clear();
         self.tiles.clear();
@@ -122,12 +138,33 @@ impl Frame {
     pub fn labels(&self) -> &[Label] {
         &self.labels
     }
+    pub fn pane(&self, pane: Pane) -> &PaneLayout {
+        &self.panes[pane as usize]
+    }
+
+    pub(super) fn pane_mut(&mut self, pane: Pane) -> &mut PaneLayout {
+        &mut self.panes[pane as usize]
+    }
+
+    /// Keyboard ownership survives scrolling the focused row out of view.
+    pub fn keyboard_pane(&self) -> Option<Pane> {
+        self.focus.map(|target| match target {
+            Target::Service(_) => Pane::Services,
+            Target::Declaration | Target::Dependency(_) => Pane::Dependencies,
+        })
+    }
+
+    /// Visible focus only. A hidden row cannot be invoked.
     pub fn focus(&self) -> Option<Target> {
         self.focus
+            .filter(|&target| self.items.iter().any(|item| item.target == target))
     }
 
     pub fn hit(&self, x: u32, y: u32) -> Option<Target> {
         self.focus?;
+        if self.display == Display::AwaitingPaint {
+            return None;
+        }
         self.items
             .iter()
             .rev()
@@ -138,6 +175,9 @@ impl Frame {
     pub(super) fn capture(&self, input: Input) -> Result<Pending, Error> {
         if self.focus.is_none() {
             return Err(Error::Inactive);
+        }
+        if self.display == Display::AwaitingPaint {
+            return Err(Error::Unpresented);
         }
         if let Input::Activate(id) = input
             && !self.items.iter().any(|item| item.target == id)

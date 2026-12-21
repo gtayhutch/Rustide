@@ -22,7 +22,10 @@ struct Client {
 
 impl Client {
     fn new(result: Result<(), Access>) -> Self {
-        let mut host = CredentialHost::with_clock(|| Duration::ZERO);
+        Self::with_host(CredentialHost::with_clock(|| Duration::ZERO), result)
+    }
+
+    fn with_host(mut host: CredentialHost, result: Result<(), Access>) -> Self {
         let (tx, sent) = sync_channel(1);
         let (stop, closed) = sync_channel(1);
         host.select(
@@ -76,6 +79,38 @@ fn head(status: u16) -> Head<'static> {
     }
 }
 
+fn deliver_edit(response: Response) {
+    let mut body = response.begin(head(200)).unwrap();
+    let bytes = envelopes::wire(&envelopes::records());
+    assert_eq!(body.write(bytes.as_bytes()), Ok(Flow::Ready));
+    body.finish(End::Complete).unwrap();
+}
+
+fn approve_and_undo(s: &mut Session, id: ReviewId) {
+    let proposal = (0..32)
+        .find_map(|_| {
+            let turn = s.step_responses().unwrap();
+            assert_eq!(turn.review, id);
+            match turn.result.unwrap() {
+                ResponseStep::Delivery(DeliveryStep::Event(Event::Reviewing(p))) => Some(p),
+                ResponseStep::Delivery(DeliveryStep::Event(Event::Receiving | Event::Ignored)) => {
+                    None
+                }
+                _ => panic!(),
+            }
+        })
+        .unwrap();
+    assert!(s.accept_review(&current(s), id, proposal).is_err());
+    s.focus_review(s.review_panel(id).unwrap().focus_target())
+        .unwrap();
+    s.accept_review(&current(s), id, proposal).unwrap();
+    assert_eq!(
+        s.file(id.document).unwrap().document().text(),
+        "private service_healthy other"
+    );
+    assert!(s.undo(id.document).unwrap());
+}
+
 #[test]
 fn a_redirect_retires_the_attempt_and_only_a_fresh_card_can_apply_the_edit() {
     let dir = fixture();
@@ -108,33 +143,9 @@ fn a_redirect_retires_the_attempt_and_only_a_fresh_card_can_apply_the_edit() {
         assert!(client.sent.try_recv().is_err());
         let id = prompt.confirm(s, Some(&plan)).unwrap();
         assert!(s.cancel_review(stale).is_err());
-        let mut body = client.sent.try_recv().unwrap().begin(head(200)).unwrap();
-        let bytes = envelopes::wire(&envelopes::records());
-        assert_eq!(body.write(bytes.as_bytes()), Ok(Flow::Ready));
-        body.finish(End::Complete).unwrap();
+        deliver_edit(client.sent.try_recv().unwrap());
         client.closed.try_recv().unwrap();
-        let proposal = (0..32)
-            .find_map(|_| {
-                let turn = s.step_responses().unwrap();
-                assert_eq!(turn.review, id);
-                match turn.result.unwrap() {
-                    ResponseStep::Delivery(DeliveryStep::Event(Event::Reviewing(p))) => Some(p),
-                    ResponseStep::Delivery(DeliveryStep::Event(
-                        Event::Receiving | Event::Ignored,
-                    )) => None,
-                    _ => panic!(),
-                }
-            })
-            .unwrap();
-        assert!(s.accept_review(&current(s), id, proposal).is_err());
-        s.focus_review(s.review_panel(id).unwrap().focus_target())
-            .unwrap();
-        s.accept_review(&current(s), id, proposal).unwrap();
-        assert_eq!(
-            s.file(id.document).unwrap().document().text(),
-            "private service_healthy other"
-        );
-        assert!(s.undo(id.document).unwrap());
+        approve_and_undo(s, id);
         s.save_plan(&mut plan).unwrap();
         assert_eq!(
             plan.task(task).unwrap().attempts()[0].outcome(),
