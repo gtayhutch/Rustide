@@ -195,6 +195,10 @@ impl Center {
 
     fn confirmation(&self, f: &mut Frame, decision: RecoveryDecision) {
         let entry = &self.rows[self.selected];
+        if let Some(destination) = &self.destination {
+            rescue_summary(f, entry, &destination.relative);
+            return;
+        }
         let (w, h) = f.size();
         let width = (w - 24).min(600);
         let x = (w - width) / 2;
@@ -205,6 +209,7 @@ impl Center {
         f.fill(Rect::new(0, 0, w, h), 0, INK);
         f.fill(Rect::new(x, y, width, 300), 12, PAPER);
         let (title, effect) = match decision {
+            Rescue => ("Rescue draft", "Enter a new workspace-relative file name."),
             Restore => (
                 "Restore draft?",
                 "Type the relative path. Disk stays unchanged.",
@@ -247,7 +252,7 @@ impl Center {
                 line.iter().collect::<String>(),
             );
         }
-        if decision == Restore {
+        if self.entering_path() {
             let b = Rect::new(left, y + 143, span, 40);
             f.fill(b, 5, if self.invalid { RUST } else { GREEN });
             f.fill(b.inset(2), 4, WHITE);
@@ -267,11 +272,16 @@ impl Center {
                 INK,
                 text,
             );
+            let purpose = if decision == Rescue {
+                "New file for"
+            } else {
+                "Type"
+            };
             control(
                 f,
                 b,
                 Path,
-                format!("Type {}, entered {}", entry.name, self.typed),
+                format!("{purpose} {}, entered {}", entry.name, self.typed),
                 false,
             );
         } else {
@@ -298,7 +308,18 @@ impl Center {
             LINE,
             INK,
         );
-        if self.ready() {
+        if self.action() == Some(ReviewPath) {
+            // Keep Review and Create horizontally separate across the
+            // worker round trip, even at the smallest supported width.
+            button(
+                f,
+                Rect::new(left + 124, y + 202, 126, 34),
+                ReviewPath,
+                "Review name",
+                GREEN,
+                WHITE,
+            );
+        } else if self.action() == Some(Confirm) {
             button(
                 f,
                 Rect::new(left + span - 149, y + 202, 149, 34),
@@ -311,8 +332,12 @@ impl Center {
         f.label(
             Rect::new(left, y + 248, span, 36),
             Font::Caption,
-            DIM,
-            entry.note,
+            if self.path_error.is_some() { RUST } else { DIM },
+            self.path_error.unwrap_or(if decision == Rescue {
+                "Use an existing folder. Review the name before creating."
+            } else {
+                entry.note
+            }),
         );
     }
 }
@@ -399,8 +424,13 @@ impl Entry {
             color,
             self.note,
         );
+        let step = if self.choices.len() == 3 {
+            ((span + 8) / 3).min(132)
+        } else {
+            132
+        };
         for (i, &choice) in self.choices.iter().enumerate() {
-            let b = Rect::new(x + (i as u32) * 132, action, 124, 34);
+            let b = Rect::new(x + (i as u32) * step, action, step - 8, 34);
             let (bg, fg) = if choice == Discard {
                 (0xf5e5df, RUST)
             } else {
@@ -409,4 +439,130 @@ impl Entry {
             button(f, b, Choose(choice), choice.label(), bg, fg);
         }
     }
+}
+
+fn rescue_summary(f: &mut Frame, entry: &Entry, destination: &str) {
+    let (w, h) = f.size();
+    let width = (w - 24).min(600);
+    let height = (h - 20).min(390);
+    let x = (w - width) / 2;
+    let y = (h - height) / 2;
+    let roomy = height == 390;
+    // At 480 px leave 440 for the label, forty cells and a right margin.
+    // Two 120-byte paths can each take three rows at the minimum size.
+    let pad = if width >= 540 { 24 } else { 8 };
+    let left = x + pad;
+    let span = width - 2 * pad;
+    f.fill(Rect::new(0, 0, w, h), 0, INK);
+    f.fill(Rect::new(x, y + 5, width, height), 12, 0x102326);
+    f.fill(Rect::new(x, y, width, height), 12, PAPER);
+    let head = y + if roomy { 16 } else { 4 };
+    f.label(
+        Rect::new(left, head, span, 30),
+        Font::Heading,
+        INK,
+        "Rescue draft to a new file?",
+    );
+    if roomy {
+        f.label(
+            Rect::new(left, head + 31, span, 25),
+            Font::Body,
+            DIM,
+            "The original file and private draft will stay unchanged.",
+        );
+    }
+    let warning = entry.damaged;
+    f.label(
+        Rect::new(left, head + if roomy { 64 } else { 30 }, span, 19),
+        Font::Caption,
+        if warning { RUST } else { DIM },
+        if warning {
+            format!("{}   ·   Draft may be older", entry.identity)
+        } else {
+            entry.identity.clone()
+        },
+    );
+    let first = y + if roomy { 108 } else { 56 };
+    let pitch = if roomy { 82 } else { 69 };
+    let indent = if width >= 540 { 84 } else { 34 };
+    let cols = ((span - indent - 6) / 10) as usize;
+    debug_assert!(cols >= 40);
+    for (i, (label, path, bg, fg)) in [
+        (
+            if indent == 84 { "Draft" } else { "From" },
+            entry.name.as_str(),
+            0xe8eeec,
+            DIM,
+        ),
+        (
+            if indent == 84 { "New file" } else { "To" },
+            destination,
+            MINT,
+            GREEN,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = first + i as u32 * pitch;
+        let row = pitch - 5;
+        f.fill(Rect::new(left, at, span, row), 6, bg);
+        let inset = if indent == 84 { 14 } else { 4 };
+        f.label(
+            Rect::new(left + inset, at, indent - inset, row),
+            Font::Caption,
+            fg,
+            label,
+        );
+        let lines = path.chars().count().div_ceil(cols) as u32;
+        let top = at + (row - 20 * lines) / 2;
+        let mut chars = path.chars();
+        for n in 0..lines {
+            let line: String = chars.by_ref().take(cols).collect();
+            f.label(
+                Rect::new(
+                    left + indent,
+                    top + n * 20,
+                    line.chars().count() as u32 * 10,
+                    20,
+                ),
+                Font::Source,
+                INK,
+                line,
+            );
+        }
+    }
+    let action = y + height - 98;
+    button(
+        f,
+        Rect::new(left, action, 112, 34),
+        Cancel,
+        "Cancel",
+        LINE,
+        INK,
+    );
+    let b = Rect::new(left + span - 140, action, 140, 34);
+    f.fill(b, 6, GREEN);
+    f.label(
+        Rect::new(b.x + 16, b.y, b.width - 20, b.height),
+        Font::Body,
+        WHITE,
+        "Create file",
+    );
+    control(
+        f,
+        b,
+        Confirm,
+        format!(
+            "Create workspace file {destination} from {}, {}. Keep the private draft.",
+            entry.name, entry.identity
+        ),
+        false,
+    );
+    f.label(
+        Rect::new(left, action + 46, span, 26),
+        Font::Caption,
+        DIM,
+        "The new file may appear in search and source control.",
+    );
 }

@@ -3,9 +3,9 @@
 use super::{FileError, Session, SourceInput, TabAction, TabRequest};
 use crate::planning::PlanError;
 use crate::workbench::{
-    CopyPlan,
+    CopyDestination,
     RecoveryDecision::*,
-    recovery::{Center, Entry, Receipt, Resolution},
+    recovery::{Center, Entry, Receipt},
 };
 use crate::workspace::{InterruptedPhase, RECOVERY_SLOTS};
 
@@ -37,7 +37,7 @@ impl Session {
                 .strip_prefix(self.explorer.root())
                 .ok()
                 .and_then(|p| p.to_str())
-                .filter(|name| CopyPlan::can_display(name));
+                .filter(|name| CopyDestination::can_display(name));
             let mut row = Entry::draft(
                 slot,
                 path,
@@ -113,13 +113,17 @@ impl Session {
             input.notice = Some(crate::workbench::SourceNotice::Stale);
             return (Err(error), input);
         }
-        let result = self.resolve_item(request.action, request.recovery.as_deref());
+        let mut page = request.recovery;
+        let result = self.resolve_item(request.action, page.as_deref_mut());
         if result.is_ok() && request.action == TabAction::Resolve(Restore) {
             let mut input = self.source_input();
             input.reveal = true;
             return (Ok(()), input);
         }
         let status = match (&result, request.action) {
+            (Ok(()), TabAction::Resolve(Rescue)) => {
+                "New workspace file created. Private draft kept."
+            }
             (Ok(()), TabAction::Resolve(Acknowledge)) => "Notice cleared. No run resumed.",
             (Ok(()), TabAction::Resolve(Publish)) => "Result recorded. Reload the board.",
             (Ok(()), TabAction::Resolve(Discard)) => "Private item discarded.",
@@ -127,14 +131,66 @@ impl Session {
             (Err(FileError::StaleView | FileError::StaleRecovery), _) => {
                 "Item changed. Review the refreshed list."
             }
+            (Err(FileError::InvalidJournal | FileError::InvalidRecoveryHome), _) => {
+                "Cannot verify private storage. Review the recovery data."
+            }
+            (
+                Err(FileError::AlreadyOpen | FileError::DestinationExists),
+                TabAction::PrepareRescue | TabAction::Resolve(Rescue),
+            ) => "Name taken or reserved. Choose a different name.",
+            (Err(_), TabAction::PrepareRescue) => "Use a new name in an existing workspace folder.",
+            (Err(_), TabAction::Resolve(Rescue)) => {
+                "Could not create file. Check the folder and retry."
+            }
             (Err(FileError::AlreadyOpen), _) => "Close the open file before restoring.",
             (Err(FileError::SessionFull), _) => "Close a tab before restoring.",
-            (Err(_), TabAction::Resolve(Restore)) => "Cannot verify original. Draft kept.",
+            (Err(_), TabAction::Resolve(Restore)) => {
+                "Cannot verify original. Use Rescue for a new file."
+            }
             (Err(FileError::UnsavedAttempts), _) => "Check earlier results and history limits.",
             (Err(_), TabAction::Resolve(Publish)) => "Check saved history before retrying.",
             (Err(_), _) => "Check private storage before retrying.",
         };
-        let mut input = self.capture_center(status);
+        let keep = match (&result, request.action, page.as_deref_mut()) {
+            (Ok(()), TabAction::PrepareRescue, Some(_)) => true,
+            (
+                Err(
+                    FileError::AlreadyOpen
+                    | FileError::DestinationExists
+                    | FileError::OutsideWorkspace
+                    | FileError::NotRegular
+                    | FileError::ScanLimit,
+                ),
+                TabAction::PrepareRescue,
+                Some(center),
+            ) => {
+                center.retry_path(status);
+                true
+            }
+            (
+                Err(
+                    FileError::RecoveryMismatch
+                    | FileError::Io(_)
+                    | FileError::AlreadyOpen
+                    | FileError::SessionFull,
+                ),
+                TabAction::Resolve(Restore),
+                Some(center),
+            )
+            | (Ok(()), TabAction::Resolve(Rescue), Some(center)) => {
+                center.finish_draft(status);
+                true
+            }
+            _ => false,
+        };
+        let mut input = if keep {
+            let mut input = self.source_input();
+            input.center = page.map(|center| *center);
+            input
+        } else {
+            drop(page);
+            self.capture_center(status)
+        };
         if let (Some(position), Some((_, view))) = (request.position, &mut input.file) {
             *view = position;
         }
@@ -144,13 +200,28 @@ impl Session {
     fn resolve_item(
         &mut self,
         action: TabAction,
-        resolution: Option<&Resolution>,
+        resolution: Option<&mut Center>,
     ) -> Result<(), FileError> {
-        let TabAction::Resolve(decision) = action else {
+        if action == TabAction::Recovery {
             return Ok(());
-        };
+        }
         let item = resolution.ok_or(FileError::StaleRecovery)?;
-        match (&item.receipt, decision) {
+        let receipt = item.receipt().ok_or(FileError::StaleRecovery)?;
+        if action == TabAction::PrepareRescue
+            && let Receipt::Draft(preview) = receipt
+        {
+            let destination = self.propose_rescue(preview, &item.typed)?;
+            item.review_destination(destination);
+            return Ok(());
+        }
+        let TabAction::Resolve(decision) = action else {
+            return Err(FileError::StaleView);
+        };
+        match (receipt, decision) {
+            (Receipt::Draft(preview), Rescue) => self.rescue_draft(
+                item.destination.as_ref().ok_or(FileError::StaleView)?,
+                preview,
+            ),
             (Receipt::Draft(preview), Restore) => self.restore(preview, &item.typed).map(|_| ()),
             (Receipt::Draft(preview), Discard) => self.discard(preview),
             (Receipt::Notice(notice), Acknowledge) => self.acknowledge_interruption(notice),

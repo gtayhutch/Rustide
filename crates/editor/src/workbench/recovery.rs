@@ -3,13 +3,14 @@
 mod draw;
 mod input;
 
-use super::{SourceInput, Target, frame::display_char};
+use super::{SourceInput, Target, frame::display_char, source::CopyDestination};
 use RecoveryControl::*;
 use RecoveryDecision::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryDecision {
     Restore,
+    Rescue,
     Acknowledge,
     Publish,
     Discard,
@@ -19,6 +20,7 @@ impl RecoveryDecision {
     fn label(self) -> &'static str {
         match self {
             Restore => "Restore",
+            Rescue => "Rescue…",
             Acknowledge => "Acknowledge",
             Publish => "Publish",
             Discard => "Discard",
@@ -34,6 +36,7 @@ pub enum RecoveryControl {
     Refresh,
     Close,
     Path,
+    ReviewPath,
     Cancel,
     Confirm,
 }
@@ -45,13 +48,6 @@ pub(crate) enum Receipt {
     Card(crate::workspace::RecoveredOutcome),
 }
 
-#[cfg(feature = "local-files")]
-pub(crate) struct Resolution {
-    pub receipt: Receipt,
-    pub plan: Option<Box<crate::planning::Plan>>,
-    pub typed: String,
-}
-
 pub(crate) struct Entry {
     category: &'static str,
     name: String,
@@ -59,6 +55,7 @@ pub(crate) struct Entry {
     detail: String,
     note: &'static str,
     change: Option<[String; 2]>,
+    damaged: bool,
     choices: &'static [RecoveryDecision],
     #[cfg(feature = "local-files")]
     pub receipt: Option<Box<Receipt>>,
@@ -80,6 +77,7 @@ impl Entry {
             detail,
             note,
             change: None,
+            damaged: false,
             choices,
             #[cfg(feature = "local-files")]
             receipt: None,
@@ -113,10 +111,10 @@ impl Entry {
             } else if path.is_none() {
                 "Review this path outside the center."
             } else {
-                "Restore opens a tab. Disk stays unchanged."
+                "Restore to a tab or rescue to a new file."
             },
             if path.is_some() {
-                &[Restore, Discard]
+                &[Restore, Rescue, Discard]
             } else {
                 &[]
             },
@@ -144,6 +142,7 @@ impl Entry {
             }
             out
         };
+        entry.damaged = damage;
         entry.change = Some([excerpt(saved), excerpt(local)]);
         entry
     }
@@ -186,7 +185,9 @@ pub(crate) struct Center {
     pub(super) focus: RecoveryControl,
     status: &'static str,
     decision: Option<RecoveryDecision>,
-    typed: String,
+    pub typed: String,
+    pub destination: Option<CopyDestination>,
+    path_error: Option<&'static str>,
     invalid: bool,
     #[cfg(feature = "local-files")]
     pub plan: Option<Box<crate::planning::Plan>>,
@@ -202,20 +203,70 @@ impl Center {
             status,
             decision: None,
             typed: String::new(),
+            destination: None,
+            path_error: None,
             invalid: false,
             #[cfg(feature = "local-files")]
             plan: None,
         }
     }
 
-    fn ready(&self) -> bool {
-        self.decision.is_some_and(|decision| {
-            decision != Restore || (!self.invalid && self.typed == self.rows[self.selected].name)
-        })
+    #[cfg(feature = "local-files")]
+    pub fn receipt(&self) -> Option<&Receipt> {
+        self.rows.get(self.selected)?.receipt.as_deref()
+    }
+
+    fn action(&self) -> Option<RecoveryControl> {
+        match self.decision? {
+            Restore if self.invalid || self.typed != self.rows[self.selected].name => None,
+            Rescue if self.destination.is_none() => {
+                (!self.invalid && !self.typed.is_empty()).then_some(ReviewPath)
+            }
+            _ => Some(Confirm),
+        }
+    }
+
+    fn entering_path(&self) -> bool {
+        matches!(self.decision, Some(Restore | Rescue)) && self.destination.is_none()
+    }
+
+    pub(crate) fn review_destination(&mut self, destination: CopyDestination) {
+        self.path_error = None;
+        self.destination = Some(destination);
+        self.focus = Cancel;
+        self.typed.clear();
+    }
+
+    #[cfg(feature = "local-files")]
+    pub fn retry_path(&mut self, reason: &'static str) {
+        self.path_error = Some(reason);
+        self.focus = Path;
+    }
+
+    #[cfg(feature = "local-files")]
+    pub fn finish_draft(&mut self, status: &'static str) {
+        self.cancel();
+        self.status = status;
     }
 }
 
 impl SourceInput {
+    /// Display the second rescue step without any session or filesystem authority.
+    pub fn rescue_preview(relative: &str) -> Result<Self, super::Error> {
+        if !CopyDestination::can_display(relative) {
+            return Err(super::Error::InvalidDestination);
+        }
+        let mut input = Self::recovery_preview();
+        let center = input.center.as_mut().expect("synthetic drafts");
+        center.decision = Some(Rescue);
+        center.review_destination(CopyDestination {
+            relative: relative.to_owned(),
+            #[cfg(feature = "local-files")]
+            parent: None,
+        });
+        Ok(input)
+    }
+
     /// Synthetic, unbound example. No private recovery data or worker authority.
     pub fn recovery_preview() -> Self {
         let mut input = Self::preview(

@@ -52,6 +52,7 @@ impl Workbench<'_> {
                 None
             }
             Input::Text(c) => {
+                center.path_error = None;
                 if !center.invalid {
                     if display_char(c) == '�' || center.typed.len() + c.len_utf8() > 120 {
                         center.typed.clear();
@@ -83,18 +84,16 @@ impl Workbench<'_> {
                 self.center = None;
                 self.tabs.submit(TabAction::Recovery);
             }
-            Some(Target::Recovery(Confirm)) if center.ready() => {
-                let decision = center.decision.unwrap();
-                self.tabs.submit(TabAction::Resolve(decision));
+            Some(Target::Recovery(id @ (ReviewPath | Confirm))) if center.action() == Some(id) => {
+                let action = if id == ReviewPath {
+                    TabAction::PrepareRescue
+                } else {
+                    TabAction::Resolve(center.decision.unwrap())
+                };
+                self.tabs.submit(action);
                 #[cfg(feature = "local-files")]
-                if let Tabs::Waiting(Some(request)) = &mut self.tabs
-                    && let Some(receipt) = center.rows[center.selected].receipt.take()
-                {
-                    request.recovery = Some(Box::new(Resolution {
-                        receipt: *receipt,
-                        typed: std::mem::take(&mut center.typed),
-                        plan: center.plan.take(),
-                    }));
+                if let Tabs::Waiting(Some(request)) = &mut self.tabs {
+                    request.recovery = self.center.take().map(Box::new);
                 }
                 self.center = None;
             }
@@ -103,7 +102,7 @@ impl Workbench<'_> {
             Some(Target::Recovery(Row(i))) => center.select(i, size),
             Some(Target::Recovery(Choose(action))) => {
                 center.decision = Some(action);
-                center.focus = if action == Restore { Path } else { Cancel };
+                center.focus = if center.entering_path() { Path } else { Cancel };
             }
             _ => {}
         }
@@ -112,8 +111,10 @@ impl Workbench<'_> {
 }
 
 impl Center {
-    fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self) {
+        self.path_error = None;
         self.decision = None;
+        self.destination = None;
         self.typed.clear();
         self.invalid = false;
         self.focus = Row(self.selected);
@@ -127,19 +128,20 @@ impl Center {
 
     fn key(&mut self, key: Key, size: (u32, u32)) {
         if key == Key::Backspace && self.focus == Path {
+            self.path_error = None;
             self.typed.pop();
             self.invalid = false;
             return;
         }
         if matches!(key, Key::Tab | Key::BackTab) {
             let mut order = Vec::with_capacity(5);
-            if let Some(decision) = self.decision {
-                if decision == Restore {
+            if self.decision.is_some() {
+                if self.entering_path() {
                     order.push(Path);
                 }
                 order.push(Cancel);
-                if self.ready() {
-                    order.push(Confirm);
+                if let Some(next) = self.action() {
+                    order.push(next);
                 }
             } else {
                 if let Some(row) = self.rows.get(self.selected) {

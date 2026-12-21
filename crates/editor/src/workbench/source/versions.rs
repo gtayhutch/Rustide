@@ -25,12 +25,17 @@ use FileControl::*;
 
 pub(crate) struct CopyPlan {
     pub tab: usize,
+    pub destination: CopyDestination,
+}
+
+/// The same reviewed name and pinned parent for editor and draft copies.
+pub(crate) struct CopyDestination {
     pub relative: String,
     #[cfg(feature = "local-files")]
     pub parent: Option<crate::workspace::Explorer>,
 }
 
-impl CopyPlan {
+impl CopyDestination {
     // Review every character, even in a 480 x 320 client.
     pub(crate) fn can_display(name: &str) -> bool {
         !name.is_empty()
@@ -85,15 +90,17 @@ impl SourceInput {
     }
 
     pub fn copy_preview(name: &str, local: Snapshot, relative: &str) -> Result<Self, Error> {
-        if !CopyPlan::can_display(relative) {
+        if !CopyDestination::can_display(relative) {
             return Err(Error::InvalidDestination);
         }
         let mut input = Self::preview(name, local, 0..0, true);
         input.extra = Some(FileViewInput::Copy(CopyPlan {
             tab: 0,
-            relative: relative.to_owned(),
-            #[cfg(feature = "local-files")]
-            parent: None,
+            destination: CopyDestination {
+                relative: relative.to_owned(),
+                #[cfg(feature = "local-files")]
+                parent: None,
+            },
         }));
         Ok(input)
     }

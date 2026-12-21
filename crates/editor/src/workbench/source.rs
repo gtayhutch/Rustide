@@ -4,7 +4,7 @@ mod draw;
 mod index;
 mod versions;
 pub use versions::FileControl;
-pub(crate) use versions::{CopyPlan, FileViewInput};
+pub(crate) use versions::{CopyDestination, CopyPlan, FileViewInput};
 
 use super::{Error, Key, PaneLayout, Rect, TabStrip, Target, Workbench};
 use crate::Snapshot;

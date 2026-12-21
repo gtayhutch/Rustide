@@ -90,6 +90,7 @@ impl Session {
                 }
             }
             TabAction::Recovery
+            | TabAction::PrepareRescue
             | TabAction::Resolve(_)
             | TabAction::Compare(_)
             | TabAction::PrepareCopy(_) => Err(FileError::StaleView),
@@ -201,7 +202,10 @@ impl Session {
     ) -> (Result<(), FileError>, SourceInput) {
         use SourceNotice::*;
         let action = request.action();
-        if matches!(action, TabAction::Recovery | TabAction::Resolve(_)) {
+        if matches!(
+            action,
+            TabAction::Recovery | TabAction::PrepareRescue | TabAction::Resolve(_)
+        ) {
             return self.recovery_request(request);
         }
         let previous = self.active;

@@ -6,6 +6,9 @@ use rustide_editor::workbench::{
 };
 use rustide_editor::workspace::Session;
 
+#[path = "recovery/rescue.rs"]
+mod rescue;
+
 fn apply(ui: &mut Workbench<'_>, s: &mut Session) -> Result<(), FileError> {
     let (result, update) = s.apply_source_request(ui.take_tab_request().unwrap());
     assert!(ui.take_tab_request().is_none());

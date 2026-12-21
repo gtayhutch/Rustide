@@ -20,7 +20,7 @@ pub use pane::{Pane, PaneLayout};
 pub use picker::MAX_FILTER_BYTES;
 pub use source::FileControl;
 #[cfg(feature = "local-files")]
-pub(crate) use source::{CopyPlan, FileViewInput};
+pub(crate) use source::{CopyDestination, CopyPlan, FileViewInput};
 pub use source::{SourceInput, SourceNotice, SourcePage, SourcePosition};
 pub use surface::{PaintAttempt, PaintResult, PaintWatch};
 #[cfg(feature = "local-files")]

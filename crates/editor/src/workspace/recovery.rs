@@ -419,6 +419,10 @@ impl RecoveryJournal {
         Ok(())
     }
 
+    pub(super) fn check_preview(&mut self, preview: &Recovery) -> Result<(), FileError> {
+        self.reviewed(preview).map(|_| ())
+    }
+
     fn reviewed(&mut self, preview: &Recovery) -> Result<(&mut Slot, usize), FileError> {
         self.check_binding()?;
         let slot = &mut self.slots[preview.slot];

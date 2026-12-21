@@ -62,7 +62,7 @@ fn confirm(f: &mut Frame, plan: &CopyPlan, source: &str) {
     let width = (w - 32).min(576);
     let x = (w - width) / 2;
     let cols = ((width - 64) / 10) as usize;
-    let lines = plan.relative.chars().count().div_ceil(cols) as u32;
+    let lines = plan.destination.relative.chars().count().div_ceil(cols) as u32;
     let height = 198 + lines * 24;
     let y = (h - height) / 2;
     f.fill(Rect::new(0, 0, w, h), 0, INK);
@@ -88,7 +88,7 @@ fn confirm(f: &mut Frame, plan: &CopyPlan, source: &str) {
         6,
         0xe4efeb,
     );
-    let mut chars = plan.relative.chars();
+    let mut chars = plan.destination.relative.chars();
     for row in 0..lines {
         let line: String = chars.by_ref().take(cols).collect();
         f.label(

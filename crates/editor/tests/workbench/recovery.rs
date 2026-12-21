@@ -137,3 +137,55 @@ fn list_pages_and_confirmation_controls_are_visible_disjoint_and_resize_safe() {
         assert!(ui.take_tab_request().is_none());
     }
 }
+
+#[test]
+fn rescue_displays_the_whole_destination_and_separates_review_from_creation() {
+    let name = "a".repeat(120);
+    assert!(SourceInput::rescue_preview(&(name.clone() + "b")).is_err());
+    for (w, h) in [(480, 320), (485, 324), (563, 409), (564, 410), (1040, 610)] {
+        let mut ui = center();
+        ui.resize(w, h).unwrap();
+        route(&mut ui, Input::Activate(Recovery(Choose(Rescue))));
+        for c in "new".chars() {
+            route(&mut ui, Input::Text(c));
+        }
+        let review = rect(&ui, Recovery(ReviewPath));
+        ui.set_source(
+            SourceInput::rescue_preview(&name)
+                .unwrap()
+                .prepare()
+                .unwrap(),
+        );
+        let create = rect(&ui, Recovery(Confirm));
+        assert!(review.x + review.width <= create.x);
+        assert_eq!(ui.frame().focus(), Some(Recovery(Cancel)));
+        let visible: String = ui
+            .frame()
+            .labels()
+            .iter()
+            .filter(|label| label.text.starts_with('a'))
+            .map(|label| label.text.as_str())
+            .collect();
+        assert_eq!(visible, name);
+        route(
+            &mut ui,
+            Input::Press {
+                x: review.x,
+                y: review.y,
+            },
+        );
+        route(
+            &mut ui,
+            Input::Release {
+                x: review.x,
+                y: review.y,
+            },
+        );
+        assert!(ui.take_tab_request().is_none());
+        let chosen = ui.capture(Input::Activate(Recovery(Confirm))).unwrap();
+        ui.set_active(false);
+        ui.set_active(true);
+        assert!(matches!(ui.dispatch(chosen), Err(Error::Stale)));
+        assert!(ui.capture(Input::Activate(Recovery(Confirm))).is_err());
+    }
+}

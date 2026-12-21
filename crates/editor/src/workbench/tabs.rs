@@ -20,6 +20,8 @@ pub enum TabDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabAction {
     Recovery,
+    /// Validate a proposed name without creating a file.
+    PrepareRescue,
     Resolve(super::RecoveryDecision),
     Select(usize),
     Close(usize, TabDecision),
@@ -37,7 +39,7 @@ pub enum TabAction {
 #[must_use]
 pub struct TabRequest {
     #[cfg(feature = "local-files")]
-    pub(crate) recovery: Option<Box<super::recovery::Resolution>>,
+    pub(crate) recovery: Option<Box<super::recovery::Center>>,
     pub(crate) copy: Option<super::source::CopyPlan>,
     pub(crate) action: TabAction,
     pub(crate) position: Option<super::SourcePosition>,
@@ -47,7 +49,7 @@ pub struct TabRequest {
 
 impl TabRequest {
     pub fn copy_destination(&self) -> Option<&str> {
-        Some(&self.copy.as_ref()?.relative)
+        Some(&self.copy.as_ref()?.destination.relative)
     }
     pub fn source_position(&self) -> Option<super::SourcePosition> {
         self.position
