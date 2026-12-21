@@ -2,6 +2,19 @@ use super::{
     Arc, Divider, Error, Input, Pane, PaneLayout, Pending, Target, layout, surface::Display,
 };
 
+/// Sanitize untrusted, single-line display text without changing the document.
+pub(super) fn display_char(c: char) -> char {
+    match c {
+        '\u{061c}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{feff}' => '�',
+        _ if c.is_control() => '�',
+        _ => c,
+    }
+}
+
 /// Half-open physical pixel rectangle. Host label drawing clips to this box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -44,6 +57,8 @@ pub struct Tile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Font {
+    /// Plain preformatted display cells. Preserve spaces and clip to bounds.
+    Source,
     Heading,
     Body,
     Code,
@@ -166,7 +181,11 @@ impl Frame {
         self.focus.and_then(|target| match target {
             Target::Service(_) => Some(Pane::Services),
             Target::Declaration | Target::Dependency(_) => Some(Pane::Dependencies),
-            Target::Tab(_) | Target::CloseTab(_) | Target::Decision(_) => None,
+            Target::Tab(_)
+            | Target::CloseTab(_)
+            | Target::Decision(_)
+            | Target::SourceLine(_)
+            | Target::Save => None,
         })
     }
 

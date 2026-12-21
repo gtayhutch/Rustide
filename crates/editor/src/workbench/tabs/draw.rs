@@ -8,7 +8,7 @@ const GREEN: u32 = 0x09675f;
 const ORANGE: u32 = 0xb04421;
 const PEACH: u32 = 0xffac7e;
 
-fn shorten(name: &str, limit: usize) -> String {
+pub(in crate::workbench) fn shorten(name: &str, limit: usize) -> String {
     if name.chars().count() <= limit {
         return name.to_owned();
     }

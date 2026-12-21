@@ -1,6 +1,7 @@
 //! Graphical commands enter through the same serialized session as edits,
 //! checkpoints, conflicts and review cancellation. No path-based lookup.
-use super::{CloseChoice, FileError, Session};
+use super::{CloseChoice, FileError, Session, ViewState};
+use crate::workbench::{SourceInput, SourceNotice, SourcePosition};
 use crate::workbench::{StripBinding, TabAction, TabDecision, TabRequest, TabStrip};
 use std::sync::Arc;
 
@@ -47,7 +48,41 @@ impl Session {
             return Err(FileError::StaleView);
         }
         match request.action {
-            TabAction::Select(i) => self.select_tab(binding.rows[i].id()),
+            TabAction::Select(i) => {
+                if let Some(position) = request.position {
+                    let id = self.active.ok_or(FileError::StaleView)?;
+                    let tab = self.tab(id)?;
+                    self.set_view(
+                        &tab,
+                        ViewState {
+                            top_byte: position.top_byte,
+                            horizontal_columns: position.horizontal_columns,
+                            ..tab.view()
+                        },
+                    )?;
+                }
+                self.select_tab(binding.rows[i].id())
+            }
+            TabAction::Navigate(i) | TabAction::Save(i) => {
+                let id = binding.rows[i].id();
+                if self.active != Some(id) {
+                    return Err(FileError::StaleView);
+                }
+                let pos = request.position.ok_or(FileError::StaleView)?;
+                if matches!(request.action, TabAction::Save(_)) {
+                    return self.save(id);
+                }
+                self.open[i].file.check_disk()?;
+                self.set_view(
+                    &self.tab(id)?,
+                    ViewState {
+                        anchor: pos.anchor,
+                        cursor: pos.cursor,
+                        top_byte: pos.top_byte,
+                        horizontal_columns: pos.horizontal_columns,
+                    },
+                )
+            }
             TabAction::Close(i, decision) => {
                 let row = binding
                     .rows
@@ -66,5 +101,83 @@ impl Session {
                 self.close(row, choice).map(|_| ())
             }
         }
+    }
+}
+
+impl Session {
+    /// Capture the active buffer explicitly. No file read or text scan.
+    pub fn source_input(&self) -> SourceInput {
+        let file = self
+            .open
+            .iter()
+            .find(|item| Some(item.file.document().id()) == self.active)
+            .map(|item| {
+                let view = item.view;
+                (
+                    item.file.document().snapshot(),
+                    SourcePosition {
+                        anchor: view.anchor,
+                        cursor: view.cursor,
+                        top_byte: view.top_byte,
+                        horizontal_columns: view.horizontal_columns,
+                    },
+                )
+            });
+        SourceInput {
+            reveal: false,
+            strip: self.tab_strip(),
+            file,
+            notice: None,
+        }
+    }
+
+    /// Validate the exact diagram action before capturing source text.
+    pub fn reveal_source(
+        &mut self,
+        view: &super::diagram::DiagramView,
+        request: crate::workbench::Reveal,
+    ) -> Result<SourceInput, FileError> {
+        self.reveal_workbench(view, request)?;
+        let mut source = self.source_input();
+        source.reveal = true;
+        Ok(source)
+    }
+
+    /// Return the authoritative snapshot even on refusal. Keep detailed
+    /// errors with the caller. Only a typed, redacted summary is displayed.
+    pub fn apply_source_request(
+        &mut self,
+        request: TabRequest,
+    ) -> (Result<(), FileError>, SourceInput) {
+        use SourceNotice::*;
+        let action = request.action();
+        let previous = self.active;
+        let position = request.position;
+        let result = self.apply_tab_request(request);
+        let mut update = self.source_input();
+        // Preserve the preview across a checked save or a background close.
+        // Stale or unverified navigation returns the actual editor selection.
+        if previous == self.active
+            && matches!(action, TabAction::Save(_) | TabAction::Close(..))
+            && matches!(result, Ok(()) | Err(FileError::Conflict(_)))
+            && let (Some(position), Some((_, view))) = (position, &mut update.file)
+        {
+            *view = position;
+        }
+        update.notice = match (&result, action) {
+            (Ok(()), TabAction::Save(_)) => Some(Saved),
+            (Ok(()), _) => None,
+            (Err(FileError::StaleView | FileError::StaleClose), _) => Some(Stale),
+            (Err(_), TabAction::Navigate(_)) => Some(NavigationFailed),
+            (
+                Err(FileError::Conflict(conflict)),
+                TabAction::Save(i) | TabAction::Close(i, TabDecision::Save),
+            ) => Some(Conflict {
+                tab: i + 1,
+                missing: conflict.disk.is_none(),
+            }),
+            (Err(_), _) => Some(Failed),
+        };
+        (result, update)
     }
 }

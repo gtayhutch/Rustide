@@ -2,7 +2,7 @@ use super::*;
 use rustide_editor::workbench::{Error, Input, Key, TabDecision, Target, Workbench};
 use rustide_editor::workspace::Session;
 
-fn send(ui: &mut Workbench<'_>, input: Input) {
+pub(super) fn send(ui: &mut Workbench<'_>, input: Input) {
     let pending = ui.capture(input).unwrap();
     assert!(ui.dispatch(pending).unwrap().is_none());
 }

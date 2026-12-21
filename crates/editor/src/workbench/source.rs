@@ -1,0 +1,297 @@
+//! Explicit read-only display of an immutable revision. All model coordinates
+//! are UTF-8 byte offsets. A display column can never authorize an edit.
+mod draw;
+mod index;
+
+use super::{Error, Key, PaneLayout, Rect, TabStrip, Target, Workbench};
+use crate::Snapshot;
+use index::Index;
+use std::ops::Range;
+
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const CODE_X: u32 = 108;
+const CELL: u32 = 10;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourcePosition {
+    pub anchor: usize,
+    pub cursor: usize,
+    pub top_byte: usize,
+    pub horizontal_columns: u32,
+}
+
+impl SourcePosition {
+    pub fn selection(self) -> Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+}
+
+/// Conflict tab numbers are one-based, including a failed background close.
+/// No disk contents, raw errors or absolute paths enter the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceNotice {
+    Conflict { tab: usize, missing: bool },
+    Saved,
+    Stale,
+    NavigationFailed,
+    Failed,
+}
+
+/// Snapshot captured alongside the strip on the session worker.
+pub struct SourceInput {
+    pub(crate) reveal: bool,
+    pub(crate) strip: TabStrip,
+    pub(crate) file: Option<(Snapshot, SourcePosition)>,
+    pub(crate) notice: Option<SourceNotice>,
+}
+
+pub struct SourcePage {
+    reveal: bool,
+    strip: TabStrip,
+    pane: Option<SourcePane>,
+}
+
+impl SourceInput {
+    /// Multi-tab demonstration with optional simulated feedback.
+    pub fn example(
+        files: &[(&str, bool)],
+        active: usize,
+        snapshot: Snapshot,
+        selection: Range<usize>,
+        notice: Option<SourceNotice>,
+    ) -> Result<Self, Error> {
+        let strip = TabStrip::preview(files, active)?;
+        let position = SourcePosition {
+            anchor: selection.start,
+            cursor: selection.end,
+            top_byte: selection.start,
+            horizontal_columns: 0,
+        };
+        Ok(Self {
+            reveal: true,
+            strip,
+            file: Some((snapshot, position)),
+            notice,
+        })
+    }
+
+    /// Synthetic, unbound preview. It cannot issue a session operation.
+    pub fn preview(name: &str, snapshot: Snapshot, selection: Range<usize>, dirty: bool) -> Self {
+        Self::example(&[(name, dirty)], 0, snapshot, selection, None).expect("one preview tab")
+    }
+
+    /// Run off the UI and session threads. Only this step walks the snapshot.
+    pub fn prepare(self) -> Result<SourcePage, Error> {
+        let pane = if let Some((snapshot, position)) = self.file {
+            let text = snapshot.text();
+            if text.len() > MAX_BYTES {
+                return Err(Error::SourceLimit);
+            }
+            if ![position.anchor, position.cursor, position.top_byte]
+                .iter()
+                .all(|&i| text.is_char_boundary(i))
+            {
+                return Err(Error::InvalidSelection);
+            }
+            let (path, dirty) = self.strip.active_file().ok_or(Error::InvalidTabs)?;
+            let index = Index::new(snapshot);
+            let first = index.locate(position.top_byte).row;
+            Some(SourcePane {
+                wheel_units: 0,
+                path: path.to_owned(),
+                dirty,
+                index,
+                position,
+                first,
+                notice: self.notice,
+            })
+        } else {
+            None
+        };
+        Ok(SourcePage {
+            reveal: self.reveal,
+            strip: self.strip,
+            pane,
+        })
+    }
+}
+
+impl Workbench<'_> {
+    pub(super) fn reset_wheel(&mut self) {
+        if let Some(source) = &mut self.source {
+            source.wheel_units = 0;
+        }
+    }
+    pub fn from_source(page: SourcePage, width: u32, height: u32) -> Result<Self, Error> {
+        let mut ui = Self::open(None, 0, width, height)?;
+        ui.set_source(page);
+        Ok(ui)
+    }
+
+    /// Publish serialized worker replies in order. Retire the old diagram,
+    /// prompt, gestures and pending paint before accepting source input.
+    pub fn set_source(&mut self, page: SourcePage) {
+        self.facts = None;
+        #[cfg(feature = "local-files")]
+        {
+            self.binding = None;
+        }
+        self.detail = None;
+        self.links.clear();
+        self.set_tabs(page.strip);
+        self.source = page.pane;
+        if let Some(source) = &mut self.source {
+            let size = self.frame.size();
+            let selection = source.position.selection();
+            let at = source.index.locate(selection.start);
+            if page.reveal {
+                source.first = at.row.saturating_sub(3);
+                source.reveal(size);
+            } else {
+                source.fit(size);
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn source_position(&self) -> Option<SourcePosition> {
+        Some(self.source.as_ref()?.position)
+    }
+
+    /// Zero-based physical lines. A trailing terminator adds an empty line.
+    pub fn source_lines(&self) -> Option<Range<usize>> {
+        Some(self.source.as_ref()?.viewport(self.frame.size()).visible())
+    }
+
+    pub fn source_notice(&self) -> Option<SourceNotice> {
+        self.source.as_ref()?.notice
+    }
+}
+
+pub(super) struct SourcePane {
+    wheel_units: i32,
+    path: String,
+    pub(super) dirty: bool,
+    index: Index,
+    position: SourcePosition,
+    first: usize,
+    notice: Option<SourceNotice>,
+}
+
+impl SourcePane {
+    fn viewport(&self, (w, h): (u32, u32)) -> PaneLayout {
+        let y = if self.notice.is_some() { 158 } else { 108 };
+        let mut pane = PaneLayout::new(Rect::new(0, y, w, h - y - 36), y + 6, 26, 0);
+        pane.fit(self.index.rows, self.first);
+        pane
+    }
+
+    fn columns(w: u32) -> usize {
+        ((w - CODE_X - 26) / CELL) as usize
+    }
+
+    fn max_left(&self, w: u32) -> u32 {
+        (self.index.widest + 1).saturating_sub(Self::columns(w)) as u32
+    }
+
+    pub(super) fn fit(&mut self, size: (u32, u32)) {
+        self.first = self.viewport(size).visible().start;
+        self.position.top_byte = self.index.start(self.first);
+        self.position.horizontal_columns =
+            self.position.horizontal_columns.min(self.max_left(size.0));
+    }
+
+    fn selected(&self) -> index::Mark {
+        self.index.locate(self.position.selection().start)
+    }
+
+    pub(super) fn focus(&self) -> Target {
+        Target::SourceLine(self.selected().start)
+    }
+
+    fn reveal(&mut self, size: (u32, u32)) {
+        let at = self.selected();
+        let mut pane = self.viewport(size);
+        pane.reveal(at.row);
+        self.first = pane.visible().start;
+        let left = self.position.horizontal_columns as usize;
+        let width = Self::columns(size.0);
+        if !(left..left + width).contains(&at.column) {
+            self.position.horizontal_columns = at.column.saturating_sub(width / 3) as u32;
+        }
+        self.fit(size);
+    }
+
+    pub(super) fn scroll(&mut self, size: (u32, u32), x: u32, y: u32, rows: i32) {
+        let mut pane = self.viewport(size);
+        if pane.bounds().contains(x, y) {
+            pane.scroll(rows);
+            self.first = pane.visible().start;
+            self.fit(size);
+        }
+    }
+
+    pub(super) fn wheel(&mut self, size: (u32, u32), x: u32, y: u32, units: i32) -> bool {
+        if !self.viewport(size).bounds().contains(x, y) {
+            self.wheel_units = 0;
+            return false;
+        }
+        let total = i64::from(self.wheel_units) + i64::from(units);
+        self.wheel_units = (total % 120) as i32;
+        let rows = (total / 120) as i32;
+        if rows == 0 {
+            return false;
+        }
+        self.scroll(size, x, y, rows);
+        true
+    }
+
+    pub(super) fn go_to(&mut self, at: usize, size: (u32, u32)) {
+        self.position.anchor = at;
+        self.position.cursor = at;
+        self.position.horizontal_columns = 0;
+        self.reveal(size);
+    }
+
+    /// Arrow and page movement preview a location. Only Enter requests
+    /// navigation. If the location is hidden, reveal it first.
+    pub(super) fn key(&mut self, key: Key, size: (u32, u32)) -> bool {
+        let at = self.selected();
+        let pane = self.viewport(size);
+        let last = self.index.rows - 1;
+        let left = self.position.horizontal_columns;
+        let row = match key {
+            Key::Home => 0,
+            Key::End => last,
+            Key::Up => at.row.saturating_sub(1),
+            Key::Down => (at.row + 1).min(last),
+            Key::PageDown | Key::PageUp => {
+                pane.page(Some(at.row), key == Key::PageDown).unwrap_or(0)
+            }
+            Key::Left | Key::Right => {
+                self.position.horizontal_columns = if key == Key::Left {
+                    left.saturating_sub(8)
+                } else {
+                    left.saturating_add(8).min(self.max_left(size.0))
+                };
+                return false;
+            }
+            Key::Enter => {
+                let columns = left as usize..left as usize + Self::columns(size.0);
+                if pane.visible().contains(&at.row) && columns.contains(&at.column) {
+                    return true;
+                }
+                self.reveal(size);
+                return false;
+            }
+            Key::Escape => {
+                self.notice = None;
+                self.fit(size);
+                return false;
+            }
+            _ => return false,
+        };
+        self.go_to(self.index.start(row), size);
+        false
+    }
+}

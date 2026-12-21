@@ -216,6 +216,10 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
     if ui.tabs.foreground(f) {
         return;
     }
+    if let Some(source) = &ui.source {
+        source.draw(f, &ui.tabs);
+        return;
+    }
     let Some(facts) = ui.facts else {
         ui.tabs.empty_body(f);
         return;

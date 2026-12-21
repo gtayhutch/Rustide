@@ -7,11 +7,13 @@ mod divider;
 mod frame;
 mod layout;
 mod pane;
+mod source;
 mod surface;
 mod tabs;
 pub use divider::Divider;
 pub use frame::{Font, Frame, Item, Label, Rect, Tile};
 pub use pane::{Pane, PaneLayout};
+pub use source::{SourceInput, SourceNotice, SourcePage, SourcePosition};
 pub use surface::{PaintAttempt, PaintResult, PaintWatch};
 #[cfg(feature = "local-files")]
 pub(crate) use tabs::StripBinding;
@@ -33,6 +35,8 @@ pub enum Error {
     Unpresented,
     Dragging,
     InvalidTabs,
+    SourceLimit,
+    InvalidSelection,
 }
 
 impl std::fmt::Display for Error {
@@ -47,6 +51,8 @@ impl std::fmt::Display for Error {
             Self::Unpresented => "Wait for a complete repaint of the current view.",
             Self::Dragging => "Finish or cancel the divider drag first.",
             Self::InvalidTabs => "Choose an active tab from at most four files.",
+            Self::SourceLimit => "The source pane supports up to 16 MiB.",
+            Self::InvalidSelection => "Choose UTF-8 boundaries within the captured source.",
         })
     }
 }
@@ -62,6 +68,9 @@ pub enum Target {
     Tab(usize),
     CloseTab(usize),
     Decision(TabDecision),
+    /// UTF-8 byte offset of the first byte in the displayed physical line.
+    SourceLine(usize),
+    Save,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +81,10 @@ pub enum Key {
     PreviousTab,
     /// Primary+W. A window close request is a separate host operation.
     CloseTab,
+    /// Primary+S in the source pane.
+    Save,
+    Left,
+    Right,
     Tab,
     BackTab,
     Up,
@@ -114,6 +127,12 @@ pub enum Input {
         y: u32,
         rows: i32,
     },
+    /// Signed fractions over the source body. 120 units advance one row.
+    SourceWheel {
+        x: u32,
+        y: u32,
+        units: i32,
+    },
     Key(Key),
     /// Invoke a currently visible semantic item.
     Activate(Target),
@@ -144,6 +163,7 @@ impl Reveal {
 pub struct Workbench<'a> {
     facts: Option<&'a Analysis>,
     tabs: tabs::Tabs,
+    source: Option<source::SourcePane>,
     #[cfg(feature = "local-files")]
     binding: Option<DiagramBinding>,
     selected: usize,
@@ -177,6 +197,7 @@ impl<'a> Workbench<'a> {
         let mut ui = Self {
             facts,
             tabs: tabs::Tabs::Absent,
+            source: None,
             #[cfg(feature = "local-files")]
             binding: None,
             selected,
@@ -254,6 +275,7 @@ impl<'a> Workbench<'a> {
     /// Minimize or failed layout suspends input immediately. The previous
     /// dimensions remain available until a valid resize resumes presentation.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        self.reset_wheel();
         self.pressed = None;
         self.cancel_drag();
         let result = self.frame.resize(width, height, self.preferred);
@@ -264,12 +286,18 @@ impl<'a> Workbench<'a> {
         if !self.suspended && self.facts.is_some() {
             self.show_focus();
         }
+        if !self.suspended
+            && let Some(source) = &mut self.source
+        {
+            source.fit(self.frame.size());
+        }
         self.refresh();
         result
     }
 
     /// Call on focus transitions even when the visible selection is unchanged.
     pub fn set_active(&mut self, active: bool) {
+        self.reset_wheel();
         self.cancel_drag();
         self.active = active;
         if !active {
@@ -318,7 +346,12 @@ impl<'a> Workbench<'a> {
 
     fn refresh(&mut self) {
         let focus = if self.active && !self.suspended {
-            self.tabs.focus(self.facts.map(|_| self.focus()))
+            let body = self
+                .source
+                .as_ref()
+                .map(|s| s.focus())
+                .or_else(|| self.facts.map(|_| self.focus()));
+            self.tabs.focus(body)
         } else {
             None
         };
@@ -341,6 +374,12 @@ impl<'a> Workbench<'a> {
             return Err(Error::Stale);
         }
         let held = self.pressed.take();
+        if !matches!(
+            pending.input,
+            Input::SourceWheel { .. } | Input::Move { .. }
+        ) {
+            self.reset_wheel();
+        }
         let reveal = match pending.input {
             Input::Move { .. } => {
                 self.pressed = held;
@@ -350,7 +389,23 @@ impl<'a> Workbench<'a> {
                 self.tabs.dismiss();
                 None
             }
+            Input::SourceWheel { x, y, units } => {
+                if !self.tabs.has_prompt()
+                    && let Some(source) = &mut self.source
+                    && source.wheel(self.frame.size(), x, y, units)
+                {
+                    self.refresh();
+                }
+                return Ok(None);
+            }
             Input::Scroll { x, y, rows } => {
+                if !self.tabs.has_prompt()
+                    && let Some(source) = &mut self.source
+                {
+                    source.scroll(self.frame.size(), x, y, rows);
+                    self.refresh();
+                    return Ok(None);
+                }
                 if self.frame.keyboard_pane().is_none() {
                     return Ok(None);
                 }
@@ -403,7 +458,11 @@ impl<'a> Workbench<'a> {
                 self.detail = Some(1 + self.links.iter().position(|&item| item == i)?);
                 self.facts?.dependencies()[i].target_source()
             }
-            Target::Tab(_) | Target::CloseTab(_) | Target::Decision(_) => {
+            Target::SourceLine(at) => {
+                self.source.as_mut()?.go_to(at, self.frame.size());
+                return None;
+            }
+            Target::Tab(_) | Target::CloseTab(_) | Target::Decision(_) | Target::Save => {
                 self.tabs.activate(id);
                 return None;
             }
@@ -420,9 +479,17 @@ impl<'a> Workbench<'a> {
         if self.tabs.handle_key(key) {
             return None;
         }
+        if let Some(source) = &mut self.source {
+            if key == Save && source.dirty {
+                self.tabs.activate(Target::Save);
+            } else if source.key(key, self.frame.size()) {
+                self.tabs.navigate();
+            }
+            return None;
+        }
         let facts = self.facts?;
         match key {
-            NextTab | PreviousTab | CloseTab => return None,
+            NextTab | PreviousTab | CloseTab | Save | Left | Right => return None,
             ResizeLeft | ResizeRight | ResetDivider => {
                 self.resize_key(key);
                 return None;

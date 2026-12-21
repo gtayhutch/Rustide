@@ -1,6 +1,7 @@
 //! Only a captured session snapshot can issue a file operation. Keep the
 //! visible labels separate from document identity and worker authority.
 mod draw;
+pub(super) use draw::shorten;
 
 use super::{Error, Key, Target, Workbench};
 #[cfg(feature = "local-files")]
@@ -20,6 +21,8 @@ pub enum TabDecision {
 pub enum TabAction {
     Select(usize),
     Close(usize, TabDecision),
+    Save(usize),
+    Navigate(usize),
 }
 
 /// Inspect the intent for offline simulations. The session accepts only the
@@ -27,11 +30,16 @@ pub enum TabAction {
 #[must_use]
 pub struct TabRequest {
     pub(crate) action: TabAction,
+    pub(crate) position: Option<super::SourcePosition>,
     #[cfg(feature = "local-files")]
     pub(crate) binding: Option<StripBinding>,
 }
 
 impl TabRequest {
+    pub fn source_position(&self) -> Option<super::SourcePosition> {
+        self.position
+    }
+
     pub fn action(&self) -> TabAction {
         self.action
     }
@@ -80,9 +88,7 @@ fn caption(value: &str) -> String {
     if start != 0 {
         out.push('…');
     }
-    for c in value[start..].chars() {
-        out.push(if c.is_control() || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}') {'�'} else {c});
-    }
+    out.extend(value[start..].chars().map(super::frame::display_char));
     out
 }
 
@@ -95,6 +101,12 @@ pub struct TabStrip {
 }
 
 impl TabStrip {
+    pub(super) fn active_file(&self) -> Option<(&str, bool)> {
+        self.entries
+            .get(self.active?)
+            .map(|entry| (entry.path.as_str(), entry.dirty))
+    }
+
     /// Synthetic data for the offline presenter. No file authority.
     pub fn preview(files: &[(&str, bool)], active: usize) -> Result<Self, Error> {
         if files.len() > LIMIT || active >= files.len() {
@@ -152,6 +164,7 @@ impl Workbench<'_> {
     /// Publish in session order, including after a failed worker operation.
     /// Replacing the snapshot retires every queued gesture and decision.
     pub fn set_tabs(&mut self, strip: TabStrip) {
+        self.source = None;
         self.pressed = None;
         self.cancel_drag();
         #[cfg(feature = "local-files")]
@@ -183,7 +196,11 @@ impl Workbench<'_> {
     /// host publishes a fresh strip, including on cancellation or failure.
     pub fn take_tab_request(&mut self) -> Option<TabRequest> {
         match &mut self.tabs {
-            Tabs::Waiting(request) => request.take(),
+            Tabs::Waiting(request) => {
+                let mut request = request.take()?;
+                request.position = self.source_position();
+                Some(request)
+            }
             _ => None,
         }
     }
@@ -222,6 +239,13 @@ impl Tabs {
             return;
         };
         let action = match (*prompt, target) {
+            (None, Target::Save) => {
+                let Some(i) = strip.active else { return };
+                if !strip.entries[i].dirty {
+                    return;
+                }
+                TabAction::Save(i)
+            }
             (None, Target::Tab(i)) if strip.active != Some(i) => TabAction::Select(i),
             (None, Target::CloseTab(i)) => {
                 let entry = &strip.entries[i];
@@ -240,10 +264,29 @@ impl Tabs {
             }
             _ => return,
         };
+        self.submit(action);
+    }
+
+    pub(super) fn navigate(&mut self) {
+        if let Self::Open {
+            strip,
+            prompt: None,
+        } = self
+            && let Some(i) = strip.active
+        {
+            self.submit(TabAction::Navigate(i));
+        }
+    }
+
+    fn submit(&mut self, action: TabAction) {
+        let Self::Open { strip: _strip, .. } = self else {
+            return;
+        };
         *self = Self::Waiting(Some(TabRequest {
             action,
+            position: None,
             #[cfg(feature = "local-files")]
-            binding: strip.binding.take(),
+            binding: _strip.binding.take(),
         }));
     }
 

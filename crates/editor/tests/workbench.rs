@@ -2,6 +2,8 @@
 
 #[path = "workbench/divider.rs"]
 mod divider;
+#[path = "workbench/source.rs"]
+mod source;
 #[path = "workbench/tabs.rs"]
 mod tabs;
 

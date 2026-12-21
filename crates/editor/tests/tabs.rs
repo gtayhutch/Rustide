@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "tabs/source.rs"]
+mod source;
 #[path = "tabs/strip.rs"]
 mod strip;
 mod support;

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Replay a source jump without a display, file access or a running service.
 //! Static previews include --svg, --compact, --scrolled, --divider,
-//! --resized, --tabs and --close.
+//! --resized, --tabs, --close, --source and --conflict.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
@@ -142,7 +142,9 @@ fn main() {
     let resized = mode.as_deref() == Some("--resized".as_ref());
     let scrolled = dragging || resized || mode.as_deref() == Some("--scrolled".as_ref());
     let close = mode.as_deref() == Some("--close".as_ref());
-    let tabs = close || mode.as_deref() == Some("--tabs".as_ref());
+    let conflict = mode.as_deref() == Some("--conflict".as_ref());
+    let source = conflict || mode.as_deref() == Some("--source".as_ref());
+    let tabs = source || close || mode.as_deref() == Some("--tabs".as_ref());
     let (w, h) = if scrolled || tabs {
         (1040, 610)
     } else if mode.as_deref() == Some("--compact".as_ref()) {
@@ -185,18 +187,34 @@ fn main() {
         assert_eq!(ui.frame().focus(), Some(Target::Dependency(0)));
     }
     if tabs {
-        ui.set_tabs(
-            TabStrip::preview(
-                &[
-                    ("src/main.rs", true),
-                    ("compose.yaml", true),
-                    ("src/routes.rs", false),
-                    ("tests/checkout.rs", false),
-                ],
+        let files = [
+            ("src/main.rs", true),
+            ("compose.yaml", true),
+            ("src/routes.rs", false),
+            ("tests/checkout.rs", false),
+        ];
+        ui.set_tabs(TabStrip::preview(&files, 1).unwrap());
+        if source {
+            use rustide_editor::workbench::{SourceInput, SourceNotice};
+            let event = ui.capture(Input::Key(Key::Enter)).unwrap();
+            let jump = ui.dispatch(event).unwrap().unwrap();
+            assert_eq!(jump.evidence().resolve(&input), Some("postgres"));
+            let notice = conflict.then_some(SourceNotice::Conflict {
+                tab: 2,
+                missing: false,
+            });
+            let page = SourceInput::example(
+                &files,
                 1,
+                document.snapshot(),
+                jump.evidence().range(),
+                notice,
             )
-            .unwrap(),
-        );
+            .unwrap()
+            .prepare()
+            .unwrap();
+            ui.set_source(page);
+        }
         if close {
             let event = ui.capture(Input::Key(Key::CloseTab)).unwrap();
             assert!(ui.dispatch(event).unwrap().is_none());
@@ -254,6 +272,7 @@ fn svg(frame: &Frame) {
             height,
         } = run.bounds;
         let (size, weight, family) = match run.font {
+            Font::Source => (16, 500, "Consolas, monospace"),
             Font::Caption => (12, 500, "Segoe UI, sans-serif"),
             Font::Body => (15, 500, "Segoe UI, sans-serif"),
             Font::Heading => (21, 700, "Segoe UI, sans-serif"),
@@ -264,8 +283,13 @@ fn svg(frame: &Frame) {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
+        let cells = if run.font == Font::Source {
+            format!(r#" xml:space="preserve" textLength="{width}" lengthAdjust="spacingAndGlyphs""#)
+        } else {
+            String::new()
+        };
         println!(
-            r##"<svg x="{x}" y="{y}" width="{width}" height="{height}" overflow="hidden"><text y="{}" font-family="{family}" font-weight="{weight}" font-size="{size}" fill="#{:06x}">{text}</text></svg>"##,
+            r##"<svg x="{x}" y="{y}" width="{width}" height="{height}" overflow="hidden"><text y="{}" font-family="{family}" font-weight="{weight}" font-size="{size}" fill="#{:06x}"{cells}>{text}</text></svg>"##,
             (height + size * 2 / 3) / 2,
             run.argb & 0xffffff
         );

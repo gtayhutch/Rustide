@@ -1,0 +1,227 @@
+use super::{CELL, CODE_X, SourceNotice, SourcePane};
+use crate::workbench::{
+    Font, Frame, Item, Rect, Target,
+    tabs::{Tabs, shorten},
+};
+
+const INK: u32 = 0x182e33;
+const PAPER: u32 = 0xf9faf7;
+const MUTED: u32 = 0x526965;
+const GREEN: u32 = 0x09675f;
+const ORANGE: u32 = 0xa63c19;
+
+impl SourcePane {
+    pub(in crate::workbench) fn draw(&self, f: &mut Frame, tabs: &Tabs) {
+        let (w, h) = f.size();
+        f.fill(Rect::new(0, 0, w, h), 0, PAPER);
+        tabs.header(f);
+        self.heading(f);
+        let pane = self.viewport(f.size());
+        let top = pane.bounds().y;
+        f.fill(Rect::new(0, top, 88, h - 36 - top), 0, 0xeff3f0);
+        f.fill(Rect::new(88, top, 1, h - 36 - top), 0, 0xd7e1dc);
+        let at = self.selected();
+        for (n, row) in pane.visible().enumerate() {
+            self.line(f, row, pane.row_y(n, false), at.row == row);
+        }
+        if let Some(thumb) = pane.thumb() {
+            f.fill(thumb, 2, GREEN);
+        }
+        let y = h - 36;
+        f.fill(Rect::new(0, y, w, 36), 0, INK);
+        f.label(
+            Rect::new(16, y, 225, 36),
+            Font::Caption,
+            0xa4e1c8,
+            format!("Line {}   ·   Byte {}", at.row + 1, at.at - at.start + 1),
+        );
+        if w >= 864 {
+            f.label(
+                Rect::new(240, y, w - 460, 36),
+                Font::Caption,
+                PAPER,
+                "↑ ↓  Line    ·    ← →  Pan    ·    PgUp / PgDn  Page    ·    Enter  Go to source",
+            );
+        }
+        f.label(
+            Rect::new(w - 206, y, 196, 36),
+            Font::Caption,
+            PAPER,
+            format!(
+                "Lines {}–{} of {}",
+                pane.visible().start + 1,
+                pane.visible().end,
+                self.index.rows
+            ),
+        );
+    }
+
+    fn heading(&self, f: &mut Frame) {
+        let w = f.width;
+        f.fill(Rect::new(0, 56, w, 52), 0, 0xe7efeb);
+        f.label(Rect::new(16, 56, 74, 52), Font::Caption, GREEN, "SOURCE");
+        f.label(
+            Rect::new(96, 56, w - 300, 52),
+            Font::Code,
+            INK,
+            shorten(&self.path, ((w - 300) / 10) as usize),
+        );
+        f.label(
+            Rect::new(w - 192, 56, 95, 52),
+            Font::Caption,
+            MUTED,
+            "PREVIEW",
+        );
+        if self.dirty {
+            let b = Rect::new(w - 90, 66, 74, 32);
+            f.fill(b, 6, GREEN);
+            f.label(Rect::new(b.x + 20, b.y, 52, 32), Font::Body, PAPER, "Save");
+            f.items.push(Item {
+                target: Target::Save,
+                bounds: b,
+                name: "Save active file".into(),
+                selected: false,
+            });
+        } else {
+            f.label(Rect::new(w - 76, 56, 70, 52), Font::Body, GREEN, "Saved");
+        }
+        let Some(notice) = self.notice else { return };
+        use SourceNotice::*;
+        let (title, detail) = match notice {
+            Conflict { tab, missing } => (
+                format!("Save conflict   ·   Tab {tab}"),
+                if missing {
+                    "File missing. Local edits kept. Save a copy before closing."
+                } else {
+                    "File changed on disk. Local edits kept. Review before saving."
+                },
+            ),
+            Saved => (
+                "File saved".into(),
+                "The editor has refreshed the saved version.",
+            ),
+            Stale => (
+                "View changed".into(),
+                "Check the current file and try again.",
+            ),
+            NavigationFailed => (
+                "Navigation stopped".into(),
+                "The file could not be verified. Check the version on disk.",
+            ),
+            Failed => (
+                "Operation incomplete".into(),
+                "Check the file and recovery state before trying again.",
+            ),
+        };
+        let (bg, fg) = if notice == Saved {
+            (0xd8eee5, GREEN)
+        } else {
+            (0xffe7d5, ORANGE)
+        };
+        f.fill(Rect::new(0, 108, w, 50), 0, bg);
+        f.fill(Rect::new(0, 108, 5, 50), 0, fg);
+        f.label(Rect::new(16, 110, w - 114, 23), Font::Body, fg, title);
+        f.label(Rect::new(16, 131, w - 32, 23), Font::Caption, INK, detail);
+        f.label(
+            Rect::new(w - 94, 110, 84, 23),
+            Font::Caption,
+            fg,
+            "Esc  Dismiss",
+        );
+    }
+
+    fn line(&self, f: &mut Frame, row: usize, y: u32, active: bool) {
+        let w = f.width;
+        let b = Rect::new(0, y, w - 14, 26);
+        let left = self.position.horizontal_columns as usize;
+        let right = left + Self::columns(w);
+        let mut mark = self.index.row(row, left);
+        let target = Target::SourceLine(mark.start);
+        let number = (row + 1).to_string();
+        if active {
+            f.fill(b, 0, 0xe0f1e9);
+            if f.focus == Some(target) {
+                f.fill(Rect::new(0, y, 4, 26), 0, GREEN);
+            }
+        }
+        let width = number.len() as u32 * 9;
+        f.label(
+            Rect::new(78 - width, y, width + 5, 26),
+            Font::Caption,
+            if active { GREEN } else { MUTED },
+            number,
+        );
+        f.items.push(Item {
+            target,
+            bounds: b,
+            name: format!("Line {}", row + 1),
+            selected: active,
+        });
+        let selection = self.position.selection();
+        let text = self.index.snapshot.text();
+        let mut parts = [String::new(), String::new(), String::new()];
+        let mut caret = None;
+        for c in text[mark.at..].chars() {
+            if mark.column >= right || matches!(c, '\r' | '\n') {
+                break;
+            }
+            let before = mark;
+            mark.advance(text, c);
+            if mark.column <= left || mark.column == before.column {
+                continue;
+            }
+            let part = if before.at < selection.start {
+                0
+            } else if before.at < selection.end {
+                1
+            } else {
+                2
+            };
+            if c == '\t' {
+                let count = mark.column.min(right) - before.column.max(left);
+                parts[part].extend(std::iter::repeat_n(' ', count));
+            } else {
+                parts[part].push(crate::workbench::frame::display_char(c));
+            }
+        }
+        if active && selection.is_empty() {
+            let column = self.selected().column;
+            if (left..right).contains(&column) {
+                caret = Some(CODE_X + CELL * (column - left) as u32);
+            }
+        }
+        let mut x = CODE_X;
+        for (i, run) in parts.into_iter().enumerate() {
+            if run.is_empty() {
+                continue;
+            }
+            let width = CELL * run.chars().count() as u32;
+            if i == 1 {
+                f.fill(Rect::new(x, y + 2, width, 22), 3, 0xffcb9f);
+                f.fill(Rect::new(x, y + 23, width, 2), 1, ORANGE);
+            }
+            f.label(
+                Rect::new(x, y, width, 26),
+                Font::Source,
+                if i == 1 { 0x67280e } else { INK },
+                run,
+            );
+            x += width;
+        }
+        if let Some(x) = caret {
+            f.fill(Rect::new(x, y + 3, 2, 20), 0, GREEN);
+        }
+        if left != 0 {
+            f.label(Rect::new(92, y, 14, 26), Font::Caption, MUTED, "‹");
+        }
+        if mark.column > right
+            || (mark.column == right
+                && text
+                    .as_bytes()
+                    .get(mark.at)
+                    .is_some_and(|c| !matches!(c, b'\r' | b'\n')))
+        {
+            f.label(Rect::new(w - 25, y, 12, 26), Font::Caption, MUTED, "›");
+        }
+    }
+}

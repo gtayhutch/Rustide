@@ -1,10 +1,10 @@
-//! A test parent kills a host with an outstanding setup worker or a focused
+//! A test parent kills a host during setup cleanup or on either side of
 //! edit approval. Only setup needs a sibling tied to the host's lifetime.
 use super::*;
 use rustide_editor::workspace::controls::{
     Action, ApprovalPrompt, CommandItem, Disabled, Invocation, Menu, Platform,
 };
-use rustide_editor::workspace::{InterruptedPhase, RecoveryWorker};
+use rustide_editor::workspace::{CheckpointState, InterruptedPhase, RecoveryWorker};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::process::{Command, Stdio};
@@ -19,6 +19,7 @@ enum Boundary {
     BeforePublication = b'A',
     Published = b'P',
     Approval = b'C',
+    Accepted = b'E',
 }
 
 fn accept_command(s: &Session) -> CommandItem {
@@ -68,14 +69,28 @@ fn hold_for_kill(mut input: impl Read) {
     assert_eq!(input.read(&mut [0]).unwrap(), 0);
 }
 
+// Only the original two attempt numbers cross the process boundary.
+fn hold_edit(input: impl Read, prior: ReviewId, id: ReviewId) {
+    let mut out = io::stdout().lock();
+    out.write_all(&[0]).unwrap();
+    for review in [prior, id] {
+        out.write_all(&review.run.attempt_number().unwrap().to_le_bytes())
+            .unwrap();
+    }
+    out.flush().unwrap();
+    drop(out);
+    hold_for_kill(input);
+}
+
 fn host() {
-    let mut input = io::stdin().lock();
+    let mut input = io::stdin();
     let mut signal = [0];
     input.read_exact(&mut signal).unwrap();
     let boundary = match signal[0] {
         b'A' => Boundary::BeforePublication,
         b'P' => Boundary::Published,
         b'C' => Boundary::Approval,
+        b'E' => Boundary::Accepted,
         _ => panic!("unknown host loss boundary"),
     };
 
@@ -97,7 +112,7 @@ fn host() {
     let worker = RecoveryWorker::start(&project, &home).unwrap();
     let mut client = Client::new(Ok(()));
     let options = client.options();
-    let (task, id) = run(&worker, move |s| {
+    let (task, prior, id) = run(&worker, move |s| {
         open(s);
         let mut plan = s.plan().unwrap();
         let task = plan.create("local task", "change").unwrap();
@@ -120,10 +135,10 @@ fn host() {
             .unwrap()
             .confirm(s, Some(&plan))
             .unwrap();
-        (task, id)
+        (task, prior, id)
     });
 
-    if boundary == Boundary::Approval {
+    if matches!(boundary, Boundary::Approval | Boundary::Accepted) {
         deliver_edit(client.sent.try_recv().unwrap());
         client.closed.try_recv().unwrap();
         let pending = run(&worker, move |s| {
@@ -138,15 +153,34 @@ fn host() {
             assert!(s.interrupted_reviews().unwrap().is_empty());
             prompt
         });
-        // Report only the durable attempt number. The decision and proposal
-        // stay in this process until the parent forcibly terminates it.
-        io::stdout().write_all(&[0]).unwrap();
-        io::stdout()
-            .write_all(&id.run.attempt_number().unwrap().to_le_bytes())
-            .unwrap();
-        io::stdout().flush().unwrap();
-        hold_for_kill(input);
-        assert_eq!(pending.review(), id);
+        if boundary == Boundary::Approval {
+            hold_edit(input, prior, id);
+            assert_eq!(pending.review(), id);
+            return;
+        }
+        run(&worker, move |s| {
+            pending.confirm(s).unwrap();
+            let doc = s.file(id.document).unwrap().document();
+            assert_eq!(doc.text(), "private service_healthy other");
+            assert!(doc.is_dirty());
+            assert_eq!(doc.undo_depth(), 1);
+            assert!(matches!(
+                s.status(id.document),
+                Ok(CheckpointState::Pending)
+            ));
+            assert!(s.take_review_cleanup_error().is_none());
+            assert!(s.interrupted_reviews().unwrap().is_empty());
+            let plan = s.plan().unwrap();
+            let reviews = s.card_reviews(&plan, task).unwrap();
+            assert_eq!(reviews.len(), 1);
+            assert_eq!(reviews[0].id, id);
+            assert_eq!(reviews[0].state, State::Accepted);
+            assert!(!reviews[0].published);
+            assert_eq!(plan.task(task).unwrap().attempts().len(), 1);
+            // Test-only crash barrier inside this command. The single writer
+            // cannot service even an overdue checkpoint before the kill.
+            hold_edit(input, prior, id);
+        });
         return;
     }
 
@@ -189,7 +223,7 @@ fn host() {
     hold_for_kill(input);
 }
 
-fn lose_host(root: &Path, boundary: Boundary) -> Option<u64> {
+fn lose_host(root: &Path, boundary: Boundary) -> Option<(u64, u64)> {
     let exe = std::env::current_exe().unwrap();
     let child = |role: &str| {
         let mut cmd = Command::new(&exe);
@@ -208,15 +242,17 @@ fn lose_host(root: &Path, boundary: Boundary) -> Option<u64> {
     let mut signal = process.stdin.take().unwrap();
     let lifetime = process.stdout.take().unwrap();
     let mut host = Helper::watch(process);
-    if boundary == Boundary::Approval {
+    if matches!(boundary, Boundary::Approval | Boundary::Accepted) {
         signal.write_all(&[boundary as u8]).unwrap();
         assert!(host.ready() && host.running());
         assert!(!host.finish(true));
         let mut output = after_banner(io::BufReader::new(lifetime));
-        let mut number = [0; 8];
-        output.read_exact(&mut number).unwrap();
+        let mut prior = [0; 8];
+        let mut current = [0; 8];
+        output.read_exact(&mut prior).unwrap();
+        output.read_exact(&mut current).unwrap();
         assert_eq!(output.read(&mut [0]).unwrap(), 0);
-        return Some(u64::from_le_bytes(number));
+        return Some((u64::from_le_bytes(prior), u64::from_le_bytes(current)));
     }
     let mut setup = Helper::watch(
         child("worker")
@@ -266,15 +302,21 @@ fn host_loss_with_a_focused_edit_approval_never_restores_the_decision() {
     verify_recovery(Boundary::Approval);
 }
 
+#[test]
+fn host_loss_after_acceptance_before_checkpoint_or_card_save_leaves_no_durable_edit() {
+    verify_recovery(Boundary::Accepted);
+}
+
 fn verify_recovery(boundary: Boundary) {
     let dir = Fixture::new();
     let root = dir.root.join("loss");
     fs::create_dir(&root).unwrap();
-    let expected_attempt = lose_host(&root, boundary);
+    let expected_attempts = lose_host(&root, boundary);
     let publish = boundary == Boundary::Published;
     let phase = match boundary {
-        Boundary::BeforePublication | Boundary::Published => InterruptedPhase::Running,
-        Boundary::Approval => InterruptedPhase::Reviewing,
+        Boundary::BeforePublication | Boundary::Published => Some(InterruptedPhase::Running),
+        Boundary::Approval => Some(InterruptedPhase::Reviewing),
+        Boundary::Accepted => None,
     };
     let project = root.join("project");
     let file = project.join("file");
@@ -287,57 +329,69 @@ fn verify_recovery(boundary: Boundary) {
         assert!(!log.windows(text.len()).any(|part| part == text.as_bytes()));
     }
     let mut worker = RecoveryWorker::start(&project, &home).unwrap();
-    let (old, prior) = run(&worker, move |s| {
+    let (old, prior, lost) = run(&worker, move |s| {
         assert!(s.active_tab().is_none() && s.step_responses().is_none());
         for slot in 0..RECOVERY_SLOTS {
             assert!(s.inspect(slot).unwrap().is_none());
         }
         let mut records = s.interrupted_reviews().unwrap();
-        assert_eq!(records.len(), 1);
-        let notice = records.pop().unwrap();
-        assert_eq!(notice.phase(), phase);
-        if let Some(number) = expected_attempt {
-            assert_eq!(notice.attempt_number(), number);
-        }
-        assert_eq!(notice.revision(), 0);
+        // Confirmed acceptance retires the notice. Only a separate
+        // checkpoint or save could have made that accepted text durable.
+        assert_eq!(records.len(), usize::from(phase.is_some()));
+        let notice = records.pop();
+        assert_eq!(notice.as_ref().map(|n| n.phase()), phase);
         let plan = s.plan().unwrap();
         assert_eq!(plan.tasks().len(), 1);
         let task = &plan.tasks()[0];
         assert!(s.card_reviews(&plan, task.id()).unwrap().is_empty());
         assert_eq!(task.attempts().len(), 1 + usize::from(publish));
+        let prior = task.attempts()[0].number();
+        let lost = if let Some((first, number)) = expected_attempts {
+            assert_eq!(prior, first);
+            number
+        } else {
+            notice.as_ref().unwrap().attempt_number()
+        };
+        if let Some(n) = &notice {
+            assert_eq!(n.revision(), 0);
+            assert_eq!(n.attempt_number(), lost);
+        }
         if publish {
             assert_eq!(task.attempts()[1].outcome(), Outcome::Interrupted);
-            assert_eq!(task.attempts()[1].number(), notice.attempt_number());
+            assert_eq!(task.attempts()[1].number(), lost);
         }
         assert_eq!(task.attempts()[0].outcome(), Outcome::Cancelled);
-        assert!(task.attempts()[0].number() < notice.attempt_number());
-        (notice, task.attempts()[0].number())
+        assert!(prior < lost);
+        (notice, prior, lost)
     });
     // Inspecting the notice does not consume it.
-    let interrupted = old.attempt_number();
     worker.shutdown().unwrap();
     let mut worker = RecoveryWorker::start(&project, &home).unwrap();
     let accepted = run(&worker, move |s| {
         assert!(s.active_tab().is_none() && s.step_responses().is_none());
-        assert!(matches!(
-            s.acknowledge_interruption(&old),
-            Err(FileError::StaleRecovery)
-        ));
+        if let Some(n) = &old {
+            assert!(matches!(
+                s.acknowledge_interruption(n),
+                Err(FileError::StaleRecovery)
+            ));
+        }
         let records = s.interrupted_reviews().unwrap();
-        assert_eq!(records.len(), 1);
-        let notice = &records[0];
-        assert_eq!(notice.attempt_number(), old.attempt_number());
-        assert_eq!(notice.phase(), phase);
-        assert_eq!(notice.revision(), old.revision());
+        assert_eq!(records.len(), usize::from(old.is_some()));
         open(s);
         let doc = current(s).id();
-        assert!(notice.matches_file(s.file(doc).unwrap().file_id()));
         assert!(s.tab_review(doc).unwrap().is_none());
         assert_eq!(accept_command(s).disabled(), Some(Disabled::NoReview));
         assert_eq!(s.file(doc).unwrap().document().text(), TEXT);
         assert_eq!(s.file(doc).unwrap().document().undo_depth(), 0);
-        s.acknowledge_interruption(notice).unwrap();
-        assert!(s.acknowledge_interruption(notice).is_err());
+        assert!(matches!(s.status(doc), Ok(CheckpointState::Clean)));
+        if let Some(notice) = records.first() {
+            assert_eq!(notice.attempt_number(), lost);
+            assert_eq!(Some(notice.phase()), phase);
+            assert_eq!(notice.revision(), 0);
+            assert!(notice.matches_file(s.file(doc).unwrap().file_id()));
+            s.acknowledge_interruption(notice).unwrap();
+            assert!(s.acknowledge_interruption(notice).is_err());
+        }
         assert!(s.interrupted_reviews().unwrap().is_empty() && s.step_responses().is_none());
 
         let mut fresh = Client::new(Ok(()));
@@ -349,7 +403,7 @@ fn verify_recovery(boundary: Boundary) {
             .unwrap();
         assert!(fresh.sent.try_recv().is_err());
         let retry = prompt.confirm(s, Some(&plan)).unwrap();
-        assert!(retry.run.attempt_number().unwrap() > notice.attempt_number());
+        assert!(retry.run.attempt_number().unwrap() > lost);
         deliver_edit(fresh.sent.try_recv().unwrap());
         fresh.closed.try_recv().unwrap();
         let stale = unapproved_edit(s, retry);
@@ -388,7 +442,7 @@ fn verify_recovery(boundary: Boundary) {
         assert_eq!(attempts[0].outcome(), Outcome::Cancelled);
         if publish {
             assert_eq!(attempts[1].outcome(), Outcome::Interrupted);
-            assert_eq!(attempts[1].number(), interrupted);
+            assert_eq!(attempts[1].number(), lost);
         }
         let last = attempts.last().unwrap();
         assert_eq!(last.number(), accepted);
