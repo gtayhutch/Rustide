@@ -1,7 +1,7 @@
 //! Trial contract for a native text control displaying an exact UTF-8 slice.
 //! Only committed replacements cross this boundary. Composition stays in the view.
 
-use rustide_editor::{Document, Edit, EditError, Snapshot};
+use rustide_editor::{Document, DocumentId, EditError, Snapshot};
 use std::ops::Range;
 
 const MAX_VIEW_BYTES: usize = 64 * 1024;
@@ -16,14 +16,23 @@ pub enum InputError {
 }
 
 pub struct PendingEdit {
-    base: Snapshot,
+    // Once the range has been translated, retaining the entire snapshot here
+    // would force copy-on-write on every keystroke.
+    document: DocumentId,
+    revision: u64,
     bytes: Range<usize>,
     text: String,
 }
 
 impl PendingEdit {
     pub fn apply(self, editor: &mut Document) -> Result<(), EditError> {
-        editor.apply(&self.base, &[Edit::new(self.bytes, &self.text)])
+        if self.document != editor.id() {
+            return Err(EditError::WrongDocument);
+        }
+        if self.revision != editor.revision() {
+            return Err(EditError::StaleRevision);
+        }
+        editor.replace(self.bytes, &self.text)
     }
 }
 
@@ -82,7 +91,8 @@ pub fn prepare(
     }
     let text = String::from_utf16(&units).map_err(|_| InputError::InvalidUtf16)?;
     Ok(PendingEdit {
-        base,
+        document: base.id(),
+        revision: base.revision(),
         bytes: start..end,
         text,
     })
@@ -91,6 +101,20 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepared_edit_does_not_force_a_second_full_buffer_copy() {
+        let mut doc = Document::new(&"a".repeat(100_000));
+        // Separate the working text from the saved snapshot first.
+        doc.replace(0..1, "b").unwrap();
+        let allocation = doc.text().as_ptr();
+        let edit = prepare(doc.snapshot(), 0..1, 0, 1, 1, |_| Some(b'c'.into())).unwrap();
+        edit.apply(&mut doc).unwrap();
+        assert!(doc.text().starts_with("ca"));
+        assert!(std::ptr::eq(allocation, doc.text().as_ptr()));
+        assert!(doc.undo().unwrap());
+        assert!(doc.text().starts_with("ba"));
+    }
 
     #[test]
     fn exact_text_and_one_undo_for_a_scrolled_view() {

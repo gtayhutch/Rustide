@@ -1,15 +1,35 @@
 #![forbid(unsafe_code)]
 
-//! Check the comparison inputs offline. This program uses logical time and
-//! exercises no graphics driver, native event loop or real provider.
+//! Check the comparison inputs offline. Use `--paced` for the real-time stream
+//! or `--measure` for five accelerated repetitions. No graphics or provider.
 
 mod fixture;
 mod native;
+mod replay;
 
 use fixture::{CANCEL_AT, document, edges, files, messages, updates};
 use rustide_editor::Document;
 
 fn main() {
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|arg| arg.to_str())
+    {
+        Some("--paced") => replay::run(true, true),
+        Some("--measure") => {
+            for _ in 0..5 {
+                replay::run(false, true);
+            }
+        }
+        _ => {
+            check_fixture();
+            replay::run(false, false);
+        }
+    }
+}
+
+fn check_fixture() {
     let original = document();
     let mut editor = Document::new(&original);
     let mut history: Vec<_> = messages().collect();
@@ -74,7 +94,12 @@ mod tests {
 
     #[test]
     fn replay_preserves_the_large_document() {
-        main();
+        check_fixture();
+    }
+
+    #[test]
+    fn edits_and_history_interleave_with_the_bounded_stream() {
+        replay::run(false, false);
     }
 
     #[test]

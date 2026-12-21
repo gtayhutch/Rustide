@@ -1,0 +1,66 @@
+name: Desktop replay
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/desktop-replay.yml
+      - crates/editor/examples/desktop/**
+      - crates/editor/src/lib.rs
+      - crates/editor/src/transaction.rs
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            host: aarch64-apple-darwin
+          - os: windows-2025
+            host: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Verify the in-memory graph before compilation
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: |
+          rustc -vV
+          cargo -V
+          python_cmd=python3
+          if [ "$RUNNER_OS" = Windows ]; then python_cmd=python; fi
+          "$python_cmd" - <<'PY'
+          import json, os, platform, subprocess
+          print(platform.platform(), platform.machine())
+          host = os.environ["EXPECTED_HOST"]
+          compiler = subprocess.check_output(["rustc", "-vV"], text=True)
+          if f"host: {host}" not in compiler.splitlines():
+              raise SystemExit("Unexpected compiler host")
+          graph = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--format-version", "1", "--locked",
+              "--no-default-features", "--filter-platform", host
+          ]))
+          packages = graph["packages"]
+          if len(packages) != 1 or packages[0]["name"] != "rustide-editor" or packages[0]["source"] is not None:
+              raise SystemExit("Review the changed editor graph before compilation")
+          if any(set(t["kind"]) - {"lib", "example", "test"} for t in packages[0]["targets"]):
+              raise SystemExit("Review the changed targets before compilation")
+          PY
+          cargo tree --locked --offline --no-default-features --edges normal,build,dev,features
+      - name: Exercise the desktop model under streaming load
+        run: |
+          flags=(--locked --offline --release --no-default-features --example desktop)
+          cargo test "${flags[@]}"
+          cargo run "${flags[@]}" -- --measure
+          cargo run "${flags[@]}" -- --paced
