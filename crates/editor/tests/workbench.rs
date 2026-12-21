@@ -6,6 +6,8 @@ mod divider;
 mod source;
 #[path = "workbench/tabs.rs"]
 mod tabs;
+#[path = "workbench/versions.rs"]
+mod versions;
 
 use rustide_editor::Document;
 use rustide_editor::compose::{Analysis, Input as Source};

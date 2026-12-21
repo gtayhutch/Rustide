@@ -179,12 +179,90 @@ fn disclosed_card_uses_the_durable_review_and_normal_undo_path() {
             Outcome::Accepted
         );
         assert_eq!(host.log.lock().unwrap().closed, 1);
-        assert!(matches!(
-            s.close_tab(id.document).unwrap(),
-            TabClose::Closed
-        ));
+        let TabClose::NeedsDecision(request) = s.close_tab(id.document).unwrap() else {
+            panic!("the protected draft remains after undo")
+        };
+        assert!(!request.is_dirty() && request.has_recovery());
+        assert_eq!(
+            s.inspect(0).unwrap().unwrap().text(),
+            "private service_healthy other"
+        );
+        assert!(s.close(request, CloseChoice::Discard).unwrap());
     });
     worker.shutdown().unwrap();
+}
+
+#[test]
+fn full_recovery_refuses_approval_without_applying_or_publishing_success() {
+    use rustide_editor::workspace::{FileError, RECOVERY_SLOTS};
+    let dir = fixture();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        for slot in 0..RECOVERY_SLOTS {
+            let id = s.open_tab("file").unwrap();
+            s.replace(id, 0..0, &slot.to_string()).unwrap();
+            s.close(s.request_close(id).unwrap(), CloseChoice::KeepRecovery)
+                .unwrap();
+        }
+        open(s);
+        let doc = current(s).id();
+        s.replace(doc, 0..0, "redo ").unwrap();
+        assert!(s.undo(doc).unwrap());
+        let mut plan = s.plan().unwrap();
+        let task = plan.create("Local title", "Wait for db").unwrap();
+        s.save_plan(&mut plan).unwrap();
+        let host = Host::default();
+        let focus = plan.focus_card(task).unwrap();
+        let prompt = s
+            .prepare_card_response(&plan, focus, &current(s), options(&host))
+            .unwrap();
+        let id = prompt.confirm(s, Some(&plan)).unwrap();
+        let turn = host.log.lock().unwrap().sent[0].0;
+        let Event::Reviewing(proposal) = deliver(s, id, turn).unwrap() else {
+            panic!()
+        };
+        s.focus_review(s.review_panel(id).unwrap().focus_target())
+            .unwrap();
+        let before = current(s);
+        assert!(matches!(
+            s.accept_review(&before, id, proposal),
+            Err(ReviewError::File(FileError::JournalFull))
+        ));
+        assert!(s.accept_review(&before, id, proposal).is_err());
+        assert!(s.accept_review(&current(s), id, proposal).is_err());
+        assert_eq!(
+            s.review_panel(id).unwrap().state,
+            State::Failed(Failure::RecoveryFailed)
+        );
+        assert!(s.interrupted_reviews().unwrap().is_empty());
+        assert_eq!(current(s).view(), before.view());
+        let file = s.file(doc).unwrap().document();
+        assert_eq!(file.text(), TEXT);
+        assert_eq!(file.revision(), before.revision());
+        assert_eq!((file.undo_depth(), file.redo_depth()), (0, 1));
+        for slot in 0..RECOVERY_SLOTS {
+            assert_eq!(
+                s.inspect(slot).unwrap().unwrap().text(),
+                format!("{slot}{TEXT}")
+            );
+        }
+        s.save_plan(&mut plan).unwrap();
+        assert_eq!(
+            plan.task(task).unwrap().attempts()[0].outcome(),
+            Outcome::Failed
+        );
+        assert!(s.redo(doc).unwrap());
+        assert_eq!(
+            s.file(doc).unwrap().document().text(),
+            format!("redo {TEXT}")
+        );
+        close(s);
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(
+        std::fs::read(dir.project.join("file")).unwrap(),
+        TEXT.as_bytes()
+    );
 }
 
 fn tab_prompt(s: &mut Session, host: &Host) -> ResponsePrompt<Host> {

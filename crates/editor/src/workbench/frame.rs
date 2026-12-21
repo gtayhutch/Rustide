@@ -185,6 +185,7 @@ impl Frame {
             | Target::CloseTab(_)
             | Target::Decision(_)
             | Target::SourceLine(_)
+            | Target::File(_)
             | Target::Save => None,
         })
     }

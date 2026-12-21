@@ -2,6 +2,9 @@
 //! are UTF-8 byte offsets. A display column can never authorize an edit.
 mod draw;
 mod index;
+mod versions;
+pub use versions::FileControl;
+pub(crate) use versions::{CopyPlan, FileViewInput};
 
 use super::{Error, Key, PaneLayout, Rect, TabStrip, Target, Workbench};
 use crate::Snapshot;
@@ -34,11 +37,16 @@ pub enum SourceNotice {
     Saved,
     Stale,
     NavigationFailed,
+    Copied,
+    DestinationTaken,
+    CopyFailed,
+    ComparisonFailed,
     Failed,
 }
 
 /// Snapshot captured alongside the strip on the session worker.
 pub struct SourceInput {
+    pub(crate) extra: Option<FileViewInput>,
     pub(crate) reveal: bool,
     pub(crate) strip: TabStrip,
     pub(crate) file: Option<(Snapshot, SourcePosition)>,
@@ -69,6 +77,7 @@ impl SourceInput {
         };
         Ok(Self {
             reveal: true,
+            extra: None,
             strip,
             file: Some((snapshot, position)),
             notice,
@@ -97,6 +106,8 @@ impl SourceInput {
             let index = Index::new(snapshot);
             let first = index.locate(position.top_byte).row;
             Some(SourcePane {
+                active: self.strip.active().ok_or(Error::InvalidTabs)?,
+                extra: self.extra.map(|v| v.prepare(&self.strip)).transpose()?,
                 wheel_units: 0,
                 path: path.to_owned(),
                 dirty,
@@ -169,6 +180,8 @@ impl Workbench<'_> {
 }
 
 pub(super) struct SourcePane {
+    active: usize,
+    extra: Option<versions::FileView>,
     wheel_units: i32,
     path: String,
     pub(super) dirty: bool,
@@ -206,6 +219,9 @@ impl SourcePane {
     }
 
     pub(super) fn focus(&self) -> Target {
+        if let Some(view) = &self.extra {
+            return Target::File(view.focus());
+        }
         Target::SourceLine(self.selected().start)
     }
 
@@ -223,6 +239,9 @@ impl SourcePane {
     }
 
     pub(super) fn scroll(&mut self, size: (u32, u32), x: u32, y: u32, rows: i32) {
+        if let Some(view) = &mut self.extra {
+            return view.scroll(size, x, y, rows);
+        }
         let mut pane = self.viewport(size);
         if pane.bounds().contains(x, y) {
             pane.scroll(rows);
@@ -232,7 +251,11 @@ impl SourcePane {
     }
 
     pub(super) fn wheel(&mut self, size: (u32, u32), x: u32, y: u32, units: i32) -> bool {
-        if !self.viewport(size).bounds().contains(x, y) {
+        let inside = self.extra.as_ref().map_or_else(
+            || self.viewport(size).bounds().contains(x, y),
+            |view| view.contains(size, x, y),
+        );
+        if !inside {
             self.wheel_units = 0;
             return false;
         }

@@ -223,12 +223,22 @@ impl RecoveryJournal {
 
     /// Re-read the exact draft before dropping the last live copy.
     pub(super) fn verify_checkpoint(&mut self, file: &FileBuffer) -> Result<(), FileError> {
+        self.verify_text(file, file.document.text())
+    }
+
+    fn verify_text(&mut self, file: &FileBuffer, local: &str) -> Result<(), FileError> {
         let index = self.owned_slot(file.document.id()).ok_or(InvalidJournal)?;
-        let draft = self.inspect(index)?.ok_or(InvalidJournal)?;
-        if !draft.identifies(file.file_id())
-            || draft.original_path().as_os_str() != file.path().as_os_str()
-            || draft.saved_text() != file.document.saved.text()
-            || draft.text() != file.document.text()
+        self.check_binding()?;
+        // Compare while decoding. Avoid retaining both banks' text in
+        // addition to the live document, staged edit and read buffer.
+        let saved = file.document.saved.text();
+        let (_, draft, _) = self.slots[index]
+            .latest_with(|text| (text == saved, text == local))?
+            .ok_or(InvalidJournal)?;
+        if draft.id != file.file_id().encoded()
+            || draft.path.as_os_str() != file.path().as_os_str()
+            || !draft.saved.0
+            || !draft.local.1
         {
             return Err(InvalidJournal);
         }
@@ -238,7 +248,25 @@ impl RecoveryJournal {
     /// Sync one dirty document to its current slot or a vacant slot. A new
     /// process cannot take over a previous document's slot by opening its path.
     pub fn checkpoint(&mut self, file: &FileBuffer) -> Result<usize, FileError> {
-        if !file.document.is_dirty() {
+        self.checkpoint_text(file, file.document.text())
+    }
+
+    /// A confirmed edit must survive losing the process before the next
+    /// timer. Leave any older recovery alone if the edit restores disk text.
+    pub(super) fn protect_edit(
+        &mut self,
+        file: &FileBuffer,
+        candidate: &Snapshot,
+    ) -> Result<(), FileError> {
+        if candidate.text() == file.document.saved.text() {
+            return Ok(());
+        }
+        self.checkpoint_text(file, candidate.text())?;
+        self.verify_text(file, candidate.text())
+    }
+
+    fn checkpoint_text(&mut self, file: &FileBuffer, local: &str) -> Result<usize, FileError> {
+        if local == file.document.saved.text() {
             return Err(FileError::CleanDocument);
         }
         self.check_binding()?;
@@ -257,17 +285,18 @@ impl RecoveryJournal {
             }
         };
         let (target, generation) = self.slots[index].next_write()?;
-        self.publish_checkpoint(file, index, target, generation)
+        self.publish_checkpoint(file, local, index, target, generation)
     }
 
     fn publish_checkpoint(
         &mut self,
         file: &FileBuffer,
+        local: &str,
         index: usize,
         target: usize,
         generation: u64,
     ) -> Result<usize, FileError> {
-        let bytes = record::encode(file, generation)?;
+        let bytes = record::encode_text(file, local, generation)?;
         self.check_binding()?;
         let slot = &mut self.slots[index];
         // Even an I/O failure may have changed the inactive bank.
@@ -531,6 +560,8 @@ fn write_synced_with(
         probe.before_sync();
     }
     file.sync_all()?;
+    #[cfg(test)]
+    probe::after_sync(file)?;
     #[cfg(test)]
     if let Some(probe) = probe {
         probe.synced();

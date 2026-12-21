@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Replay a source jump without a display, file access or a running service.
 //! Static previews include --svg, --compact, --scrolled, --divider,
-//! --resized, --tabs, --close, --source and --conflict.
+//! --resized, --tabs, --close, --source, --conflict, --compare and --copy.
 
 use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
@@ -138,6 +138,29 @@ fn scroll_example(ui: &mut Workbench<'_>) {
 
 fn main() {
     let mode = std::env::args_os().nth(1);
+    if mode
+        .as_deref()
+        .is_some_and(|arg| arg == "--compare" || arg == "--copy")
+    {
+        use rustide_editor::workbench::SourceInput;
+        let name = "deploy/compose.yaml";
+        let local = Document::new(COMPOSE).snapshot();
+        let input = if mode.as_deref() == Some("--compare".as_ref()) {
+            let disk = COMPOSE
+                .replace("condition: service_healthy", "condition: service_started")
+                .replace("      telemetry:\n        condition: service_started\n", "")
+                .replace(
+                    "    healthcheck:",
+                    "    image: postgres:17\n    healthcheck:",
+                );
+            SourceInput::comparison_preview(name, local, Some(disk.into_bytes()))
+        } else {
+            SourceInput::copy_preview(name, local, "deploy/compose.yaml.copy").unwrap()
+        };
+        let ui = Workbench::from_source(input.prepare().unwrap(), 1040, 610).unwrap();
+        svg(ui.frame());
+        return;
+    }
     let dragging = mode.as_deref() == Some("--divider".as_ref());
     let resized = mode.as_deref() == Some("--resized".as_ref());
     let scrolled = dragging || resized || mode.as_deref() == Some("--scrolled".as_ref());

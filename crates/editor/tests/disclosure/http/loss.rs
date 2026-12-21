@@ -166,7 +166,7 @@ fn host() {
             assert_eq!(doc.undo_depth(), 1);
             assert!(matches!(
                 s.status(id.document),
-                Ok(CheckpointState::Pending)
+                Ok(CheckpointState::Protected)
             ));
             assert!(s.take_review_cleanup_error().is_none());
             assert!(s.interrupted_reviews().unwrap().is_empty());
@@ -177,8 +177,8 @@ fn host() {
             assert_eq!(reviews[0].state, State::Accepted);
             assert!(!reviews[0].published);
             assert_eq!(plan.task(task).unwrap().attempts().len(), 1);
-            // Test-only crash barrier inside this command. The single writer
-            // cannot service even an overdue checkpoint before the kill.
+            // Test-only crash barrier inside this command. No timer, plan
+            // publication or orderly shutdown can rescue a missing draft.
             hold_edit(input, prior, id);
         });
         return;
@@ -303,7 +303,7 @@ fn host_loss_with_a_focused_edit_approval_never_restores_the_decision() {
 }
 
 #[test]
-fn host_loss_after_acceptance_before_checkpoint_or_card_save_leaves_no_durable_edit() {
+fn host_loss_after_acceptance_before_card_save_preserves_only_an_explicit_draft() {
     verify_recovery(Boundary::Accepted);
 }
 
@@ -331,12 +331,18 @@ fn verify_recovery(boundary: Boundary) {
     let mut worker = RecoveryWorker::start(&project, &home).unwrap();
     let (old, prior, lost) = run(&worker, move |s| {
         assert!(s.active_tab().is_none() && s.step_responses().is_none());
-        for slot in 0..RECOVERY_SLOTS {
+        let draft = usize::from(boundary == Boundary::Accepted);
+        if draft == 1 {
+            let preview = s.inspect(0).unwrap().unwrap();
+            assert_eq!(preview.saved_text(), TEXT);
+            assert_eq!(preview.text(), "private service_healthy other");
+            assert!(!preview.has_damage());
+        }
+        for slot in draft..RECOVERY_SLOTS {
             assert!(s.inspect(slot).unwrap().is_none());
         }
         let mut records = s.interrupted_reviews().unwrap();
-        // Confirmed acceptance retires the notice. Only a separate
-        // checkpoint or save could have made that accepted text durable.
+        // Confirmed acceptance retires the notice only after protection.
         assert_eq!(records.len(), usize::from(phase.is_some()));
         let notice = records.pop();
         assert_eq!(notice.as_ref().map(|n| n.phase()), phase);
@@ -377,6 +383,22 @@ fn verify_recovery(boundary: Boundary) {
         }
         let records = s.interrupted_reviews().unwrap();
         assert_eq!(records.len(), usize::from(old.is_some()));
+        if boundary == Boundary::Accepted {
+            let draft = s.inspect(0).unwrap().unwrap();
+            let restored = s.restore(&draft, "file").unwrap();
+            let document = s.file(restored).unwrap().document();
+            assert_eq!(document.text(), "private service_healthy other");
+            assert!(document.is_dirty());
+            assert_eq!(document.undo_depth(), 1);
+            assert!(matches!(s.status(restored), Ok(CheckpointState::Protected)));
+            assert!(s.tab_review(restored).unwrap().is_none());
+            assert_eq!(accept_command(s).disabled(), Some(Disabled::NoReview));
+            assert!(s.undo(restored).unwrap());
+            assert_eq!(s.file(restored).unwrap().document().text(), TEXT);
+            assert!(s.request_close(restored).unwrap().has_recovery());
+            close(s);
+            assert!(s.inspect(0).unwrap().is_none());
+        }
         open(s);
         let doc = current(s).id();
         assert!(s.tab_review(doc).unwrap().is_none());

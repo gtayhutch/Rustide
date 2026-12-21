@@ -1,8 +1,8 @@
 //! Both input modes share a panel, journal entry and explicit edit decision.
 //! Never poll a push stream as though it were a scripted provider.
 use super::{Failure, ProposalId, Provider, ReviewError, Run, RunId, State};
-use crate::Document;
 use crate::agent::{Change, Meter, Preview, responses::Stream};
+use crate::{Edit, Snapshot};
 
 pub(in crate::workspace::session) enum TabRun {
     Script(Box<Run<Box<dyn Provider + Send>>>),
@@ -70,10 +70,14 @@ impl TabRun {
             Self::Response(stream) => stream.run().reviewed(id),
         }
     }
-    pub(super) fn accept(&mut self, id: ProposalId, doc: &mut Document) -> Result<(), Failure> {
+    pub(super) fn accept(
+        &mut self,
+        id: ProposalId,
+        apply: impl FnOnce(&Snapshot, Edit<'_>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         match self {
-            Self::Script(run) => run.accept(id, doc),
-            Self::Response(stream) => stream.accept(doc, id),
+            Self::Script(run) => run.accept_if(id, || Ok(()), apply),
+            Self::Response(stream) => stream.accept_with(id, apply),
         }
     }
     pub(super) fn reject(&mut self, id: ProposalId) -> Result<(), Failure> {

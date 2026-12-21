@@ -224,6 +224,92 @@ fn workspace_fixture(label: &str) -> (std::path::PathBuf, std::path::PathBuf, st
 }
 
 #[test]
+fn unverified_approval_preserves_history_and_expires_preexisting_close_decisions() {
+    use crate::agent::{Call, Failure, Limits, Part, Scripted, State as RunState};
+    use crate::workspace::recovery::probe::{SyncFault, fail_next_sync};
+    use crate::workspace::{CloseChoice, ReviewError};
+    use std::fs;
+    for (label, prior, fault) in [
+        ("lost-sync", false, SyncFault::LostReply),
+        ("truncated-sync", true, SyncFault::Truncated),
+    ] {
+        let (root, project, home) = workspace_fixture(label);
+        fs::write(project.join("file"), "base").unwrap();
+        let mut s = Session::new(&project, &home).unwrap();
+        let id = s.open_tab("file").unwrap();
+        if prior {
+            s.replace(id, 0..0, "older ").unwrap();
+            s.service(s.due().unwrap());
+            assert!(matches!(s.open[0].state, State::Protected));
+        }
+        let stale = s.request_close(id).unwrap();
+        let tab = s.tab(id).unwrap();
+        let at = tab.view().cursor;
+        let before = s.file(id).unwrap().document().snapshot();
+        let history = s.file(id).unwrap().document().undo_depth();
+        let call = Call {
+            id: 1,
+            document: id,
+            revision: before.revision(),
+            range: at..at,
+            bytes: 4,
+        };
+        let provider = Scripted::new([
+            Part::ProposeEdit(call),
+            Part::Replacement("new ".into()),
+            Part::Complete,
+            Part::Complete,
+        ]);
+        let review = s
+            .start_review(&tab, "insert", provider, Limits::default())
+            .unwrap();
+        for _ in 0..12 {
+            if s.review_panel(review).unwrap().state != RunState::Running {
+                break;
+            }
+            s.advance_review(review).unwrap();
+        }
+        let panel = s.review_panel(review).unwrap();
+        s.focus_review(panel.focus_target()).unwrap();
+        let proposal = panel.diff.unwrap().id();
+        fail_next_sync(fault);
+        let result = s.accept_review(&s.tab(id).unwrap(), review, proposal);
+        assert!(matches!(
+            result,
+            Err(ReviewError::File(
+                FileError::InvalidJournal | FileError::Io(_)
+            ))
+        ));
+        assert_eq!(
+            s.review_panel(review).unwrap().state,
+            RunState::Failed(Failure::RecoveryFailed)
+        );
+        assert!(
+            s.accept_review(&s.tab(id).unwrap(), review, proposal)
+                .is_err()
+        );
+        let doc = s.file(id).unwrap().document();
+        assert_eq!(doc.revision(), before.revision());
+        assert_eq!(doc.text(), before.text());
+        assert_eq!(doc.undo_depth(), history);
+        assert!(matches!(
+            s.close(stale, CloseChoice::Discard),
+            Err(FileError::StaleClose)
+        ));
+        assert!(s.request_close(id).unwrap().has_recovery());
+        drop(s);
+        let mut s = Session::new(&project, &home).unwrap();
+        assert!(s.active_tab().is_none());
+        let draft = s.inspect(0).unwrap().unwrap();
+        assert_eq!(draft.has_damage(), prior);
+        assert_eq!(draft.text(), if prior { "older base" } else { "new base" });
+        assert_eq!(fs::read(project.join("file")).unwrap(), b"base");
+        drop(s);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn checkpoint_arriving_during_a_graphical_close_requires_a_new_decision() {
     use crate::workbench::{Input, Key, TabDecision, Target, Workbench};
     use std::fs;

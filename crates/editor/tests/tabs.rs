@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(feature = "local-files")]
 
+#[path = "tabs/copy.rs"]
+mod copy;
 #[path = "tabs/source.rs"]
 mod source;
 #[path = "tabs/strip.rs"]

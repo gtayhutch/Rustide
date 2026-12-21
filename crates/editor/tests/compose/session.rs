@@ -1,7 +1,7 @@
 use super::support::{Fixture, run};
 use super::{Condition, HealthCheck, SAMPLE};
 use rustide_editor::agent::{Call, Event, Limits, Part, Scripted};
-use rustide_editor::workspace::{CardContext, CardRunOptions, TabClose, ViewState};
+use rustide_editor::workspace::{CardContext, CardRunOptions, CloseChoice, TabClose, ViewState};
 use std::fs;
 use std::path::Path;
 
@@ -109,7 +109,12 @@ fn a_card_can_review_the_exact_condition_without_sharing_the_health_command() {
         let id = s.active_tab().unwrap();
         assert!(s.undo(id).unwrap());
         assert!(!s.tab(id).unwrap().is_dirty());
-        assert!(matches!(s.close_tab(id), Ok(TabClose::Closed)));
+        let TabClose::NeedsDecision(request) = s.close_tab(id).unwrap() else {
+            panic!("undo keeps the protected edit until explicit cleanup")
+        };
+        assert!(!request.is_dirty() && request.has_recovery());
+        assert_eq!(s.inspect(0).unwrap().unwrap().text(), SAMPLE);
+        assert!(s.close(request, CloseChoice::Discard).unwrap());
     });
     worker.shutdown().unwrap();
 }

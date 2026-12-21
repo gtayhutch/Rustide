@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod compose;
 mod find;
+mod line_diff;
 #[cfg(feature = "local-files")]
 pub mod planning;
 #[cfg(test)]
@@ -210,13 +211,18 @@ impl Document {
     /// 16 MiB of removed and inserted text. A group that cannot fit on its
     /// own fails without evicting any history.
     pub fn apply(&mut self, base: &Snapshot, edits: &[Edit<'_>]) -> Result<(), EditError> {
+        self.check_base(base)?;
+        self.apply_current(edits)
+    }
+
+    fn check_base(&self, base: &Snapshot) -> Result<(), EditError> {
         if base.id() != self.id() {
             return Err(EditError::WrongDocument);
         }
         if base.revision() != self.revision() {
             return Err(EditError::StaleRevision);
         }
-        self.apply_current(edits)
+        Ok(())
     }
 
     fn apply_current(&mut self, edits: &[Edit<'_>]) -> Result<(), EditError> {
@@ -224,7 +230,11 @@ impl Document {
         if !group.apply(&mut self.current, Direction::Forward)? {
             return Ok(());
         }
+        self.record_group(group);
+        Ok(())
+    }
 
+    fn record_group(&mut self, group: Group) {
         for discarded in self.history.drain(self.cursor..) {
             self.history_bytes -= discarded.bytes();
         }
@@ -235,7 +245,6 @@ impl Document {
             self.history_bytes -= oldest.bytes();
         }
         self.cursor = self.history.len();
-        Ok(())
     }
 
     /// Undo one group. Returns false without advancing an empty history.

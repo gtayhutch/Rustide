@@ -23,12 +23,16 @@ pub enum TabAction {
     Close(usize, TabDecision),
     Save(usize),
     Navigate(usize),
+    Compare(usize),
+    PrepareCopy(usize),
+    CreateCopy(usize),
 }
 
 /// Inspect the intent for offline simulations. The session accepts only the
 /// original, single-use request, never an index or the intent by itself.
 #[must_use]
 pub struct TabRequest {
+    pub(crate) copy: Option<super::source::CopyPlan>,
     pub(crate) action: TabAction,
     pub(crate) position: Option<super::SourcePosition>,
     #[cfg(feature = "local-files")]
@@ -36,6 +40,9 @@ pub struct TabRequest {
 }
 
 impl TabRequest {
+    pub fn copy_destination(&self) -> Option<&str> {
+        Some(&self.copy.as_ref()?.relative)
+    }
     pub fn source_position(&self) -> Option<super::SourcePosition> {
         self.position
     }
@@ -101,6 +108,12 @@ pub struct TabStrip {
 }
 
 impl TabStrip {
+    pub(super) fn path(&self, index: usize) -> Option<&str> {
+        Some(&self.entries.get(index)?.path)
+    }
+    pub(super) fn active(&self) -> Option<usize> {
+        self.active
+    }
     pub(super) fn active_file(&self) -> Option<(&str, bool)> {
         self.entries
             .get(self.active?)
@@ -279,10 +292,15 @@ impl Tabs {
     }
 
     fn submit(&mut self, action: TabAction) {
+        self.submit_file(action, None);
+    }
+
+    pub(super) fn submit_file(&mut self, action: TabAction, copy: Option<super::source::CopyPlan>) {
         let Self::Open { strip: _strip, .. } = self else {
             return;
         };
         *self = Self::Waiting(Some(TabRequest {
+            copy,
             action,
             position: None,
             #[cfg(feature = "local-files")]

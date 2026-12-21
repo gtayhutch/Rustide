@@ -2,6 +2,7 @@
 //! costs one fixed-size entry per ~512 bytes even for a file of blank lines.
 //! Only preparation walks the document. Painting never scans a long prefix.
 use crate::Snapshot;
+use std::sync::Arc;
 
 const STRIDE: usize = 512;
 
@@ -31,7 +32,7 @@ impl Mark {
 }
 
 pub(super) struct Index {
-    pub snapshot: Snapshot,
+    text: Arc<String>,
     marks: Vec<Mark>,
     pub rows: usize,
     pub widest: usize,
@@ -39,7 +40,13 @@ pub(super) struct Index {
 
 impl Index {
     pub(super) fn new(snapshot: Snapshot) -> Self {
-        let text = snapshot.text();
+        Self::build(snapshot.text)
+    }
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+    pub(super) fn build(contents: Arc<String>) -> Self {
+        let text = contents.as_str();
         let mut marks = Vec::with_capacity(text.len() / STRIDE + 1);
         let mut mark = Mark::default();
         marks.push(mark);
@@ -54,7 +61,7 @@ impl Index {
             }
         }
         Self {
-            snapshot,
+            text: contents,
             marks,
             rows: mark.row + 1,
             widest,
@@ -68,7 +75,7 @@ impl Index {
 
     pub(super) fn locate(&self, byte: usize) -> Mark {
         let mut mark = self.seek(|m| m.at <= byte);
-        let text = self.snapshot.text();
+        let text = self.text();
         for c in text[mark.at..byte].chars() {
             mark.advance(text, c);
         }
@@ -78,7 +85,7 @@ impl Index {
     pub(super) fn start(&self, row: usize) -> usize {
         let mut mark = self.seek(|m| m.row <= row);
         if mark.row < row {
-            let text = self.snapshot.text();
+            let text = self.text();
             for c in text[mark.at..].chars() {
                 mark.advance(text, c);
                 if mark.row == row {

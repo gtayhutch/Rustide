@@ -16,7 +16,7 @@ use rustide_editor::planning::{
 use rustide_editor::workspace::controls::{Action, ApprovalPrompt, Invocation, Menu, Platform};
 use rustide_editor::workspace::diagram::{DiagramItem, DiagramStatus, DiagramView, SourcePart};
 use rustide_editor::workspace::{
-    CardContext, CardRunOptions, DiffKind, ReviewError, ReviewId, Session, TabClose,
+    CardContext, CardRunOptions, CloseChoice, DiffKind, ReviewError, ReviewId, Session, TabClose,
 };
 use std::fs;
 use std::sync::{
@@ -493,7 +493,12 @@ fn decide(
     drop(prompt);
     s.save_plan(&mut plan).unwrap();
     assert_eq!(plan.task(work.task).unwrap().stage(), Stage::Review);
-    assert!(matches!(s.close_tab(id).unwrap(), TabClose::Closed));
+    let TabClose::NeedsDecision(request) = s.close_tab(id).unwrap() else {
+        panic!("saving leaves the protected edit for explicit cleanup")
+    };
+    assert!(!request.is_dirty() && request.has_recovery());
+    assert_eq!(s.inspect(0).unwrap().unwrap().text(), expected);
+    assert!(s.close(request, CloseChoice::Discard).unwrap());
 }
 
 fn finish(s: &mut Session, work: Work) {

@@ -332,7 +332,8 @@ fn streaming_never_steals_focus_and_only_the_current_tab_can_accept_once() {
         let doc = s.file(id).unwrap().document();
         assert_eq!(doc.text(), "mine 🧭\r\n");
         assert_eq!(doc.undo_depth(), prior + 1);
-        assert!(matches!(s.status(id).unwrap(), CheckpointState::Pending));
+        assert!(matches!(s.status(id).unwrap(), CheckpointState::Protected));
+        assert_eq!(s.inspect(0).unwrap().unwrap().text(), "mine 🧭\r\n");
         assert!(matches!(
             s.dispatch(&s.tab(id).unwrap(), Command::Undo),
             Ok(CommandResult::History(true))
@@ -349,6 +350,46 @@ fn streaming_never_steals_focus_and_only_the_current_tab_can_accept_once() {
     worker.shutdown().unwrap();
     assert_eq!(fs::read(dir.project.join("file")).unwrap(), b"base");
     assert_eq!(fs::read(dir.project.join("second")).unwrap(), b"keep");
+}
+
+#[test]
+fn accepted_edits_refresh_one_draft_and_a_return_to_disk_preserves_it_for_review() {
+    let dir = Fixture::new();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        let id = s.open_tab("file").unwrap();
+        for expected in ["first", "second", "base"] {
+            let _ = s.dispatch(&s.tab(id).unwrap(), Command::SelectAll).unwrap();
+            let review = propose(s, id, expected);
+            let proposal = finish(s, review).diff.unwrap().id();
+            focus(s, review);
+            s.accept_review(&s.tab(id).unwrap(), review, proposal)
+                .unwrap();
+            assert_eq!(s.file(id).unwrap().document().text(), expected);
+            let draft = s.inspect(0).unwrap().unwrap();
+            assert_eq!(draft.saved_text(), "base");
+            if expected == "base" {
+                assert_eq!(draft.text(), "second");
+                assert!(matches!(s.status(id), Ok(CheckpointState::Clean)));
+            } else {
+                assert_eq!(draft.text(), expected);
+                assert!(matches!(s.status(id), Ok(CheckpointState::Protected)));
+            }
+            assert!(s.inspect(1).unwrap().is_none());
+        }
+        let close = s.request_close(id).unwrap();
+        assert!(!close.is_dirty() && close.has_recovery());
+        assert!(s.close(close, CloseChoice::KeepRecovery).unwrap());
+    });
+    worker.shutdown().unwrap();
+    let mut worker = dir.worker();
+    run(&worker, |s| {
+        let draft = s.inspect(0).unwrap().unwrap();
+        assert_eq!(draft.text(), "second");
+        s.discard(&draft).unwrap();
+    });
+    worker.shutdown().unwrap();
+    assert_eq!(fs::read(dir.project.join("file")).unwrap(), b"base");
 }
 
 #[test]

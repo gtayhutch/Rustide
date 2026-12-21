@@ -1,7 +1,7 @@
 //! Incremental, single-output edit protocol. Nothing from an unfinished
 //! response becomes a proposal, including a complete-looking text delta.
 use super::{Delivery, Grant, Inbox, JsonDecoder, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, payload};
-use crate::Document;
+use crate::{Document, Edit};
 mod wire;
 use crate::agent::{
     Call, Event, Failure, Frame, Meter, Part, Pause, Preview, ProposalId, Run, Snapshot, Source,
@@ -98,7 +98,18 @@ impl Stream {
         self.run.preview().filter(|_| !self.grant.revoked())
     }
     pub fn accept(&mut self, document: &mut Document, id: ProposalId) -> Result<(), Failure> {
-        let result = self.run.accept_if(id, document, || self.grant.approve());
+        self.accept_with(id, |base, edit| {
+            document
+                .apply(base, &[edit])
+                .map_err(crate::agent::edit_failure)
+        })
+    }
+    pub(crate) fn accept_with(
+        &mut self,
+        id: ProposalId,
+        apply: impl FnOnce(&Snapshot, Edit<'_>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let result = self.run.accept_if(id, || self.grant.approve(), apply);
         if self.state() != State::Reviewing && self.state() != State::Running {
             self.grant.close();
         }

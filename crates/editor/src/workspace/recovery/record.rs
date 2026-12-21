@@ -64,11 +64,19 @@ fn unix_path_bytes_round_trip_even_when_a_volume_rejects_the_name() {
     assert!(decode_path(b"/project/\0").is_none());
 }
 
+#[cfg(test)]
 pub(super) fn encode(file: &FileBuffer, generation: u64) -> Result<Vec<u8>, FileError> {
+    encode_text(file, file.document.text(), generation)
+}
+
+pub(super) fn encode_text(
+    file: &FileBuffer,
+    local: &str,
+    generation: u64,
+) -> Result<Vec<u8>, FileError> {
     #[cfg(test)]
     mark(Checkpoint::Encoding);
     let saved = file.document.saved.text();
-    let local = file.document.text();
     validate(saved)?;
     validate(local)?;
     let path = encode_path(file.path());

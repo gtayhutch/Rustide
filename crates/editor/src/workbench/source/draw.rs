@@ -12,6 +12,9 @@ const ORANGE: u32 = 0xa63c19;
 
 impl SourcePane {
     pub(in crate::workbench) fn draw(&self, f: &mut Frame, tabs: &Tabs) {
+        if let Some(extra) = &self.extra {
+            return extra.draw(f);
+        }
         let (w, h) = f.size();
         f.fill(Rect::new(0, 0, w, h), 0, PAPER);
         tabs.header(f);
@@ -59,19 +62,19 @@ impl SourcePane {
     fn heading(&self, f: &mut Frame) {
         let w = f.width;
         f.fill(Rect::new(0, 56, w, 52), 0, 0xe7efeb);
-        f.label(Rect::new(16, 56, 74, 52), Font::Caption, GREEN, "SOURCE");
+        let x = if w >= 720 {
+            f.label(Rect::new(16, 56, 74, 52), Font::Caption, GREEN, "SOURCE");
+            96
+        } else {
+            16
+        };
         f.label(
-            Rect::new(96, 56, w - 300, 52),
+            Rect::new(x, 56, w - 354 - x, 52),
             Font::Code,
             INK,
-            shorten(&self.path, ((w - 300) / 10) as usize),
+            shorten(&self.path, ((w - 354 - x) / 10) as usize),
         );
-        f.label(
-            Rect::new(w - 192, 56, 95, 52),
-            Font::Caption,
-            MUTED,
-            "PREVIEW",
-        );
+        self.file_buttons(f);
         if self.dirty {
             let b = Rect::new(w - 90, 66, 74, 32);
             f.fill(b, 6, GREEN);
@@ -88,6 +91,22 @@ impl SourcePane {
         let Some(notice) = self.notice else { return };
         use SourceNotice::*;
         let (title, detail) = match notice {
+            Copied => (
+                "Copy created".into(),
+                "The original tab and its saved version are unchanged.",
+            ),
+            DestinationTaken => (
+                "Name already in use".into(),
+                "Nothing was overwritten. Choose a new destination.",
+            ),
+            CopyFailed => (
+                "Copy stopped".into(),
+                "Check the destination and permissions before trying again.",
+            ),
+            ComparisonFailed => (
+                "Comparison unavailable".into(),
+                "Check the file type, size and permissions.",
+            ),
             Conflict { tab, missing } => (
                 format!("Save conflict   ·   Tab {tab}"),
                 if missing {
@@ -113,7 +132,7 @@ impl SourcePane {
                 "Check the file and recovery state before trying again.",
             ),
         };
-        let (bg, fg) = if notice == Saved {
+        let (bg, fg) = if matches!(notice, Saved | Copied) {
             (0xd8eee5, GREEN)
         } else {
             (0xffe7d5, ORANGE)
@@ -158,7 +177,7 @@ impl SourcePane {
             selected: active,
         });
         let selection = self.position.selection();
-        let text = self.index.snapshot.text();
+        let text = self.index.text();
         let mut parts = [String::new(), String::new(), String::new()];
         let mut caret = None;
         for c in text[mark.at..].chars() {

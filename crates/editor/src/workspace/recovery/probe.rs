@@ -7,12 +7,34 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 thread_local! {
+    static AFTER_SYNC: Cell<Option<SyncFault>> = const { Cell::new(None) };
     static ARMED: RefCell<Option<Probe>> = const { RefCell::new(None) };
     // Stays on the session thread while the journal probe moves to its helper.
     static PROJECT: RefCell<Option<ProjectRead>> = const { RefCell::new(None) };
     static CONSUMED: Cell<Option<usize>> = const { Cell::new(None) };
     static NAVIGATION: RefCell<Option<Vec<(Stage, Instant)>>> = const { RefCell::new(None) };
     static CHECKPOINT: RefCell<Option<Vec<Instant>>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::workspace) enum SyncFault {
+    LostReply,
+    Truncated,
+}
+
+pub(in crate::workspace) fn fail_next_sync(fault: SyncFault) {
+    assert!(AFTER_SYNC.replace(Some(fault)).is_none());
+}
+
+pub(super) fn after_sync(file: &File) -> io::Result<()> {
+    match AFTER_SYNC.take() {
+        None => Ok(()),
+        Some(SyncFault::LostReply) => Err(io::Error::other("simulated failure after sync")),
+        Some(SyncFault::Truncated) => {
+            file.set_len(1)?;
+            file.sync_all()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

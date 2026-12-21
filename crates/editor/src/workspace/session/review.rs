@@ -10,12 +10,13 @@ pub(super) use scheduler::Schedule;
 pub use scheduler::{ResponseStep, ResponseTurn};
 
 use super::{OpenFile, Session, Tab, card_run::Binding};
+use crate::agent::edit_failure;
 use crate::agent::{
     Change, Event, Failure, Limits, Meter, ProposalId, Provider, Run, RunId, State,
 };
 use crate::planning::{Plan, PlanError, Task, TaskId};
 use crate::workspace::{FileError, InterruptedPhase, InterruptedReview};
-use crate::{Direction, DocumentId};
+use crate::{Direction, DocumentId, Group};
 use std::fmt;
 
 use crate::agent::responses;
@@ -411,7 +412,7 @@ impl Session {
     }
 
     /// Explicit host approval must name the focused tab, run and exact proposal.
-    /// Selection changes cannot redirect the captured edit. Save separately.
+    /// Protect dirty text before publishing the edit. Save separately.
     pub fn accept_review(
         &mut self,
         tab: &Tab,
@@ -437,10 +438,44 @@ impl Session {
         self.verify_inputs(i, id)?;
         let item = &mut self.open[i];
         let run = item.review.as_mut().ok_or(ReviewError::Stale)?;
-        let result = run.accept(proposal, &mut item.file.document);
+        let mut recovery_error = None;
+        let result = run.accept(proposal, |base, edit| {
+            // Permission has been claimed for this exact replacement. Stage
+            // the revision without disturbing live text, undo or redo.
+            let doc = item.file.document();
+            doc.check_base(base).map_err(edit_failure)?;
+            let group = Group::prepare(doc.text(), &[edit]).map_err(edit_failure)?;
+            let mut candidate = doc.snapshot();
+            if !group
+                .apply(&mut candidate, Direction::Forward)
+                .map_err(edit_failure)?
+            {
+                return Err(Failure::NoChange);
+            }
+            if let Err(error) = self.journal.protect_edit(&item.file, &candidate) {
+                recovery_error = Some(error);
+                return Err(Failure::RecoveryFailed);
+            }
+            item.file.document.current = candidate;
+            item.file.document.record_group(group);
+            Ok(())
+        });
+        if let Some(error) = recovery_error {
+            // A failed sync or readback can still leave a new draft. Require
+            // a fresh close decision without resetting a pending timer.
+            item.generation = std::sync::Arc::new(());
+            if matches!(item.state, super::State::Protected) {
+                item.state = super::State::Failed(FileError::InvalidJournal);
+            }
+            self.retire(id.run);
+            return Err(error.into());
+        }
         self.retire(id.run);
         result?;
         self.record_edit(i, Direction::Forward);
+        if self.open[i].file.document().is_dirty() {
+            self.open[i].state = super::State::Protected;
+        }
         Ok(())
     }
 }

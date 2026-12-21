@@ -13,6 +13,9 @@ mod tabs;
 pub use divider::Divider;
 pub use frame::{Font, Frame, Item, Label, Rect, Tile};
 pub use pane::{Pane, PaneLayout};
+pub use source::FileControl;
+#[cfg(feature = "local-files")]
+pub(crate) use source::{CopyPlan, FileViewInput};
 pub use source::{SourceInput, SourceNotice, SourcePage, SourcePosition};
 pub use surface::{PaintAttempt, PaintResult, PaintWatch};
 #[cfg(feature = "local-files")]
@@ -37,11 +40,13 @@ pub enum Error {
     InvalidTabs,
     SourceLimit,
     InvalidSelection,
+    InvalidDestination,
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::InvalidDestination => "The copy name cannot be displayed in full.",
             Self::Size => "The surface dimensions are outside the workbench limits.",
             Self::Buffer => "The pixel buffer does not match the current surface.",
             Self::Empty => "This Compose analysis has no services.",
@@ -70,6 +75,7 @@ pub enum Target {
     Decision(TabDecision),
     /// UTF-8 byte offset of the first byte in the displayed physical line.
     SourceLine(usize),
+    File(FileControl),
     Save,
 }
 
@@ -83,6 +89,10 @@ pub enum Key {
     CloseTab,
     /// Primary+S in the source pane.
     Save,
+    Compare,
+    SaveCopy,
+    NextChange,
+    PreviousChange,
     Left,
     Right,
     Tab,
@@ -275,6 +285,7 @@ impl<'a> Workbench<'a> {
     /// Minimize or failed layout suspends input immediately. The previous
     /// dimensions remain available until a valid resize resumes presentation.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        self.cancel_copy();
         self.reset_wheel();
         self.pressed = None;
         self.cancel_drag();
@@ -301,6 +312,7 @@ impl<'a> Workbench<'a> {
         self.cancel_drag();
         self.active = active;
         if !active {
+            self.cancel_copy();
             self.tabs.dismiss();
         }
         self.pressed = None;
@@ -386,6 +398,7 @@ impl<'a> Workbench<'a> {
                 return Ok(None);
             }
             Input::Cancel => {
+                self.cancel_copy();
                 self.tabs.dismiss();
                 None
             }
@@ -458,6 +471,12 @@ impl<'a> Workbench<'a> {
                 self.detail = Some(1 + self.links.iter().position(|&item| item == i)?);
                 self.facts?.dependencies()[i].target_source()
             }
+            Target::File(control) => {
+                self.source
+                    .as_mut()?
+                    .control(control, &mut self.tabs, self.frame.size());
+                return None;
+            }
             Target::SourceLine(at) => {
                 self.source.as_mut()?.go_to(at, self.frame.size());
                 return None;
@@ -476,6 +495,12 @@ impl<'a> Workbench<'a> {
 
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
+        if !self.tabs.has_prompt()
+            && let Some(source) = &mut self.source
+            && source.file_key(key, &mut self.tabs, self.frame.size())
+        {
+            return None;
+        }
         if self.tabs.handle_key(key) {
             return None;
         }
@@ -489,7 +514,8 @@ impl<'a> Workbench<'a> {
         }
         let facts = self.facts?;
         match key {
-            NextTab | PreviousTab | CloseTab | Save | Left | Right => return None,
+            NextTab | PreviousTab | CloseTab | Save | Left | Right | Compare | SaveCopy
+            | NextChange | PreviousChange => return None,
             ResizeLeft | ResizeRight | ResetDivider => {
                 self.resize_key(key);
                 return None;

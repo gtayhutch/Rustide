@@ -116,6 +116,7 @@ pub enum Failure {
     NotRunning,
     NotReviewing,
     ApprovalExpired,
+    RecoveryFailed,
     IdExhausted,
 }
 
@@ -155,12 +156,21 @@ impl std::fmt::Display for Failure {
             Self::NotRunning => "This run is no longer receiving responses.",
             Self::NotReviewing => "This run has no proposal ready for review.",
             Self::ApprovalExpired => "The review deadline passed. Start a new attempt.",
+            Self::RecoveryFailed => "The private recovery copy could not be verified. The edit was not applied.",
             Self::IdExhausted => "A new run or revision identifier is unavailable.",
         })
     }
 }
 
 impl std::error::Error for Failure {}
+
+pub(crate) fn edit_failure(error: EditError) -> Failure {
+    match error {
+        EditError::WrongDocument | EditError::StaleRevision => Failure::StaleDocument,
+        EditError::RevisionExhausted => Failure::IdExhausted,
+        _ => Failure::InvalidCall,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -630,14 +640,20 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
     /// Developer action only. Document::apply checks identity and revision
     /// in the same exclusive borrow as the undoable edit. No save is issued.
     pub fn accept(&mut self, id: ProposalId, document: &mut Document) -> Result<(), Failure> {
-        self.accept_if(id, document, || Ok(()))
+        self.accept_if(
+            id,
+            || Ok(()),
+            |base, edit| document.apply(base, &[edit]).map_err(edit_failure),
+        )
     }
 
-    fn accept_if(
+    // The session can publish a protected edit here without granting
+    // its provider any file or journal access. Acceptance is the last step.
+    pub(crate) fn accept_if(
         &mut self,
         id: ProposalId,
-        document: &mut Document,
         approve: impl FnOnce() -> Result<(), Failure>,
+        apply: impl FnOnce(&Snapshot, Edit<'_>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         self.reviewed(id)?;
         // Include time spent reviewing and checking the disk binding.
@@ -658,12 +674,7 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
             return Err(reason);
         }
         let review = self.reviewed(id)?;
-        if let Err(error) = document.apply(&self.base, &[Edit::new(review.range, review.after)]) {
-            let reason = match error {
-                EditError::WrongDocument | EditError::StaleRevision => Failure::StaleDocument,
-                EditError::RevisionExhausted => Failure::IdExhausted,
-                _ => Failure::InvalidCall,
-            };
+        if let Err(reason) = apply(&self.base, Edit::new(review.range, review.after)) {
             self.finish(State::Failed(reason));
             return Err(reason);
         }

@@ -1,5 +1,6 @@
 //! Graphical commands enter through the same serialized session as edits,
 //! checkpoints, conflicts and review cancellation. No path-based lookup.
+mod copies;
 use super::{CloseChoice, FileError, Session, ViewState};
 use crate::workbench::{SourceInput, SourceNotice, SourcePosition};
 use crate::workbench::{StripBinding, TabAction, TabDecision, TabRequest, TabStrip};
@@ -37,17 +38,13 @@ impl Session {
     /// Consume a single action. Even an inactive tab can be replaced without
     /// rotating the active command epoch. Recheck order and revisions too.
     pub fn apply_tab_request(&mut self, request: TabRequest) -> Result<(), FileError> {
+        self.check_strip(&request)?;
         let binding = request.binding.ok_or(FileError::StaleView)?;
-        if !Arc::ptr_eq(&binding.command, &self.command_epoch)
-            || binding.rows.len() != self.open.len()
-            || binding.rows.iter().zip(&self.open).any(|(row, item)| {
-                row.id() != item.file.document().id()
-                    || !Arc::ptr_eq(&row.generation, &item.generation)
-            })
-        {
-            return Err(FileError::StaleView);
-        }
         match request.action {
+            TabAction::Compare(_) | TabAction::PrepareCopy(_) => Err(FileError::StaleView),
+            TabAction::CreateCopy(i) => {
+                self.create_copy(i, request.copy.ok_or(FileError::StaleView)?)
+            }
             TabAction::Select(i) => {
                 if let Some(position) = request.position {
                     let id = self.active.ok_or(FileError::StaleView)?;
@@ -124,6 +121,7 @@ impl Session {
                 )
             });
         SourceInput {
+            extra: None,
             reveal: false,
             strip: self.tab_strip(),
             file,
@@ -153,21 +151,34 @@ impl Session {
         let action = request.action();
         let previous = self.active;
         let position = request.position;
-        let result = self.apply_tab_request(request);
+        let mut extra = None;
+        let result = match action {
+            TabAction::Compare(_) | TabAction::PrepareCopy(_) => {
+                self.file_view(request, None).map(|v| extra = Some(v))
+            }
+            _ => self.apply_tab_request(request),
+        };
         let mut update = self.source_input();
+        update.extra = extra;
         // Preserve the preview across a checked save or a background close.
         // Stale or unverified navigation returns the actual editor selection.
         if previous == self.active
-            && matches!(action, TabAction::Save(_) | TabAction::Close(..))
-            && matches!(result, Ok(()) | Err(FileError::Conflict(_)))
+            && !matches!(action, TabAction::Navigate(_) | TabAction::Select(_))
+            && !matches!(result, Err(FileError::StaleView | FileError::StaleClose))
             && let (Some(position), Some((_, view))) = (position, &mut update.file)
         {
             *view = position;
         }
         update.notice = match (&result, action) {
             (Ok(()), TabAction::Save(_)) => Some(Saved),
+            (Ok(()), TabAction::CreateCopy(_)) => Some(Copied),
             (Ok(()), _) => None,
             (Err(FileError::StaleView | FileError::StaleClose), _) => Some(Stale),
+            (Err(FileError::DestinationExists | FileError::AlreadyOpen), _) => {
+                Some(DestinationTaken)
+            }
+            (Err(_), TabAction::PrepareCopy(_) | TabAction::CreateCopy(_)) => Some(CopyFailed),
+            (Err(_), TabAction::Compare(_)) => Some(ComparisonFailed),
             (Err(_), TabAction::Navigate(_)) => Some(NavigationFailed),
             (
                 Err(FileError::Conflict(conflict)),

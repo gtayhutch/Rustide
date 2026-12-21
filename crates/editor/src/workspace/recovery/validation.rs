@@ -84,6 +84,12 @@ impl Validated {
             return Err(InvalidJournal);
         }
         journal.check_binding()?;
-        journal.publish_checkpoint(file, b.index, self.target, self.generation)
+        journal.publish_checkpoint(
+            file,
+            file.document().text(),
+            b.index,
+            self.target,
+            self.generation,
+        )
     }
 }

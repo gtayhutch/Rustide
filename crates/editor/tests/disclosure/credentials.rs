@@ -184,6 +184,10 @@ fn a_card_approval_cannot_survive_expiry_rotation_or_host_drop() {
             assert_eq!(panel.state, State::Failed(reason));
             assert_eq!(panel.meter.output_tokens, Some(10));
             assert_eq!(s.file(id.document).unwrap().document().undo_depth(), 0);
+            assert!(!s.request_close(id.document).unwrap().has_recovery());
+            for slot in 0..rustide_editor::workspace::RECOVERY_SLOTS {
+                assert!(s.inspect(slot).unwrap().is_none());
+            }
             assert!(s.interrupted_reviews().unwrap().is_empty());
             let mut plan = s.plan().unwrap();
             s.save_plan(&mut plan).unwrap();
