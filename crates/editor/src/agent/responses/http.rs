@@ -1,8 +1,10 @@
 //! Narrow policy for already parsed HTTP responses. The trusted host owns
 //! TLS, HTTP parsing, transfer decoding and the actual I/O. No socket here.
 mod head;
+pub mod setup;
 use super::{
     Access, Failure,
+    credentials::SetupGuard,
     framing::MAX_STREAM_BYTES,
     transport::{CHUNK_BYTES, Output},
 };
@@ -85,20 +87,22 @@ impl fmt::Display for Rejection {
 pub struct Response {
     output: Output,
     header_limit: usize,
+    setup: SetupGuard,
 }
 
 impl Response {
-    pub(super) fn new(output: Output, header_limit: usize) -> Self {
+    pub(super) fn new(output: Output, header_limit: usize, setup: SetupGuard) -> Self {
         Self {
             output,
             header_limit,
+            setup,
         }
     }
 
     /// The host must preserve duplicate field lines and enforce the limits
     /// while parsing. This step validates borrowed metadata without copying.
     pub fn begin(self, head: Head<'_>) -> Result<Body, Failure> {
-        if !self.output.active() {
+        if !self.setup.valid() || !self.output.active() {
             return Err(Failure::NotRunning);
         }
         let length = match head.validate(self.header_limit) {

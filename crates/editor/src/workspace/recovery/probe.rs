@@ -130,6 +130,7 @@ pub(in crate::workspace) struct Probe {
     seen: usize,
     event: SyncSender<Instant>,
     resume: Receiver<()>,
+    pause_before_sync: bool,
     delayed: Option<SyncSender<(Instant, Instant)>>,
     decoded: Option<SyncSender<()>>,
 }
@@ -146,10 +147,16 @@ pub(in crate::workspace) fn arm(pause_at: Phase, event: SyncSender<Instant>, res
         seen: 0,
         event,
         resume,
+        pause_before_sync: false,
         delayed: None,
         decoded: None,
     };
     assert!(ARMED.replace(Some(probe)).is_none());
+}
+
+pub(in crate::workspace) fn arm_slow_write(event: SyncSender<Instant>, resume: Receiver<()>) {
+    arm(Phase::Write, event, resume);
+    ARMED.with_borrow_mut(|armed| armed.as_mut().unwrap().pause_before_sync = true);
 }
 
 struct ProjectRead {
@@ -285,9 +292,19 @@ impl Probe {
             if self.delayed.is_some() {
                 eprintln!("validation_sample_start");
             }
-            self.event.try_send(Instant::now()).unwrap();
-            self.resume.recv_timeout(TIMEOUT).unwrap();
-            self.event.try_send(Instant::now()).unwrap();
+            self.pause();
+        }
+    }
+
+    fn pause(&self) {
+        self.event.try_send(Instant::now()).unwrap();
+        self.resume.recv_timeout(TIMEOUT).unwrap();
+        self.event.try_send(Instant::now()).unwrap();
+    }
+
+    pub(super) fn before_sync(&self) {
+        if self.pause_before_sync {
+            self.pause();
         }
     }
 

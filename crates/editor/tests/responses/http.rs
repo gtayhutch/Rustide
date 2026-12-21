@@ -1,5 +1,7 @@
 #[path = "http/h2.rs"]
 mod h2;
+#[path = "http/setup.rs"]
+mod setup;
 
 use super::*;
 use rustide_editor::agent::responses::{

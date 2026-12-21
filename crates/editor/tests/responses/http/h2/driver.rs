@@ -8,14 +8,20 @@ const HEADER: usize = 9;
 const PER_TURN: usize = 16;
 const FRAMES: usize = 4096;
 const CONTROL_OUTPUT: usize = 8192;
-const UPDATE: usize = FRAME / 2;
+const CONNECTION: usize = 65_535;
+const WINDOW_UPDATE: usize = HEADER + 4;
+const GOAWAY: usize = HEADER + 8;
+// Begin after settings synchronization. Charge five client settings (table,
+// push, peer streams, stream window, list) plus the ACK of peer settings.
+const SETUP: usize = HEADER + 5 * 6 + HEADER;
 const LIST: usize = http::MAX_HEADER_BYTES;
 const FINAL: Frame<'static> = Frame::Headers(200, &[TYPE], 32);
 
 #[derive(Clone, Copy)]
 enum Frame<'a> {
     Headers(u16, &'a [(&'a str, &'a str)], usize),
-    Data(&'a [u8], u8),
+    Data(&'a [u8], Option<u8>),
+    Settings,
     Ping,
     WindowUpdate,
     // Ignored extension, still charged for its entire wire representation.
@@ -30,11 +36,11 @@ impl Frame<'_> {
             Self::Headers(_, _, encoded) | Self::Extension(encoded) => encoded,
             Self::Data(bytes, pad) => bytes
                 .len()
-                .checked_add(usize::from(pad) + usize::from(pad != 0))
+                .checked_add(pad.map_or(0, |n| usize::from(n) + 1))
                 .ok_or(Failure::SizeLimit)?,
             Self::Ping => 8,
             Self::WindowUpdate => 4,
-            Self::End => 0,
+            Self::Settings | Self::End => 0,
         };
         if payload > FRAME {
             return Err(Failure::SizeLimit);
@@ -50,6 +56,57 @@ enum Turn {
     Complete,
 }
 
+// One cumulative budget, including work scheduled but not yet flushed.
+#[derive(Default)]
+struct Control {
+    scheduled: usize,
+}
+
+impl Control {
+    fn schedule(&mut self, bytes: usize) -> Result<(), Failure> {
+        if bytes > CONTROL_OUTPUT - self.scheduled {
+            return Err(Failure::SizeLimit);
+        }
+        self.scheduled += bytes;
+        Ok(())
+    }
+}
+
+struct Window<const LIMIT: usize> {
+    remaining: usize,
+    unclaimed: usize,
+}
+
+impl<const LIMIT: usize> Window<LIMIT> {
+    fn new() -> Self {
+        Self {
+            remaining: LIMIT,
+            unclaimed: 0,
+        }
+    }
+
+    fn receive(&mut self, n: usize) -> Result<(), Failure> {
+        self.remaining = self.remaining.checked_sub(n).ok_or(Failure::SizeLimit)?;
+        Ok(())
+    }
+
+    fn release(&mut self, n: usize, control: &mut Control) -> Result<(), Failure> {
+        if n > LIMIT - self.remaining - self.unclaimed {
+            return Err(Failure::Interrupted);
+        }
+        self.unclaimed += n;
+        // h2 0.4.21 FlowControl::unclaimed_capacity, with fixed targets.
+        // Model an immediate writer turn after each release. Only a scheduled
+        // update can restore the peer's allowance for the next DATA frame.
+        if self.unclaimed > 0 && self.unclaimed >= self.remaining / 2 {
+            control.schedule(WINDOW_UPDATE)?;
+            self.remaining += self.unclaimed;
+            self.unclaimed = 0;
+        }
+        Ok(())
+    }
+}
+
 struct Driver<'a> {
     stop: Arc<AtomicBool>,
     response: Option<Response>,
@@ -60,8 +117,9 @@ struct Driver<'a> {
     partial: usize,
     received: usize,
     processed: usize,
-    control: usize,
-    releasable: usize,
+    control: Control,
+    connection: Window<CONNECTION>,
+    stream: Window<FRAME>,
     credit: usize,
 }
 
@@ -78,6 +136,8 @@ fn start<'a>(script: &'a [Frame<'a>]) -> (ReplayState, Driver<'a>) {
     } = with_wake(Settings::STRICT, move || {
         signal.store(true, Ordering::Release)
     });
+    let mut control = Control::default();
+    control.schedule(SETUP).unwrap();
     (
         ReplayState {
             host: _host,
@@ -96,8 +156,9 @@ fn start<'a>(script: &'a [Frame<'a>]) -> (ReplayState, Driver<'a>) {
             partial: 0,
             received: 0,
             processed: 0,
-            control: 0,
-            releasable: 0,
+            control,
+            connection: Window::new(),
+            stream: Window::new(),
             credit: 0,
         },
     )
@@ -128,27 +189,16 @@ impl Driver<'_> {
     }
 
     fn check(&self) -> Result<(), Failure> {
-        if self.stop.load(Ordering::Acquire) {
+        if self.stop.load(Ordering::Acquire) || (self.response.is_none() && self.body.is_none()) {
             return Err(Failure::NotRunning);
         }
         Ok(())
     }
 
-    fn charge_control(&mut self, n: usize) -> Result<(), Failure> {
-        if n > CONTROL_OUTPUT - self.control {
-            return Err(Failure::SizeLimit);
-        }
-        self.control += n;
-        Ok(())
-    }
-
-    // Return credit to the decoder as soon as permitted. Model a separate
-    // pair of WINDOW_UPDATE writes per half stream window, not per slice.
     fn release(&mut self, n: usize) -> Result<(), Failure> {
-        let total = self.releasable + n;
-        self.charge_control((total / UPDATE) * 2 * (HEADER + 4))?;
-        self.releasable = total % UPDATE;
-        Ok(())
+        self.check()?;
+        self.connection.release(n, &mut self.control)?;
+        self.stream.release(n, &mut self.control)
     }
 
     fn forward(&mut self) -> Result<Turn, Failure> {
@@ -195,11 +245,13 @@ impl Driver<'_> {
             self.processed += 1;
             self.script = rest;
             match frame {
-                Frame::Ping => self.charge_control(HEADER + 8)?,
+                Frame::Ping => self.control.schedule(HEADER + 8)?,
+                Frame::Settings => self.control.schedule(HEADER)?,
                 Frame::WindowUpdate | Frame::Extension(_) => {}
                 Frame::Headers(status, fields, _) => {
                     // A real decoder must enforce these while decoding.
                     if (100..200).contains(&status) || fields.len() > http::MAX_FIELDS {
+                        self.control.schedule(HEADER + 4)?; // RST_STREAM
                         return Err(Failure::Interrupted);
                     }
                     let response = self.response.take().ok_or(Failure::Interrupted)?;
@@ -214,18 +266,25 @@ impl Driver<'_> {
                         ..head(fields)
                     })?);
                 }
-                Frame::Data(bytes, pad) => {
-                    if pad != 0 {
-                        self.release(usize::from(pad) + 1)?;
+                Frame::Data(bytes, _) => {
+                    if self.body.is_none() {
+                        return Err(Failure::Interrupted);
+                    }
+                    let flow = size - HEADER;
+                    self.connection.receive(flow)?;
+                    self.stream.receive(flow)?;
+                    if flow > bytes.len() {
+                        self.release(flow - bytes.len())?;
                     }
                     self.pending = Some(Data::new(bytes));
                     return self.forward();
                 }
                 Frame::End => {
-                    self.body
-                        .take()
-                        .ok_or(Failure::Interrupted)?
-                        .finish(End::Complete)?;
+                    let body = self.body.take().ok_or(Failure::Interrupted)?;
+                    // A single-use exchange must afford its orderly shutdown
+                    // before any proposal can be released.
+                    self.control.schedule(GOAWAY)?;
+                    body.finish(End::Complete)?;
                     return Ok(Turn::Complete);
                 }
             }
@@ -284,7 +343,8 @@ fn buffered_controls_yield_without_another_read_and_stop_wins() {
 fn inbound_frame_count_and_control_writes_have_independent_budgets() {
     for (frame, limit) in [
         (Frame::WindowUpdate, FRAMES),
-        (Frame::Ping, CONTROL_OUTPUT / (HEADER + 8)),
+        (Frame::Ping, (CONTROL_OUTPUT - SETUP) / (HEADER + 8)),
+        (Frame::Settings, (CONTROL_OUTPUT - SETUP) / HEADER),
     ] {
         let frames = vec![frame; limit + 1];
         let (mut state, mut driver) = start(&frames);
@@ -299,13 +359,129 @@ fn inbound_frame_count_and_control_writes_have_independent_budgets() {
         }
         assert_eq!(driver.processed, limit);
         assert_eq!(remaining, 0);
-        let writes = driver.control;
+        let writes = driver.control.scheduled;
         assert_eq!(
             driver.turn(frame.wire_size().unwrap()),
             Err(Failure::SizeLimit)
         );
-        assert_eq!(driver.control, writes);
+        assert_eq!(driver.control.scheduled, writes);
+        assert_eq!(driver.turn(1), Err(Failure::NotRunning));
         state.rejected();
+    }
+}
+
+#[test]
+fn stream_and_connection_update_at_distinct_remaining_window_thresholds() {
+    let (_state, mut driver) = start(&[]);
+    // Exactly 5,461 bytes qualify against 10,923 remaining. Four such
+    // batches leave the connection one byte short of its own threshold.
+    for (n, updates, stream, connection) in [
+        (5460, 0, 5460, 5460),
+        (1, 1, 0, 5461),
+        (5461, 2, 0, 10922),
+        (5461, 3, 0, 16383),
+        (5461, 4, 0, 21844),
+        (1, 5, 1, 0),
+    ] {
+        driver.connection.receive(n).unwrap();
+        driver.stream.receive(n).unwrap();
+        driver.release(n).unwrap();
+        assert_eq!(driver.control.scheduled, SETUP + updates * WINDOW_UPDATE);
+        assert_eq!(driver.stream.unclaimed, stream);
+        assert_eq!(driver.stream.remaining, FRAME - stream);
+        assert_eq!(driver.connection.unclaimed, connection);
+        assert_eq!(driver.connection.remaining, CONNECTION - connection);
+    }
+    // No outstanding payload. Even a single duplicate byte is refused.
+    assert_eq!(driver.release(1), Err(Failure::Interrupted));
+    assert_eq!(driver.control.scheduled, SETUP + 5 * WINDOW_UPDATE);
+}
+
+#[test]
+fn padding_cannot_take_a_frame_over_the_advertised_window() {
+    let bytes = full_frame();
+    // A zero-valued pad length still consumes one byte. The first frame
+    // leaves one byte unclaimed, so the next frame is one byte too large.
+    let frames = [
+        FINAL,
+        Frame::Data(&[], Some(0)),
+        Frame::Data(&bytes, None),
+        Frame::End,
+    ];
+    let (mut state, mut driver) = start(&frames);
+    assert_eq!(driver.turn(HEADER + 32 + HEADER + 1), Ok(Turn::Yield));
+    for _ in 0..4 {
+        assert_eq!(driver.turn(CHUNK_BYTES), Ok(Turn::Yield));
+    }
+    assert_eq!(driver.stream.remaining, FRAME - 1);
+    assert_eq!(driver.turn(2 * HEADER), Err(Failure::SizeLimit));
+    assert_eq!((driver.credit, driver.control.scheduled), (0, SETUP));
+    state.rejected();
+}
+
+#[test]
+fn a_connection_update_cannot_also_pay_for_a_stream_update() {
+    let mut comment = vec![b':'; FRAME / 2];
+    comment[FRAME / 2 - 1] = b'\n';
+    // Leave room for just three updates. On the third DATA frame both
+    // windows are due, but only the connection write can be scheduled.
+    let mut script = vec![Frame::Ping; 472];
+    script.extend([Frame::Settings; 9]);
+    script.push(FINAL);
+    script.extend([Frame::Data(&comment, None); 3]);
+    script.push(Frame::End);
+    let (mut state, mut driver) = start(&script);
+    let total = script.iter().map(|f| f.wire_size().unwrap()).sum::<usize>();
+    for _ in 0..script.len() {
+        match driver.turn(total - driver.received) {
+            Err(Failure::SizeLimit) => break,
+            Ok(Turn::Yield) => drain(&mut state.stream, &state.base),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(driver.control.scheduled, CONTROL_OUTPUT);
+    assert_eq!(driver.connection.remaining, CONNECTION);
+    assert_eq!(driver.stream.remaining, FRAME / 2);
+    assert_eq!(driver.stream.unclaimed, FRAME / 2);
+    assert_eq!(driver.processed, script.len() - 1);
+    assert_eq!(driver.turn(0), Err(Failure::NotRunning));
+    state.rejected();
+}
+
+#[test]
+fn shutdown_must_fit_even_after_a_valid_model_event() {
+    let bytes = data();
+    // Swapping one PING for two empty SETTINGS increases ACK costs by one.
+    for (pings, settings, extra) in [(477, 2, 0), (476, 4, 1)] {
+        let mut script = vec![Frame::Ping; pings];
+        script.extend(std::iter::repeat_n(Frame::Settings, settings));
+        script.extend([FINAL, Frame::Data(&bytes, None), Frame::End]);
+        let (mut state, mut driver) = start(&script);
+        let total = script.iter().map(|f| f.wire_size().unwrap()).sum::<usize>();
+        for _ in 0..script.len() {
+            assert_eq!(driver.turn(total - driver.received), Ok(Turn::Yield));
+            if driver.credit == bytes.len() {
+                break;
+            }
+        }
+        drain(&mut state.stream, &state.base);
+        assert_eq!(state.stream.meter().output_tokens, Some(12));
+        assert!(state.stream.preview().is_none());
+        let scheduled = CONTROL_OUTPUT - GOAWAY + extra;
+        assert_eq!(driver.control.scheduled, scheduled);
+        if extra == 0 {
+            assert_eq!(driver.turn(0), Ok(Turn::Complete));
+            assert_eq!(driver.control.scheduled, CONTROL_OUTPUT);
+            assert!(matches!(
+                state.stream.poll(&state.base),
+                Ok(DeliveryStep::Event(Event::Reviewing(_)))
+            ));
+        } else {
+            assert_eq!(driver.turn(0), Err(Failure::SizeLimit));
+            assert_eq!(driver.control.scheduled, scheduled);
+            assert_eq!(driver.turn(CHUNK_BYTES), Err(Failure::NotRunning));
+            state.rejected();
+        }
     }
 }
 
@@ -322,14 +498,21 @@ fn refuse_interim_and_excess_decoded_metadata_before_a_final_response() {
     assert!(driver.body.is_some());
     drop(driver);
     fields[4].0 = "xx";
-    for (bad, reason) in [
-        (Frame::Headers(103, &[], 1), Failure::Interrupted),
-        (Frame::Headers(200, &fields, 20), Failure::SizeLimit),
-        (Frame::Extension(usize::MAX), Failure::SizeLimit),
+    for (bad, reason, reset) in [
+        (
+            Frame::Headers(103, &[], 1),
+            Failure::Interrupted,
+            HEADER + 4,
+        ),
+        (Frame::Headers(200, &fields, 20), Failure::SizeLimit, 0),
+        (Frame::Extension(usize::MAX), Failure::SizeLimit, 0),
+        (Frame::Data(&[], Some(0)), Failure::Interrupted, 0),
+        (Frame::End, Failure::Interrupted, 0),
     ] {
         let frames = [bad, FINAL, Frame::End];
         let (mut state, mut driver) = start(&frames);
         assert_eq!(driver.turn(CHUNK_BYTES), Err(reason));
+        assert_eq!(driver.control.scheduled, SETUP + reset);
         assert!(driver.body.is_none());
         assert!(driver.processed <= 1);
         state.rejected();
@@ -341,7 +524,7 @@ fn exact_plaintext_limit_counts_padding_and_requires_the_last_end_byte() {
     let bytes = data();
     for extra in [0, 1] {
         let mut script = vec![Frame::Extension(FRAME - HEADER); PLAINTEXT / FRAME - 1];
-        let tail = [FINAL, Frame::Data(&bytes, 255), Frame::End];
+        let tail = [FINAL, Frame::Data(&bytes, Some(255)), Frame::End];
         let last = FRAME - HEADER - (HEADER + 32 + HEADER + bytes.len() + 256 + HEADER);
         script.push(Frame::Extension(last + extra));
         script.extend(tail);
@@ -351,8 +534,9 @@ fn exact_plaintext_limit_counts_padding_and_requires_the_last_end_byte() {
             assert_eq!(driver.received, expected * CHUNK_BYTES);
         }
         assert_eq!(driver.credit, bytes.len());
-        assert_eq!(driver.releasable, bytes.len() + 256);
-        assert_eq!(driver.control, 0);
+        assert_eq!(driver.stream.unclaimed, bytes.len() + 256);
+        assert_eq!(driver.connection.unclaimed, bytes.len() + 256);
+        assert_eq!(driver.control.scheduled, SETUP);
         drain(&mut state.stream, &state.base);
         assert!(state.stream.preview().is_none());
         if extra == 0 {
@@ -376,25 +560,34 @@ fn exact_plaintext_limit_counts_padding_and_requires_the_last_end_byte() {
 
 #[test]
 fn queue_pressure_stops_reading_even_with_a_buffered_clean_end() {
-    let bytes = full_frame();
-    let frames = [FINAL, Frame::Data(&bytes, 0), Frame::End];
-    let (mut state, mut driver) = start(&frames);
-    for _ in 0..4 {
-        assert_eq!(driver.turn(CHUNK_BYTES), Ok(Turn::Yield));
+    let mut bytes = full_frame();
+    for (pad, overhead, updates) in [(None, 0, 0), (Some(0), 1, 1), (Some(255), 256, 1)] {
+        bytes[overhead] = b':'; // Preserve the SSE comment after trimming.
+        let frames = [FINAL, Frame::Data(&bytes[overhead..], pad), Frame::End];
+        let (mut state, mut driver) = start(&frames);
+        for _ in 0..4 {
+            assert_eq!(driver.turn(CHUNK_BYTES), Ok(Turn::Yield));
+        }
+        assert_eq!(driver.turn(3 * HEADER + 32), Ok(Turn::Blocked));
+        let read = driver.received;
+        assert_eq!(driver.turn(CHUNK_BYTES), Ok(Turn::Blocked));
+        assert_eq!(
+            (driver.buffered, driver.received, driver.credit),
+            (HEADER, read, 0)
+        );
+        state.stream.cancel();
+        assert_eq!(driver.turn(CHUNK_BYTES), Err(Failure::NotRunning));
+        assert_eq!((driver.received, driver.credit), (read, 0));
+        // At a zero remaining window even a single padding byte may be returned,
+        // but no retained payload may be released on cancellation.
+        assert_eq!(driver.stream.remaining, overhead);
+        assert_eq!(driver.connection.remaining, CONNECTION - FRAME);
+        assert_eq!(driver.connection.unclaimed, overhead);
+        assert_eq!(driver.control.scheduled, SETUP + updates * WINDOW_UPDATE);
+        assert!(driver.pending.is_none());
+        assert!(state.stream.preview().is_none());
+        assert_eq!(state.closed.load(Ordering::Acquire), 1);
     }
-    assert_eq!(driver.turn(3 * HEADER + 32), Ok(Turn::Blocked));
-    let read = driver.received;
-    assert_eq!(driver.turn(CHUNK_BYTES), Ok(Turn::Blocked));
-    assert_eq!(
-        (driver.buffered, driver.received, driver.credit),
-        (HEADER, read, 0)
-    );
-    state.stream.cancel();
-    assert_eq!(driver.turn(CHUNK_BYTES), Err(Failure::NotRunning));
-    assert_eq!((driver.received, driver.credit), (read, 0));
-    assert!(driver.pending.is_none());
-    assert!(state.stream.preview().is_none());
-    assert_eq!(state.closed.load(Ordering::Acquire), 1);
 }
 
 #[test]
@@ -402,27 +595,29 @@ fn fragmented_response_uses_batched_window_updates() {
     let bytes = data();
     assert!(bytes.len() * 2 * (HEADER + 4) > CONTROL_OUTPUT);
     let mut frames = vec![FINAL];
-    frames.extend(bytes.chunks(1).map(|b| Frame::Data(b, 0)));
+    frames.extend(bytes.chunks(1).map(|b| Frame::Data(b, None)));
     frames.push(Frame::End);
-    complete(&frames, bytes.len());
+    complete(&frames, bytes.len(), 0);
 }
 
 #[test]
 fn full_body_budget_fits_without_unbounded_control_writes() {
     use rustide_editor::agent::responses::framing::MAX_STREAM_BYTES;
-    let mut comment = vec![b':'; UPDATE];
-    comment[UPDATE - 1] = b'\n';
+    let mut comment = vec![b':'; FRAME / 2];
+    comment[FRAME / 2 - 1] = b'\n';
     let last = full_frame();
     let mut script = vec![FINAL];
     script.extend(std::iter::repeat_n(
-        Frame::Data(&comment, 0),
-        (MAX_STREAM_BYTES - FRAME) / UPDATE,
+        Frame::Data(&comment, None),
+        (MAX_STREAM_BYTES - FRAME) / comment.len(),
     ));
-    script.extend([Frame::Data(&last, 0), Frame::End]);
-    complete(&script, MAX_STREAM_BYTES);
+    script.extend([Frame::Data(&last, None), Frame::End]);
+    // Each 8 KiB comment triggers a stream update, every third a connection
+    // update. The final 16 KiB completes both windows' next batches.
+    complete(&script, MAX_STREAM_BYTES, 255 + 85);
 }
 
-fn complete(script: &[Frame<'_>], payload: usize) {
+fn complete(script: &[Frame<'_>], payload: usize, updates: usize) {
     let (mut state, mut driver) = start(script);
     let total = script.iter().map(|f| f.wire_size().unwrap()).sum::<usize>();
     // A frame may straddle two reads. Allow for turns without a completed frame.
@@ -435,8 +630,10 @@ fn complete(script: &[Frame<'_>], payload: usize) {
     assert_eq!(driver.processed, script.len());
     assert_eq!(driver.received, total);
     assert_eq!(driver.credit, payload);
-    assert_eq!(driver.control, payload / UPDATE * 2 * (HEADER + 4));
-    assert_eq!(driver.releasable, payload % UPDATE);
+    assert_eq!(
+        driver.control.scheduled,
+        SETUP + updates * WINDOW_UPDATE + GOAWAY
+    );
     assert!(matches!(
         state.stream.poll(&state.base),
         Ok(DeliveryStep::Event(Event::Reviewing(_)))

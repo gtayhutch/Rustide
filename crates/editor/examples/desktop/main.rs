@@ -3,6 +3,7 @@
 //! Check the comparison inputs offline. Use `--paced` for the real-time stream
 //! or `--measure` for five accelerated repetitions. No graphics or provider.
 
+mod composition;
 mod fixture;
 mod native;
 mod replay;
@@ -38,17 +39,25 @@ fn check_fixture() {
     // A desktop view should keep this edit undoable while its side panel
     // grows. The reference replay skips the events a cancelled run must drop.
     // A native control selects the compass with two UTF-16 code units.
-    let replacement = [u16::from(b'X')];
-    let edit = native::prepare(
-        editor.snapshot(),
-        0.."a🧭b\r\n".len(),
-        1,
-        2,
-        replacement.len(),
-        |index| replacement.get(index).copied(),
-    )
-    .unwrap();
-    edit.apply(&mut editor).unwrap();
+    let mut view = composition::View::default();
+    let visible = 0.."a🧭b\r\n".len();
+    // Focus leaves and returns while a committed replacement is queued.
+    // The text, selection, document identity and revision are all unchanged.
+    let late = view
+        .begin(&editor, visible.clone(), 1, 2)
+        .finish(editor.snapshot(), 1, |_| Some(b'A'.into()))
+        .unwrap();
+    view.cancel();
+    let current = view.begin(&editor, visible, 1, 2);
+    assert_eq!(
+        view.apply(late, &mut editor),
+        Err(composition::Error::Expired)
+    );
+    assert_eq!(editor.undo_depth(), 0);
+    let edit = current
+        .finish(editor.snapshot(), 1, |_| Some(b'X'.into()))
+        .unwrap();
+    view.apply(edit, &mut editor).unwrap();
     assert!(editor.text().starts_with("aXb\r\n"));
     let edited = editor.snapshot();
     let mut accepted = 0;

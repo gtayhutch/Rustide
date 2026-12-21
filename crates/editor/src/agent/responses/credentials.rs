@@ -57,7 +57,7 @@ impl Account {
     }
 }
 
-type SendOnce = Box<dyn FnOnce(Dispatch<'_>) -> Result<Delivery, Access> + Send>;
+type SendOnce = Box<dyn FnOnce(Dispatch<'_>, SetupGuard) -> Result<Delivery, Access> + Send>;
 
 /// Trusted, nonblocking handoff for exactly one approved request. Capture
 /// only a scoped handle to a host operation, never a bearer credential.
@@ -80,9 +80,12 @@ impl Permit {
         let (queue, output) = transport::http_channel(Box::new(close));
         let stop = Some(queue.stop_signal());
         Ok(Self {
-            send: Box::new(move |dispatch| {
+            send: Box::new(move |dispatch, setup| {
                 let delivery = queue.activate(&dispatch)?;
-                submit(dispatch, http::Response::new(output, settings.header_limit))?;
+                submit(
+                    dispatch,
+                    http::Response::new(output, settings.header_limit, setup),
+                )?;
                 Ok(delivery)
             }),
             stop,
@@ -93,7 +96,7 @@ impl Permit {
         send: impl FnOnce(Dispatch<'_>) -> Result<Delivery, Access> + Send + 'static,
     ) -> Self {
         Self {
-            send: Box::new(send),
+            send: Box::new(move |dispatch, _| send(dispatch)),
             stop: None,
         }
     }
@@ -103,7 +106,7 @@ impl Permit {
         broker.authorize()?;
         let stop = broker.stop_signal();
         Ok(Self {
-            send: Box::new(move |dispatch| broker.start(dispatch)),
+            send: Box::new(move |dispatch, _| broker.start(dispatch)),
             stop,
         })
     }
@@ -113,10 +116,39 @@ type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
 type Issue = Box<dyn Fn(&Account) -> Result<Permit, Access> + Send + Sync>;
 
 struct Login {
+    owner: Arc<()>,
     clock: Clock,
     last: AtomicU64,
     expires: u64,
     issue: Issue,
+}
+
+// Account selections expire independently, but reselecting an account cannot
+// recover the same host's worker slot while an earlier setup is unaccounted for.
+pub(super) struct SetupGuard {
+    pub(super) owner: Option<Arc<()>>,
+    login: Weak<Login>,
+    deadline: u64,
+}
+
+impl SetupGuard {
+    fn new(login: &Arc<Login>, start: u64, remaining: Duration) -> Result<Self, Access> {
+        let duration = nanos(remaining.min(transport::IDLE_LIMIT))?;
+        if duration == 0 {
+            return Err(Access::Expired);
+        }
+        Ok(Self {
+            owner: Some(login.owner.clone()),
+            login: Arc::downgrade(login),
+            deadline: start.saturating_add(duration).min(login.expires),
+        })
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.login.upgrade().is_some_and(|login| {
+            login.check().is_ok() && login.last.load(Ordering::Acquire) < self.deadline
+        })
+    }
 }
 
 fn nanos(elapsed: Duration) -> Result<u64, Access> {
@@ -144,6 +176,7 @@ impl Login {
 /// The trusted host owns one explicit selection. Replacing it, even with
 /// identical labels, withdraws every outstanding request of that selection.
 pub struct CredentialHost {
+    owner: Arc<()>,
     clock: Clock,
     current: Option<(Arc<Account>, Arc<Login>)>,
     requests: Vec<Weak<Lease>>,
@@ -164,6 +197,7 @@ impl CredentialHost {
     /// Supply a bounded, monotonic host clock for deterministic replay.
     pub fn with_clock(clock: impl Fn() -> Duration + Send + Sync + 'static) -> Self {
         Self {
+            owner: Arc::new(()),
             clock: Arc::new(clock),
             current: None,
             requests: Vec::new(),
@@ -186,6 +220,7 @@ impl CredentialHost {
         let now = nanos((self.clock)())?;
         let expires = now.checked_add(nanos(lifetime)?).ok_or(Access::Expired)?;
         let login = Login {
+            owner: self.owner.clone(),
             clock: self.clock.clone(),
             last: AtomicU64::new(now),
             expires,
@@ -293,16 +328,15 @@ impl Broker for CredentialBroker {
     fn start(self, mut dispatch: Dispatch<'_>) -> Result<Delivery, Access> {
         let permit = self.permit.ok_or(Access::Denied)?;
         let login = self.lease.login.upgrade().ok_or(Access::Denied)?;
-        let remaining = login
-            .expires
-            .saturating_sub(login.last.load(Ordering::Acquire));
-        if remaining == 0 {
-            return Err(Access::Expired);
-        }
+        // Anchor both limits to the same sample, even if another request
+        // advances the shared clock during this handoff.
+        let start = login.last.load(Ordering::Acquire);
+        let remaining = login.expires.saturating_sub(start);
         dispatch.remaining = dispatch.remaining.min(Duration::from_nanos(remaining));
+        let setup = SetupGuard::new(&login, start, dispatch.remaining)?;
         if !self.lease.signal.owns(dispatch.authority) {
             return Err(Access::Denied);
         }
-        (permit.send)(dispatch)
+        (permit.send)(dispatch, setup)
     }
 }

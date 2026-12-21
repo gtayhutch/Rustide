@@ -1,6 +1,7 @@
 //! Explicit checkpoints for a private, host-selected directory outside the project.
 //! Each slot owns two files. Only the older generation is reused on checkpoint.
 pub(super) mod attempts;
+mod checkpoint;
 pub(super) mod plans;
 #[cfg(test)]
 pub(super) mod probe;
@@ -272,7 +273,7 @@ impl RecoveryJournal {
         // Even an I/O failure may have changed the inactive bank.
         slot.token = Arc::new(());
         slot.owner = Some(file.document.id());
-        write_synced(&mut slot.banks[target], &bytes)?;
+        write_synced_with(&mut slot.banks[target], &bytes, checkpoint::write)?;
         self.check_binding()?;
         Ok(index)
     }
@@ -502,7 +503,16 @@ fn read_bank_with<T>(
 }
 
 fn write_synced(file: &mut File, bytes: &[u8]) -> Result<(), FileError> {
-    check_private(&file.metadata()?)?;
+    write_synced_with(file, bytes, |file, bytes, _| file.write_all(bytes))
+}
+
+fn write_synced_with(
+    file: &mut File,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File, &[u8], u64) -> io::Result<()>,
+) -> Result<(), FileError> {
+    let meta = file.metadata()?;
+    check_private(&meta)?;
     if Info::of(file)?.links != 1 {
         return Err(InvalidJournal);
     }
@@ -510,10 +520,16 @@ fn write_synced(file: &mut File, bytes: &[u8]) -> Result<(), FileError> {
     let length = bytes.len() as u64;
     #[cfg(test)]
     let (bytes, probe) = probe::begin_write(file, bytes)?;
-    file.write_all(bytes)?;
+    // A test probe may already have written a prefix at this point.
+    let remaining = meta.len().saturating_sub(length - bytes.len() as u64);
+    write(file, bytes, remaining)?;
     file.set_len(length)?;
     #[cfg(test)]
     probe::mark(probe::Checkpoint::Syncing);
+    #[cfg(test)]
+    if let Some(probe) = &probe {
+        probe.before_sync();
+    }
     file.sync_all()?;
     #[cfg(test)]
     if let Some(probe) = probe {
@@ -747,7 +763,7 @@ fn large_checkpoint_stages() {
     let checksum = record::crc32(body);
     let crc = start.elapsed();
     assert_eq!(checksum, u32::from_le_bytes(*sum));
-    // Repeat the exact write, including file checks, truncation and sync.
+    // Time a full rewrite as a reference, including checks, truncation and sync.
     let start = Instant::now();
     write_synced(&mut slot.banks[bank], &bytes).unwrap();
     let write = start.elapsed();
