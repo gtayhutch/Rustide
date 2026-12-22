@@ -3,6 +3,10 @@
 use super::{Edit, EditError, MAX_GROUP_EDITS, MAX_HISTORY_BYTES, Snapshot};
 use std::sync::Arc;
 
+#[cfg(feature = "local-files")]
+pub(crate) mod typing;
+
+#[derive(Clone, Copy)]
 pub(super) enum Direction {
     Forward,
     Backward,
@@ -26,6 +30,8 @@ impl Change {
 }
 
 pub(super) struct Group {
+    #[cfg(feature = "local-files")]
+    pub(crate) keys: Option<typing::Keys>,
     changes: Vec<Change>,
     removed: usize,
     inserted: usize,
@@ -79,6 +85,8 @@ impl Group {
         ordered.sort_by_key(|edit| (edit.range.start, edit.range.end));
 
         let mut group = Self {
+            #[cfg(feature = "local-files")]
+            keys: None,
             changes: Vec::new(),
             removed: 0,
             inserted: 0,

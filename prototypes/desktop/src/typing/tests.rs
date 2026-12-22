@@ -3,7 +3,7 @@ use rustide_editor::{
     workbench::CaretCommand as Move,
     workspace::{CloseChoice, RecoveryWorker},
 };
-use std::fs;
+use std::{fs, time::Duration};
 
 #[test]
 fn altgr_typing_shortcuts_and_repeats_use_separate_paths() {
@@ -90,7 +90,9 @@ fn exercise(initial: &str, commands: Vec<Typing>, expected: &str, cursor: usize)
             ui.navigate_source(cmd, extend, &mut text).unwrap();
         } else {
             let before = ui.source_position().unwrap();
-            let req = ui.typing_request(&input, &mut text).unwrap();
+            let req = ui
+                .typing_request(&input, Duration::ZERO, &mut text)
+                .unwrap();
             let page = worker::resolve(&worker, &req, false).ok().unwrap();
             assert_eq!(ui.source_position().unwrap(), before);
             ui.set_source(page);
@@ -187,6 +189,122 @@ fn edits_use_cluster_edges_newlines_and_directional_selection() {
 }
 
 #[test]
+fn history_shortcuts_preserve_altgr_and_ignore_synthetic_and_repeated_keys() {
+    let ctrl = ModifiersState::CONTROL;
+    let shifted = ctrl | ModifiersState::SHIFT;
+    for (letter, keys, expected) in [
+        ("z", ctrl, Typing::Undo),
+        ("Z", shifted, Typing::Redo),
+        ("Y", ctrl, Typing::Redo),
+    ] {
+        let letter = Key::Character(letter.into());
+        assert_eq!(
+            key(&letter, None, keys, false, false).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(key(&letter, None, keys, false, true).unwrap(), None);
+        assert_eq!(key(&letter, None, keys, true, false).unwrap(), None);
+    }
+    assert_eq!(
+        key(
+            &Key::Character("z".into()),
+            Some("ż"),
+            ctrl | ModifiersState::ALT,
+            false,
+            false
+        )
+        .unwrap(),
+        Some(Typing::Insert("ż".into()))
+    );
+}
+
+#[test]
+fn backspaces_undo_by_run_without_crossing_clusters_or_line_endings() {
+    let back = || Typing::Delete {
+        forward: false,
+        word: false,
+    };
+    let end = || Typing::Move(Move::DocumentEnd, false);
+    let initial = "Ae\u{301}👨‍👩‍👧‍👦";
+    exercise(
+        initial,
+        vec![end(), back(), back(), Typing::Undo],
+        initial,
+        initial.len(),
+    );
+    exercise(
+        initial,
+        vec![end(), back(), back(), Typing::Undo, Typing::Redo],
+        "A",
+        1,
+    );
+    exercise(
+        "ab\r\ncd",
+        vec![end(), back(), back(), back(), back(), Typing::Undo],
+        "ab",
+        2,
+    );
+    exercise(
+        "",
+        vec![Typing::Insert("abc".into()), back(), back(), Typing::Undo],
+        "abc",
+        3,
+    );
+}
+
+#[test]
+fn moving_away_and_back_starts_a_group_and_undo_restores_selection_direction() {
+    exercise(
+        "",
+        vec![
+            Typing::Insert("a".into()),
+            Typing::Move(Move::Left, false),
+            Typing::Move(Move::Right, false),
+            Typing::Insert("b".into()),
+            Typing::Undo,
+        ],
+        "a",
+        1,
+    );
+    exercise(
+        "abc",
+        vec![
+            Typing::Move(Move::End, false),
+            Typing::Move(Move::Home, true),
+            Typing::Insert("x".into()),
+            Typing::Undo,
+            Typing::Insert("y".into()),
+        ],
+        "y",
+        1,
+    );
+    exercise(
+        "abc",
+        vec![
+            Typing::Move(Move::End, false),
+            Typing::Move(Move::Home, true),
+            Typing::Insert("x".into()),
+            Typing::Undo,
+        ],
+        "abc",
+        0,
+    );
+    exercise("", vec![Typing::Undo, Typing::Redo], "", 0);
+}
+
+#[test]
+fn a_focus_change_splits_input_while_earlier_keys_are_waiting() {
+    let mut q = TypingQueue::default();
+    q.push(Typing::Insert("before".into()), Duration::ZERO)
+        .unwrap();
+    q.end_run();
+    q.push(Typing::Insert("after".into()), Duration::ZERO)
+        .unwrap();
+    assert_eq!(q.pop(), Some(Typing::Insert("before".into())));
+    assert_eq!(q.pop(), Some(Typing::Insert("after".into())));
+}
+
+#[test]
 fn fast_text_is_coalesced_without_crossing_a_movement() {
     let mut q = TypingQueue::default();
     let keys = ModifiersState::empty();
@@ -209,11 +327,14 @@ fn fast_text_is_coalesced_without_crossing_a_movement() {
             key(&logical, Some(c), keys, false, c == "x" && i > 0)
                 .unwrap()
                 .unwrap(),
+            Duration::from_millis(i),
         )
         .unwrap();
     }
-    q.push(Typing::Move(Move::Home, false)).unwrap();
-    q.push(Typing::Insert("first".into())).unwrap();
+    q.push(Typing::Move(Move::Home, false), Duration::from_secs(5))
+        .unwrap();
+    q.push(Typing::Insert("first".into()), Duration::from_secs(5))
+        .unwrap();
     let at = expected.rfind('\n').unwrap() + 1;
     expected.insert_str(at, "first");
     let batches: Vec<_> = std::iter::from_fn(|| q.pop()).collect();

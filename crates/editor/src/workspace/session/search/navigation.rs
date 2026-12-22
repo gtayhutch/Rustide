@@ -80,6 +80,7 @@ impl Session {
             }
         };
         let item = &mut self.open[i];
+        item.file.document.end_typing();
         item.view.anchor = hit.range.start;
         item.view.cursor = hit.range.end;
         let id = item.file.document().id();

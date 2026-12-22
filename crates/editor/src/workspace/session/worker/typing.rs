@@ -4,7 +4,7 @@ use crate::workspace::{
     CloseChoice,
     recovery::probe::{TIMEOUT, arm_slow_write},
 };
-use std::{fs, ops::Range, sync::mpsc::sync_channel};
+use std::{fs, ops::Range, sync::mpsc::sync_channel, time::Duration};
 
 struct Ascii;
 impl SourceMetrics for Ascii {
@@ -41,29 +41,37 @@ fn refused_input_preserves_the_frame_selection_and_pending_commands() {
     let mut ui = view(&s);
     let insert = Typing::Insert("b".into());
     assert!(matches!(
-        ui.typing_request(&insert, &mut Ascii),
+        ui.typing_request(&insert, Duration::ZERO, &mut Ascii),
         Err(Error::SourceLimit)
     ));
     ui.invalidate_surface();
     assert!(matches!(
-        ui.typing_request(&insert, &mut Ascii),
+        ui.typing_request(&insert, Duration::ZERO, &mut Ascii),
         Err(Error::Unpresented)
     ));
     ui.set_active(false);
     assert!(matches!(
-        ui.typing_request(&insert, &mut Ascii),
+        ui.typing_request(&insert, Duration::ZERO, &mut Ascii),
         Err(Error::Inactive)
     ));
     assert_eq!(s.file(id).unwrap().document().text(), original);
     assert_eq!(s.tab(id).unwrap().view().cursor, 0);
     assert!(!s.tab(id).unwrap().is_dirty());
     let mut queue = TypingQueue::default();
-    assert!(queue.push(Typing::Insert("x".repeat(257))).is_err());
-    assert!(queue.push(Typing::Insert("\r".into())).is_err());
+    assert!(
+        queue
+            .push(Typing::Insert("x".repeat(257)), Duration::ZERO)
+            .is_err()
+    );
+    assert!(
+        queue
+            .push(Typing::Insert("\r".into()), Duration::ZERO)
+            .is_err()
+    );
     for _ in 0..8192 {
-        queue.push(Typing::Newline).unwrap();
+        queue.push(Typing::Newline, Duration::ZERO).unwrap();
     }
-    assert!(queue.push(Typing::Tab).is_err());
+    assert!(queue.push(Typing::Tab, Duration::ZERO).is_err());
     for _ in 0..8192 {
         assert_eq!(queue.pop(), Some(Typing::Newline));
     }
@@ -80,7 +88,7 @@ fn typing_rechecks_the_live_view_and_never_retargets_a_reopened_path() {
     let id = s.open_tab("a").unwrap();
     let ui = view(&s);
     let build = || {
-        ui.typing_request(&Typing::Insert("X".into()), &mut Ascii)
+        ui.typing_request(&Typing::Insert("X".into()), Duration::ZERO, &mut Ascii)
             .unwrap()
     };
     let stale = build();
@@ -88,7 +96,7 @@ fn typing_rechecks_the_live_view_and_never_retargets_a_reopened_path() {
     assert!(matches!(s.apply_typing(stale), Err(FileError::StaleView)));
     assert_eq!(s.file(id).unwrap().document().text(), "Xbase");
     let fresh = view(&s)
-        .typing_request(&Typing::Insert("Y".into()), &mut Ascii)
+        .typing_request(&Typing::Insert("Y".into()), Duration::ZERO, &mut Ascii)
         .unwrap();
     s.close(s.request_close(id).unwrap(), CloseChoice::Discard)
         .unwrap();
@@ -145,16 +153,18 @@ fn six_thousand_keys_stay_ordered_through_a_blocked_checkpoint_and_full_queue() 
         };
         expected.push(c);
         input
-            .push(if c == '\n' {
-                Typing::Newline
-            } else {
-                Typing::Insert(c.to_string())
-            })
+            .push(
+                if c == '\n' {
+                    Typing::Newline
+                } else {
+                    Typing::Insert(c.to_string())
+                },
+                Duration::from_millis(i as u64),
+            )
             .unwrap();
     }
-    let first = ui
-        .typing_request(input.front().unwrap(), &mut Ascii)
-        .unwrap();
+    let (key, at) = input.front().unwrap();
+    let first = ui.typing_request(key, at, &mut Ascii).unwrap();
     assert!(matches!(
         worker.submit(move |s| s.apply_typing(first)),
         Err(FileError::QueueFull)
@@ -164,8 +174,8 @@ fn six_thousand_keys_stay_ordered_through_a_blocked_checkpoint_and_full_queue() 
         reply.recv_timeout(TIMEOUT).unwrap();
     }
     let mut batches = 0;
-    while let Some(key) = input.front() {
-        let req = ui.typing_request(key, &mut Ascii).unwrap();
+    while let Some((key, at)) = input.front() {
+        let req = ui.typing_request(key, at, &mut Ascii).unwrap();
         let reply = worker.submit(move |s| s.apply_typing(req)).unwrap();
         input.pop();
         ui.set_source(
@@ -192,5 +202,226 @@ fn six_thousand_keys_stay_ordered_through_a_blocked_checkpoint_and_full_queue() 
         .unwrap();
     worker.shutdown().unwrap();
     assert_eq!(fs::read_to_string(project.join("a")).unwrap(), original);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn five_thousand_separate_keys_undo_by_line_and_redo_exactly() {
+    let (root, project, home) = workspace_fixture("typing-history");
+    let original = "\r\nend";
+    fs::write(project.join("a"), original).unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    let mut ui = view(&s);
+    let mut expected = String::new();
+    let mut steps = vec![0];
+    for i in 0..100 {
+        for _ in 0..50 {
+            let c = ["x", "ł", "界"][i % 3];
+            let req = ui
+                .typing_request(&Typing::Insert(c.into()), Duration::ZERO, &mut Ascii)
+                .unwrap();
+            ui.set_source(s.apply_typing(req).unwrap().prepare().unwrap());
+            expected.push_str(c);
+        }
+        steps.push(expected.len());
+        let req = ui
+            .typing_request(&Typing::Newline, Duration::ZERO, &mut Ascii)
+            .unwrap();
+        ui.set_source(s.apply_typing(req).unwrap().prepare().unwrap());
+        expected.push_str("\r\n");
+        steps.push(expected.len());
+    }
+    assert_eq!(
+        s.file(id).unwrap().document().text(),
+        format!("{expected}{original}")
+    );
+    assert_eq!(s.file(id).unwrap().document().undo_depth(), steps.len() - 1);
+    for &len in steps.iter().rev().skip(1) {
+        send(&mut s, &mut ui, Typing::Undo);
+        assert_eq!(
+            s.file(id).unwrap().document().text(),
+            format!("{}{original}", &expected[..len])
+        );
+        assert_eq!(s.tab(id).unwrap().view().cursor, len);
+    }
+    assert!(!s.tab(id).unwrap().is_dirty());
+    assert!(!s.undo(id).unwrap());
+    for &len in steps.iter().skip(1) {
+        send(&mut s, &mut ui, Typing::Redo);
+        assert_eq!(
+            s.file(id).unwrap().document().text(),
+            format!("{}{original}", &expected[..len])
+        );
+        assert_eq!(s.tab(id).unwrap().view().cursor, len);
+    }
+    assert!(!s.redo(id).unwrap());
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn send(s: &mut Session, ui: &mut Workbench<'_>, key: Typing) {
+    let req = ui.typing_request(&key, Duration::ZERO, &mut Ascii).unwrap();
+    ui.set_source(s.apply_typing(req).unwrap().prepare().unwrap());
+}
+
+#[test]
+fn pauses_survive_batching_and_branching_never_extends_an_old_run() {
+    let (root, project, home) = workspace_fixture("typing-times");
+    fs::write(project.join("a"), "").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    let mut ui = view(&s);
+    let mut q = TypingQueue::default();
+    // The batch "bc" must join "a" on its first timestamp and "d" on
+    // its last. The worker sees everything back to back.
+    for batch in [
+        &[("a", 0)][..],
+        &[("b", 700), ("c", 1400)],
+        &[("d", 2149), ("e", 2899), ("f", 2800)],
+    ] {
+        for &(letter, ms) in batch {
+            q.push(Typing::Insert(letter.into()), Duration::from_millis(ms))
+                .unwrap();
+        }
+        while let Some((key, time)) = q.front() {
+            let req = ui.typing_request(key, time, &mut Ascii).unwrap();
+            ui.set_source(s.apply_typing(req).unwrap().prepare().unwrap());
+            q.pop();
+        }
+    }
+    assert_eq!(s.file(id).unwrap().document().undo_depth(), 3);
+    for expected in ["abcde", "abcd", ""] {
+        send(&mut s, &mut ui, Typing::Undo);
+        assert_eq!(s.file(id).unwrap().document().text(), expected);
+    }
+    send(&mut s, &mut ui, Typing::Redo);
+    let insert = Typing::Insert("x".into());
+    let req = ui
+        .typing_request(&insert, Duration::from_millis(2200), &mut Ascii)
+        .unwrap();
+    ui.set_source(s.apply_typing(req).unwrap().prepare().unwrap());
+    assert_eq!(s.file(id).unwrap().document().redo_depth(), 0);
+    assert_eq!(s.file(id).unwrap().document().history_bytes, 5);
+    send(&mut s, &mut ui, Typing::Undo);
+    assert_eq!(s.file(id).unwrap().document().text(), "abcd");
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn save_tab_switch_and_non_keyboard_edits_split_runs_even_at_the_same_caret() {
+    let (root, project, home) = workspace_fixture("typing-breaks");
+    fs::write(project.join("a"), "").unwrap();
+    fs::write(project.join("b"), "").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    let type_key = |s: &mut Session, c: &str| {
+        let mut ui = view(s);
+        send(s, &mut ui, Typing::Insert(c.into()));
+    };
+    type_key(&mut s, "a");
+    s.save(id).unwrap();
+    type_key(&mut s, "b");
+    s.open_tab("b").unwrap();
+    type_key(&mut s, "q");
+    s.select_tab(id).unwrap();
+    type_key(&mut s, "c");
+    // Paste and committed composition use ordinary, standalone edits.
+    s.replace_selection(&s.tab(id).unwrap(), "paste").unwrap();
+    type_key(&mut s, "d");
+    s.replace_selection(&s.tab(id).unwrap(), "語").unwrap();
+    type_key(&mut s, "e");
+    for text in ["abcpasted語", "abcpasted", "abcpaste", "abc", "ab", "a", ""] {
+        assert!(s.undo(id).unwrap());
+        let doc = s.file(id).unwrap().document();
+        assert_eq!(doc.text(), text);
+        assert_eq!(doc.is_dirty(), text != "a");
+    }
+    drop(s);
+    assert_eq!(fs::read(project.join("a")).unwrap(), b"a");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extending_a_full_history_keeps_the_oldest_step_and_counts_the_new_bytes() {
+    let (root, project, home) = workspace_fixture("typing-full");
+    fs::write(project.join("a"), "").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    for i in 0..crate::MAX_GROUPS - 1 {
+        s.replace(id, i..i, "x").unwrap();
+    }
+    let mut ui = view(&s);
+    for c in ["a", "b", "c"] {
+        send(&mut s, &mut ui, Typing::Insert(c.into()));
+    }
+    let doc = s.file(id).unwrap().document();
+    assert_eq!(doc.undo_depth(), crate::MAX_GROUPS);
+    assert_eq!(doc.history_bytes, crate::MAX_GROUPS + 2);
+    for _ in 0..crate::MAX_GROUPS {
+        assert!(s.undo(id).unwrap());
+    }
+    assert_eq!(s.file(id).unwrap().document().text(), "");
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn accepted_agent_insertion_is_one_step_between_typing_runs() {
+    use crate::agent::{Call, Limits, Part, Scripted, State};
+    let (root, project, home) = workspace_fixture("typing-agent");
+    fs::write(project.join("a"), "").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    let mut ui = view(&s);
+    for c in ["a", "b"] {
+        send(&mut s, &mut ui, Typing::Insert(c.into()));
+    }
+    let stale = ui
+        .typing_request(&Typing::Undo, Duration::ZERO, &mut Ascii)
+        .unwrap();
+    let tab = s.tab(id).unwrap();
+    let call = Call {
+        id: 1,
+        document: id,
+        revision: tab.revision(),
+        range: 2..2,
+        bytes: 1,
+    };
+    let provider = Scripted::new([
+        Part::ProposeEdit(call),
+        Part::Replacement("X".into()),
+        Part::Complete,
+        Part::Complete,
+    ]);
+    let review = s
+        .start_review(&tab, "insert", provider, Limits::default())
+        .unwrap();
+    for _ in 0..8 {
+        if s.review_panel(review).unwrap().state != State::Running {
+            break;
+        }
+        s.advance_review(review).unwrap();
+    }
+    let panel = s.review_panel(review).unwrap();
+    s.focus_review(panel.focus_target()).unwrap();
+    s.accept_review(&s.tab(id).unwrap(), review, panel.diff.unwrap().id())
+        .unwrap();
+    assert!(matches!(s.apply_typing(stale), Err(FileError::StaleView)));
+    let mut ui = view(&s);
+    for c in ["c", "d"] {
+        send(&mut s, &mut ui, Typing::Insert(c.into()));
+    }
+    assert_eq!(s.file(id).unwrap().document().text(), "abXcd");
+    for text in ["abX", "ab", ""] {
+        send(&mut s, &mut ui, Typing::Undo);
+        assert_eq!(s.file(id).unwrap().document().text(), text);
+    }
+    for text in ["ab", "abX", "abXcd"] {
+        send(&mut s, &mut ui, Typing::Redo);
+        assert_eq!(s.file(id).unwrap().document().text(), text);
+    }
+    drop(s);
     fs::remove_dir_all(root).unwrap();
 }

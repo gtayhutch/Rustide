@@ -191,6 +191,7 @@ impl Session {
         let item = &mut self.open[i];
         item.query = Some(query);
         if let Some(hit) = &result.hit {
+            item.file.document.end_typing();
             item.view.anchor = hit.range.start;
             item.view.cursor = hit.range.end;
         }

@@ -48,7 +48,9 @@ impl SourcePane {
                 Rect::new(240, y, w - 604, 36),
                 Font::Caption,
                 PAPER,
-                if self.caret.is_some() {
+                if self.input_label().is_some() {
+                    "Ctrl + Z  Undo    ·    Ctrl + Y  Redo    ·    Shift  Select"
+                } else if self.caret.is_some() {
                     "Shift  Select    ·    Ctrl + ← →  Word    ·    PgUp / PgDn  Page"
                 } else {
                     "↑ ↓  Line    ·    ← →  Pan    ·    PgUp / PgDn  Page    ·    Enter  Go to source"

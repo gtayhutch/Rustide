@@ -181,8 +181,22 @@ impl Document {
         if written.revision() < self.saved.revision() {
             return Err(EditError::StaleRevision);
         }
-        self.saved = written.clone();
+        self.set_saved(written.clone());
         Ok(())
+    }
+
+    fn set_saved(&mut self, written: Snapshot) {
+        self.end_typing();
+        self.saved = written;
+    }
+
+    fn end_typing(&mut self) {
+        #[cfg(feature = "local-files")]
+        if let Some(index) = self.cursor.checked_sub(1)
+            && let Some(keys) = self.history[index].keys.as_mut()
+        {
+            keys.run = None;
+        }
     }
 
     /// Number of groups still available for undo.
@@ -227,7 +241,12 @@ impl Document {
 
     fn apply_current(&mut self, edits: &[Edit<'_>]) -> Result<(), EditError> {
         let group = Group::prepare(self.text(), edits)?;
+        self.apply_group(group)
+    }
+
+    fn apply_group(&mut self, group: Group) -> Result<(), EditError> {
         if !group.apply(&mut self.current, Direction::Forward)? {
+            self.end_typing();
             return Ok(());
         }
         self.record_group(group);
@@ -239,7 +258,16 @@ impl Document {
             self.history_bytes -= discarded.bytes();
         }
         self.history_bytes += group.bytes();
-        self.history.push_back(group);
+        #[cfg(feature = "local-files")]
+        let merged = self
+            .history
+            .back_mut()
+            .is_some_and(|last| last.merge_keys(&group));
+        #[cfg(not(feature = "local-files"))]
+        let merged = false;
+        if !merged {
+            self.history.push_back(group);
+        }
         while self.history.len() > MAX_GROUPS || self.history_bytes > MAX_HISTORY_BYTES {
             let oldest = self.history.pop_front().expect("over-budget history");
             self.history_bytes -= oldest.bytes();
@@ -254,16 +282,19 @@ impl Document {
         };
         self.history[index].apply(&mut self.current, Direction::Backward)?;
         self.cursor = index;
+        self.end_typing();
         Ok(true)
     }
 
     /// Reapply one undone group. A new edit discards the redo branch.
     pub fn redo(&mut self) -> Result<bool, EditError> {
         let Some(group) = self.history.get(self.cursor) else {
+            self.end_typing();
             return Ok(false);
         };
         group.apply(&mut self.current, Direction::Forward)?;
         self.cursor += 1;
+        self.end_typing();
         Ok(true)
     }
 }

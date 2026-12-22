@@ -374,7 +374,9 @@ impl FileBuffer {
     /// Save the current revision after checking the on-disk baseline.
     pub fn save(&mut self) -> Result<(), FileError> {
         if !self.document.is_dirty() {
-            return self.check_disk();
+            self.check_disk()?;
+            self.document.end_typing();
+            return Ok(());
         }
         self.prepare_save()?.commit(self)
     }
@@ -393,7 +395,7 @@ impl FileBuffer {
             self.workspace.as_ref(),
         )?;
         self.path = path;
-        self.document.saved = written;
+        self.document.set_saved(written);
         Ok(())
     }
 }
@@ -440,7 +442,7 @@ impl PendingSave {
         };
         // All fallible checks precede publication. Identity and save order
         // were checked above, and we have exclusive access to this binding.
-        file.document.saved = self.written;
+        file.document.set_saved(self.written);
         Ok(())
     }
 }

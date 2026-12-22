@@ -14,6 +14,8 @@ pub use recovery::{RecoveryControl, RecoveryDecision};
 mod source;
 mod surface;
 mod tabs;
+#[cfg(feature = "local-files")]
+pub use crate::transaction::typing::KeyTime;
 pub use divider::Divider;
 pub use frame::{Font, Frame, Item, Label, Rect, Tile, Viewport};
 pub use pane::{Pane, PaneLayout};

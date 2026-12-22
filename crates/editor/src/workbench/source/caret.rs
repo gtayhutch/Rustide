@@ -247,6 +247,10 @@ impl SourcePane {
                 return Err(Error::InvalidSelection);
             }
         }
+        #[cfg(feature = "local-files")]
+        if let Some(binding) = &mut self.typing {
+            binding.navigated = true;
+        }
         self.position.anchor = anchor;
         self.position.cursor = cursor;
         self.caret = Some(State {

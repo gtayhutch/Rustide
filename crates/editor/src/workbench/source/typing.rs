@@ -3,7 +3,8 @@
 use super::caret::{CaretCommand, MAX_LINE_BYTES, SourceMetrics, SourceRow, State};
 use super::{Error, MAX_BYTES, SourceInput, SourcePage, SourcePane, Target, Workbench};
 use crate::DocumentId;
-use std::{collections::VecDeque, ops::Range, sync::Arc};
+use crate::transaction::typing::{KeyTime, Keys, Run};
+use std::{collections::VecDeque, ops::Range, sync::Arc, time::Duration};
 
 const BATCH: usize = 256;
 const CAPACITY: usize = 8192;
@@ -15,6 +16,8 @@ pub enum Typing {
     Newline,
     Tab,
     Outdent,
+    Undo,
+    Redo,
     Move(CaretCommand, bool),
 }
 
@@ -23,33 +26,46 @@ impl Typing {
 }
 
 #[derive(Default)]
-pub struct TypingQueue(VecDeque<Typing>);
+pub struct TypingQueue {
+    pending: VecDeque<(Typing, KeyTime)>,
+    boundary: bool,
+}
 
 impl TypingQueue {
     /// Refuse pressure explicitly. Never evict older input. A movement,
     /// indentation, newline or deletion always ends an insertion batch.
-    pub fn push(&mut self, input: Typing) -> Result<(), Error> {
+    pub fn push(&mut self, input: Typing, at: Duration) -> Result<(), Error> {
+        let mut time = KeyTime::from(at);
+        time.boundary = self.boundary;
         if let Typing::Insert(value) = &input {
             validate(value)?;
-            if let Some(Typing::Insert(last)) = self.0.back_mut()
+            if let Some((Typing::Insert(last), previous)) = self.pending.back_mut()
+                && time.follows(*previous)
                 && last.len() + value.len() <= BATCH
             {
                 last.push_str(value);
+                previous.extend(time);
                 return Ok(());
             }
         }
-        if self.0.len() >= CAPACITY {
+        if self.pending.len() >= CAPACITY {
             return Err(Error::SourceLimit);
         }
-        self.0.push_back(input);
+        self.pending.push_back((input, time));
+        self.boundary = false;
         Ok(())
     }
 
-    pub fn front(&self) -> Option<&Typing> {
-        self.0.front()
+    /// End the run after earlier queued input, even with a request in flight.
+    pub fn end_run(&mut self) {
+        self.boundary = true;
+    }
+
+    pub fn front(&self) -> Option<(&Typing, KeyTime)> {
+        self.pending.front().map(|(key, time)| (key, *time))
     }
     pub fn pop(&mut self) -> Option<Typing> {
-        self.0.pop_front()
+        self.pending.pop_front().map(|(key, _)| key)
     }
 }
 
@@ -77,6 +93,7 @@ pub enum TypingStatus {
 }
 
 pub(super) struct Binding {
+    pub(super) navigated: bool,
     id: DocumentId,
     revision: u64,
     generation: Arc<()>,
@@ -106,6 +123,7 @@ impl TypingInput {
     pub fn prepare(self) -> Result<SourcePage, Error> {
         let (snapshot, _) = self.page.file.as_ref().ok_or(Error::InvalidTabs)?;
         let binding = Binding {
+            navigated: false,
             id: snapshot.id(),
             revision: snapshot.revision(),
             generation: self.generation,
@@ -125,6 +143,8 @@ impl TypingInput {
 
 #[derive(Clone)]
 pub struct TypingRequest {
+    pub(crate) keys: Keys,
+    pub(crate) history: Option<crate::Direction>,
     pub(crate) update: Option<super::index::Update>,
     pub(crate) id: DocumentId,
     pub(crate) revision: u64,
@@ -152,6 +172,7 @@ impl Workbench<'_> {
     pub fn typing_request(
         &self,
         input: &Typing,
+        time: impl Into<KeyTime>,
         metrics: &mut impl SourceMetrics,
     ) -> Result<TypingRequest, Error> {
         if !self.active || self.suspended {
@@ -165,7 +186,17 @@ impl Workbench<'_> {
         }
         let pane = self.caret_pane().ok_or(Error::Hidden)?;
         let binding = pane.typing.as_ref().ok_or(Error::Hidden)?;
+        let mut time = time.into();
+        time.boundary |= binding.navigated;
+        let before = (pane.position.anchor, pane.position.cursor);
         let mut request = TypingRequest {
+            keys: Keys {
+                run: None,
+                time,
+                before,
+                after: before,
+            },
+            history: None,
             update: None,
             id: binding.id,
             revision: binding.revision,
@@ -177,7 +208,16 @@ impl Workbench<'_> {
             cursor: pane.position.cursor,
             top: pane.position.top_byte,
         };
+        match input {
+            Typing::Undo => request.history = Some(crate::Direction::Backward),
+            Typing::Redo => request.history = Some(crate::Direction::Forward),
+            _ => {}
+        }
+        if request.history.is_some() {
+            return Ok(request);
+        }
         pane.plan(input, metrics, &mut request)?;
+        request.keys.after = (request.anchor, request.cursor);
         if pane.index.text().len() - request.range.len() + request.text.len() > MAX_BYTES {
             return Err(Error::SourceLimit);
         }
@@ -202,8 +242,11 @@ impl SourcePane {
             Typing::Insert(s) => {
                 validate(s)?;
                 r.text = s.clone();
+                if r.range.is_empty() {
+                    r.keys.run = Some(Run::Insert);
+                }
             }
-            Typing::Move(..) => return Err(Error::InvalidSelection),
+            Typing::Move(..) | Typing::Undo | Typing::Redo => return Err(Error::InvalidSelection),
             Typing::Newline => {
                 let ending = if line.next > line.end {
                     &text[line.end..line.next]
@@ -246,6 +289,9 @@ impl SourcePane {
                     line.start + step
                 };
                 r.range = mark.at.min(other)..mark.at.max(other);
+                if !forward && !word && pos != 0 {
+                    r.keys.run = Some(Run::Backspace);
+                }
             }
             Typing::Delete { .. } => {}
         }

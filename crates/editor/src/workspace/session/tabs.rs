@@ -24,8 +24,15 @@ pub struct ViewState {
 impl ViewState {
     pub(super) fn remap(&mut self, document: &Document, direction: Direction) {
         let group = document.applied_group(&direction);
-        self.anchor = group.map_offset(self.anchor, &direction, true);
-        self.cursor = group.map_offset(self.cursor, &direction, true);
+        if let Some(keys) = group.keys {
+            (self.anchor, self.cursor) = match direction {
+                Direction::Forward => keys.after,
+                Direction::Backward => keys.before,
+            };
+        } else {
+            self.anchor = group.map_offset(self.anchor, &direction, true);
+            self.cursor = group.map_offset(self.cursor, &direction, true);
+        }
         self.top_byte = group.map_offset(self.top_byte, &direction, false);
     }
 }
@@ -122,6 +129,11 @@ impl Session {
 
     pub(super) fn activate(&mut self, id: Option<DocumentId>) {
         if self.active != id {
+            if let Some(previous) = self.active
+                && let Ok(i) = self.index(previous)
+            {
+                self.open[i].file.document.end_typing();
+            }
             self.active = id;
             self.invalidate_commands();
         }
@@ -163,6 +175,9 @@ impl Session {
             return Err(FileError::Edit(EditError::InvalidRange));
         }
         if self.open[i].view != view {
+            if tab.view.anchor != view.anchor || tab.view.cursor != view.cursor {
+                self.open[i].file.document.end_typing();
+            }
             self.open[i].view = view;
             self.invalidate_commands();
         }

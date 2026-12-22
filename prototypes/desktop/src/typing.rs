@@ -57,6 +57,21 @@ fn key(
     let ctrl = keys.control_key();
     let alt = keys.alt_key();
     if !alt {
+        if ctrl
+            && !repeat
+            && let Key::Character(letter) = logical
+        {
+            if letter.eq_ignore_ascii_case("z") {
+                return Ok(Some(if keys.shift_key() {
+                    Typing::Redo
+                } else {
+                    Typing::Undo
+                }));
+            }
+            if !keys.shift_key() && letter.eq_ignore_ascii_case("y") {
+                return Ok(Some(Typing::Redo));
+            }
+        }
         if let Some(cmd) = controls::movement(logical, ctrl) {
             return Ok(Some(Typing::Move(cmd, keys.shift_key())));
         }
@@ -93,6 +108,7 @@ fn key(
 }
 
 pub(super) struct Host {
+    started: Instant,
     tx: SyncSender<TypingRequest>,
     queue: TypingQueue,
     busy: bool,
@@ -112,6 +128,7 @@ impl Host {
         let (tx, job) = worker::start(profile, proxy)?;
         Ok((
             Self {
+                started: Instant::now(),
                 tx,
                 queue: TypingQueue::default(),
                 busy: true,
@@ -143,6 +160,10 @@ impl Host {
         ui: &mut Workbench<'_>,
     ) -> bool {
         match event {
+            WindowEvent::Focused(false) => {
+                self.queue.end_run();
+                false
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
@@ -167,6 +188,7 @@ impl Host {
                         && !self.busy
                     {
                         self.queue = TypingQueue::default();
+                        self.queue.end_run();
                         self.blocked = None;
                         self.overflow = false;
                         ui.typing_status(TypingStatus::Ready);
@@ -181,7 +203,7 @@ impl Host {
                     event.repeat,
                 ) {
                     Ok(Some(input)) => {
-                        if self.queue.push(input).is_err() {
+                        if self.queue.push(input, self.started.elapsed()).is_err() {
                             self.overflow = true;
                         }
                     }
@@ -234,13 +256,31 @@ impl Host {
             return Ok(self.closing);
         }
         if self.profile == Profile::Burst {
-            if self.count == 0 {
-                self.count = 1;
-                burst(&mut self.queue)?;
-            } else if self.queue.front().is_none() {
-                verify_burst(ui)?;
-                println!("burst passed");
-                return Ok(true);
+            if self.queue.front().is_none() {
+                match self.count {
+                    0 => burst(&mut self.queue)?,
+                    1 => {
+                        verify_burst(ui)?;
+                        history_burst(&mut self.queue, false)?;
+                    }
+                    2 => {
+                        if ui.source_row(0).is_none_or(|row| row.text != Some(""))
+                            || ui.source_row(1).is_some()
+                            || ui
+                                .source_position()
+                                .is_none_or(|p| p.anchor != 0 || p.cursor != 0)
+                        {
+                            return Err("undo lost the original page");
+                        }
+                        history_burst(&mut self.queue, true)?;
+                    }
+                    _ => {
+                        verify_burst(ui)?;
+                        println!("burst passed including undo and redo");
+                        return Ok(true);
+                    }
+                }
+                self.count += 1;
             }
         } else if self.measuring() {
             if let Some(instant) = self.sample.take() {
@@ -264,15 +304,17 @@ impl Host {
             )
             .map_err(|_| "key rejected")?
             .ok_or("missing input")?;
-            self.queue.push(input).map_err(|_| "benchmark overflow")?;
+            self.queue
+                .push(input, self.started.elapsed())
+                .map_err(|_| "benchmark overflow")?;
         }
-        let Some(input) = self.queue.front() else {
+        let Some((input, time)) = self.queue.front() else {
             return Ok(self.closing);
         };
         let result = if let Typing::Move(cmd, extend) = input {
             ui.navigate_source(*cmd, *extend, text)
         } else {
-            ui.typing_request(input, text)
+            ui.typing_request(input, time, text)
                 .and_then(|req| match self.tx.try_send(req) {
                     Ok(()) => {
                         self.busy = true;
@@ -324,7 +366,9 @@ fn burst(queue: &mut TypingQueue) -> Result<(), &'static str> {
         let input = key(&logical, text, keys, false, repeat)
             .map_err(|_| "key rejected")?
             .ok_or("missing key")?;
-        queue.push(input).map_err(|_| "burst overflow")
+        queue
+            .push(input, std::time::Duration::ZERO)
+            .map_err(|_| "burst overflow")
     };
     let plain = ModifiersState::empty();
     for _ in 0..100 {
@@ -343,6 +387,28 @@ fn burst(queue: &mut TypingQueue) -> Result<(), &'static str> {
     }
     send(Key::Named(NamedKey::ArrowUp), None, plain, false)?;
     send(Key::Character("y".into()), Some("y"), plain, false)
+}
+
+fn history_burst(queue: &mut TypingQueue, redo: bool) -> Result<(), &'static str> {
+    // 100 typed lines, their newlines and the final insertion after moving.
+    for i in 0..201 {
+        let mut keys = ModifiersState::CONTROL;
+        let letter = if !redo {
+            "z"
+        } else if i % 2 == 0 {
+            "y"
+        } else {
+            keys |= ModifiersState::SHIFT;
+            "Z"
+        };
+        let input = key(&Key::Character(letter.into()), None, keys, false, false)
+            .map_err(|_| "history shortcut rejected")?
+            .ok_or("missing history command")?;
+        queue
+            .push(input, std::time::Duration::ZERO)
+            .map_err(|_| "history overflow")?;
+    }
+    Ok(())
 }
 
 fn verify_burst(ui: &Workbench<'_>) -> Result<(), &'static str> {
