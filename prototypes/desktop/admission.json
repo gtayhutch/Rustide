@@ -1,0 +1,125 @@
+{
+  "scope": "Local empty-window prototype only. No deployment or distribution.",
+  "reviewed": "2026-12-22",
+  "target": "x86_64-pc-windows-msvc",
+  "rust": "1.97.1",
+  "lockfile_sha256": "81056034138eac2cd24c16e6ad4cfbb4778b0cd9c90ce515a172b38ac8609049",
+  "conditions": [
+    "Synthetic data only. No opening files, credentials, network activity or external services.",
+    "Create the window as the first COM user on a fresh main thread. Disable drag and drop to avoid the OLE path.",
+    "Recheck admission before changing the target, dependencies, features, build inputs or scope."
+  ],
+  "local_packages": [
+    "rustide-desktop 0.0.0",
+    "rustide-editor 0.1.0 (path, default features disabled)"
+  ],
+  "direct_features": {
+    "winit": [
+      "rwh_06"
+    ],
+    "softbuffer": []
+  },
+  "default_features_on_direct_dependencies": false,
+  "checks": [
+    "Inspected locked offline Cargo metadata and normal, build and feature trees. No active procedural macros. smol_str forwards std to optional serde only if enabled. Neither serde nor serde_core is in this build.",
+    "Checked all 17 registry archives against Cargo.lock and compared unpacked files with the archives.",
+    "cargo audit --no-fetch found no advisories for the lockfile using the cached database at c5d0516f4."
+  ],
+  "build_scripts_read": {
+    "rustide-desktop": "build.rs checks the target and emits MSVC linker flags for ../gpui/windows.manifest.",
+    "winit 0.30.13": "build.rs and cfg_aliases 0.2.2 src/lib.rs use Cargo environment variables and emit platform configuration.",
+    "windows_x86_64_msvc 0.52.6": "build.rs emits the bundled import library search path."
+  },
+  "release_blockers": [
+    "winit Windows taskbar code ignores CoInitializeEx failure and later calls CoUninitialize. Initializing first is a precondition, not proof of success. Taskbar object ownership needs review.",
+    "softbuffer Win32 bitmap selection, deletion on resize and unchecked presentation failures need native resource tests and resolution.",
+    "Full safe-interface, unsafe internals, provenance and license reviews remain open. Frozen cargo vet lacks deployment evidence for 15 active packages. Only windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted."
+  ],
+  "registry_packages": [
+    {
+      "name": "bitflags",
+      "version": "2.13.2",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "cfg_aliases",
+      "version": "0.2.2",
+      "license": "MIT"
+    },
+    {
+      "name": "cursor-icon",
+      "version": "1.2.0",
+      "license": "MIT OR Apache-2.0 OR Zlib"
+    },
+    {
+      "name": "dpi",
+      "version": "0.1.2",
+      "license": "Apache-2.0 AND MIT"
+    },
+    {
+      "name": "pin-project-lite",
+      "version": "0.2.19",
+      "license": "Apache-2.0 OR MIT"
+    },
+    {
+      "name": "raw-window-handle",
+      "version": "0.6.2",
+      "license": "MIT OR Apache-2.0 OR Zlib"
+    },
+    {
+      "name": "smol_str",
+      "version": "0.2.2",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "softbuffer",
+      "version": "0.4.8",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "tracing",
+      "version": "0.1.45",
+      "license": "MIT"
+    },
+    {
+      "name": "tracing-core",
+      "version": "0.1.37",
+      "license": "MIT"
+    },
+    {
+      "name": "unicode-segmentation",
+      "version": "1.14.0",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "windows-link",
+      "version": "0.2.1",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "windows-sys",
+      "version": "0.52.0",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "windows-sys",
+      "version": "0.61.2",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "windows-targets",
+      "version": "0.52.6",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "windows_x86_64_msvc",
+      "version": "0.52.6",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "winit",
+      "version": "0.30.13",
+      "license": "Apache-2.0"
+    }
+  ]
+}
