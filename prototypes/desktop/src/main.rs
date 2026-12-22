@@ -14,7 +14,7 @@ use softbuffer::{Context, Surface};
 use text::Text;
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalSize},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle},
     platform::windows::WindowAttributesExtWindows,
@@ -105,6 +105,7 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if let (Some(host), Some(client)) = (&mut self.typing, &mut self.client) {
+            host.stream(el, client);
             match host.drive(&mut self.workbench, &mut self.text, client) {
                 Ok(true) => self.shutdown(el),
                 Ok(false) => {}
@@ -142,8 +143,22 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
                 host.closing = true;
                 return;
             }
-            if host.intercept(&event, &mut self.controls, &mut self.workbench) {
-                if !host.waiting() && !host.measuring() {
+            if matches!(
+                event,
+                WindowEvent::Focused(false) | WindowEvent::CloseRequested
+            ) {
+                client.sync_ime(false, None);
+            }
+            if matches!(event, WindowEvent::Ime(winit::event::Ime::Enabled)) {
+                client.ime_area = None;
+            }
+            if host.intercept(
+                &event,
+                &mut self.controls,
+                &mut self.workbench,
+                &mut self.text,
+            ) {
+                if (!host.waiting() || matches!(event, WindowEvent::Ime(_))) && !host.measuring() {
                     client.window.request_redraw();
                 }
                 return;
@@ -215,9 +230,29 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
 struct Client {
     surface: Surface<OwnedDisplayHandle, Rc<Window>>,
     window: Rc<Window>,
+    ime_allowed: bool,
+    ime_area: Option<rustide_editor::workbench::Rect>,
 }
 
 impl Client {
+    fn sync_ime(&mut self, allowed: bool, area: Option<rustide_editor::workbench::Rect>) {
+        if self.ime_allowed != allowed {
+            self.window.set_ime_allowed(allowed);
+            self.ime_allowed = allowed;
+            self.ime_area = None;
+        }
+        if allowed
+            && area != self.ime_area
+            && let Some(r) = area
+        {
+            self.window.set_ime_cursor_area(
+                PhysicalPosition::new(r.x as i32, r.y as i32),
+                PhysicalSize::new(r.width, r.height),
+            );
+            self.ime_area = Some(r);
+        }
+    }
+
     fn open(
         event_loop: &ActiveEventLoop,
         ui: &mut Workbench<'_>,
@@ -246,7 +281,12 @@ impl Client {
             .map_err(|_| "display context creation failed")?;
         let surface =
             Surface::new(&context, Rc::clone(&window)).map_err(|_| "surface creation failed")?;
-        let mut client = Self { surface, window };
+        let mut client = Self {
+            surface,
+            window,
+            ime_allowed: false,
+            ime_area: None,
+        };
         ui.set_active(client.window.has_focus());
         if !client.paint(ui, text)? {
             return Err("initial window had no stable drawable area");
@@ -259,6 +299,8 @@ impl Client {
     fn paint(&mut self, ui: &mut Workbench<'_>, text: &mut Text) -> Result<bool, &'static str> {
         // Resize events can lag the actual client area, including on restore.
         let Some(size) = fit(ui, self.window.inner_size(), self.window.scale_factor())? else {
+            ui.cancel_composition();
+            self.sync_ime(false, None);
             return Ok(false);
         };
         self.surface
@@ -275,6 +317,13 @@ impl Client {
         })?;
         if !stable {
             self.window.request_redraw();
+        } else {
+            let allowed =
+                ui.accepts_composition() && self.window.has_focus() && text.candidate.is_some();
+            if !allowed {
+                ui.cancel_composition();
+            }
+            self.sync_ime(allowed, text.candidate);
         }
         Ok(stable)
     }

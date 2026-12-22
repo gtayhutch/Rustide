@@ -25,7 +25,7 @@ pub use source::caret::{
     CaretCommand, CaretStop, MAX_LINE_BYTES, PointAction, SourceMetrics, SourceRow,
 };
 #[cfg(feature = "local-files")]
-pub use source::typing::{Typing, TypingInput, TypingQueue, TypingRequest, TypingStatus};
+pub use source::typing::{Preedit, Typing, TypingInput, TypingQueue, TypingRequest, TypingStatus};
 #[cfg(feature = "local-files")]
 pub(crate) use source::{CopyDestination, CopyPlan, FileViewInput};
 pub use source::{SourceInput, SourceNotice, SourcePage, SourcePosition};
@@ -350,6 +350,8 @@ impl<'a> Workbench<'a> {
         self.cancel_drag();
         self.active = active;
         if !active {
+            #[cfg(feature = "local-files")]
+            self.cancel_composition();
             self.cancel_resolution();
             self.palette = None;
             self.cancel_copy();

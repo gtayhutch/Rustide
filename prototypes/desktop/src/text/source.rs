@@ -316,6 +316,7 @@ impl Text {
     }
 
     pub fn draw_source(&mut self, ui: &Workbench<'_>, pixels: &mut [u32]) {
+        self.candidate = None;
         let Some((current, caret)) = ui.source_caret() else {
             return;
         };
@@ -398,9 +399,89 @@ impl Text {
             self.draw_buffer(&shaped.buffer, clip, scroll, Color(ink), stride, pixels);
             if n == current && matches!(frame.focus(), Some(Target::SourceLine(_))) {
                 let x = shaped.x(caret).round() as i32;
-                fill(pixels, x, x + width, 0xff09675f);
+                let mut area = Rect {
+                    x: clip.x + (x - scroll).clamp(0, (clip.width as i32 - width).max(0)) as u32,
+                    y: clip.y,
+                    width: width as u32,
+                    height: clip.height,
+                };
+                if let Some(mark) = ui.composition().filter(|m| !m.text().is_empty()) {
+                    area.x = self.draw_mark(mark, clip, area, view, pixels);
+                } else {
+                    fill(pixels, x, x + width, 0xff09675f);
+                }
+                self.candidate = Some(area);
             }
         }
         self.source = cache;
+    }
+
+    // Use a temporary shaped overlay. Never insert into the document row
+    // cache or let marked text become a hit target. All coordinates here
+    // and at the Windows candidate window boundary are physical pixels.
+    fn draw_mark(
+        &mut self,
+        mark: &rustide_editor::workbench::Preedit,
+        clip: Rect,
+        caret: Rect,
+        view: Viewport,
+        pixels: &mut [u32],
+    ) -> u32 {
+        let scale = view.scale() as f32;
+        let shaped = Shaped::new(&mut self.fonts, mark.text(), scale, None);
+        let advance = shaped
+            .clusters
+            .iter()
+            .map(|c| c.right.ceil() as u32)
+            .max()
+            .unwrap_or(0);
+        let width = (advance + caret.width).min(clip.width);
+        if width < caret.width || clip.height == 0 {
+            return caret.x;
+        }
+        let area = Rect {
+            x: caret.x.min(clip.x + clip.width - width),
+            width,
+            ..clip
+        };
+        let (a, b) = mark
+            .cursor()
+            .unwrap_or((mark.text().len(), mark.text().len()));
+        let edge = |byte| {
+            shaped
+                .x(CaretStop {
+                    byte,
+                    trailing: byte > 0,
+                })
+                .round() as u32
+        };
+        let cursor = edge(a);
+        let offset = cursor.saturating_sub(width - caret.width);
+        let start = cursor - offset;
+        let end = edge(b).saturating_sub(offset).min(width);
+        let stride = view.physical_size().0 as usize;
+        let line = (scale.round() as u32).max(1);
+        for dy in 0..area.height {
+            let i = (area.y + dy) as usize * stride + area.x as usize;
+            let row = &mut pixels[i..i + width as usize];
+            if dy >= area.height.saturating_sub(line) {
+                row.fill(0xff087765);
+            } else {
+                row.fill(0xfff6f1da);
+                row[start.min(end) as usize..start.max(end) as usize].fill(0xffb8e3da);
+                if mark.cursor().is_some() && a == b {
+                    row[start as usize..(start + caret.width) as usize].fill(0xff09675f);
+                }
+            }
+        }
+        self.draw_buffer(
+            &shaped.buffer,
+            area,
+            offset as i32,
+            Color(0xff182e33),
+            stride,
+            pixels,
+        );
+        area.x + start
     }
 }

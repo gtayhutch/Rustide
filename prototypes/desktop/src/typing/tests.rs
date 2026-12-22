@@ -189,6 +189,136 @@ fn edits_use_cluster_edges_newlines_and_directional_selection() {
 }
 
 #[test]
+fn japanese_preedit_tracks_the_caret_and_only_commit_reaches_the_worker() {
+    use crate::preview;
+    use winit::dpi::PhysicalSize;
+    let files = worker::PracticeFiles::create(Profile::Compose).unwrap();
+    let project = files.0.join("project");
+    let mut worker = RecoveryWorker::start(&project, files.0.join("home")).unwrap();
+    let (id, input) = worker
+        .submit(|s| {
+            let id = s.open_tab("practice.txt").unwrap();
+            (id, s.typing_input().unwrap())
+        })
+        .unwrap()
+        .recv()
+        .unwrap();
+    let mut ui = Workbench::from_source(input.prepare().unwrap(), 680, 360).unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut host = Host::new(
+        Profile::Compose,
+        tx,
+        Some(simulation::Stream::new().unwrap()),
+    );
+    host.busy = false;
+    let mut text = Text::load().unwrap();
+    let mut controls = controls::Controls::default();
+    let mut ime = |event, host: &mut Host, ui: &mut Workbench<'_>, text: &mut Text| {
+        assert!(host.intercept(&WindowEvent::Ime(event), &mut controls, ui, text));
+    };
+    let paint = |ui: &mut Workbench<'_>, text: &mut Text| {
+        let view = ui.frame().viewport();
+        let (w, h) = view.physical_size();
+        let mut pixels = vec![0; (w * h) as usize];
+        assert!(
+            preview::paint(ui, text, pixels.as_mut_slice(), |_| {
+                Ok((PhysicalSize::new(w, h), view.scale()))
+            })
+            .unwrap()
+        );
+        pixels
+    };
+    for scale in [1., 1.25, 1.5, 2., 3.] {
+        let w = (680. * scale) as u32;
+        ui.resize_scaled(w, (360. * scale) as u32, scale).unwrap();
+        let clean = paint(&mut ui, &mut text);
+        let at = text.candidate.unwrap();
+        ime(Ime::Enabled, &mut host, &mut ui, &mut text);
+        ime(
+            Ime::Preedit("にほ".into(), Some((6, 6))),
+            &mut host,
+            &mut ui,
+            &mut text,
+        );
+        let pixels = paint(&mut ui, &mut text);
+        let after = text.candidate.unwrap();
+        assert!(after.x > at.x && after.y == at.y);
+        let line = ((at.y + at.height - 1) * w + at.x) as usize;
+        assert_eq!(pixels[line], 0x087765);
+        let stream = host.stream.as_mut().unwrap();
+        for _ in 0..2 {
+            stream.tick(stream.next().unwrap()).unwrap();
+        }
+        ime(
+            Ime::Preedit("日本".into(), Some((0, 6))),
+            &mut host,
+            &mut ui,
+            &mut text,
+        );
+        assert_ne!(paint(&mut ui, &mut text), pixels);
+        assert_eq!(text.candidate, Some(at));
+        ime(
+            Ime::Preedit("語".repeat(85), Some((255, 255))),
+            &mut host,
+            &mut ui,
+            &mut text,
+        );
+        paint(&mut ui, &mut text);
+        let long = text.candidate.unwrap();
+        assert!(long.x + long.width <= w);
+        ime(Ime::Disabled, &mut host, &mut ui, &mut text);
+        ime(Ime::Commit("late".into()), &mut host, &mut ui, &mut text);
+        assert_eq!(paint(&mut ui, &mut text), clean);
+        assert!(rx.try_recv().is_err());
+    }
+    assert_eq!(ui.source_row(0).unwrap().text, Some(""));
+    // Backspacing the final marked character can end a Windows
+    // composition with an empty result before the disable notification.
+    for event in [
+        Ime::Enabled,
+        Ime::Preedit("に".into(), Some((3, 3))),
+        Ime::Preedit(String::new(), None),
+        Ime::Commit(String::new()),
+        Ime::Disabled,
+    ] {
+        ime(event, &mut host, &mut ui, &mut text);
+    }
+    assert!(host.blocked.is_none() && host.deferred.is_none());
+    assert!(ui.composition().is_none() && rx.try_recv().is_err());
+    for event in [
+        Ime::Enabled,
+        Ime::Preedit("にほん".into(), None),
+        Ime::Preedit(String::new(), None),
+        Ime::Commit("日本".into()),
+        Ime::Commit("duplicate".into()),
+        Ime::Disabled,
+    ] {
+        ime(event, &mut host, &mut ui, &mut text);
+    }
+    let request = rx.try_recv().unwrap();
+    assert!(rx.try_recv().is_err());
+    let page = worker::resolve(&worker, &request, false).ok().unwrap();
+    host.receive(Reply::Page(Box::new(page)), &mut ui).unwrap();
+    assert_eq!(ui.source_row(0).unwrap().text, Some("日本"));
+    assert_eq!(ui.source_position().unwrap().cursor, 6);
+    ime(Ime::Enabled, &mut host, &mut ui, &mut text);
+    ime(Ime::Commit("語".repeat(86)), &mut host, &mut ui, &mut text);
+    assert!(matches!(host.blocked, Some(TypingStatus::Limit)));
+    assert!(ui.composition().is_none() && rx.try_recv().is_err());
+    worker
+        .submit(move |s| {
+            let doc = s.file(id).unwrap().document();
+            assert_eq!((doc.revision(), doc.undo_depth()), (1, 1));
+            s.close(s.request_close(id).unwrap(), CloseChoice::Discard)
+                .unwrap();
+        })
+        .unwrap()
+        .recv()
+        .unwrap();
+    worker.shutdown().unwrap();
+}
+
+#[test]
 fn history_shortcuts_preserve_altgr_and_ignore_synthetic_and_repeated_keys() {
     let ctrl = ModifiersState::CONTROL;
     let shifted = ctrl | ModifiersState::SHIFT;

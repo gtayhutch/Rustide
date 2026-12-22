@@ -1,4 +1,5 @@
 //! Ordered practice input. Only an acknowledged page can replace the frame.
+mod simulation;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -12,7 +13,7 @@ use std::{
     time::Instant,
 };
 use winit::{
-    event::{ElementState, WindowEvent},
+    event::{ElementState, Ime, WindowEvent},
     event_loop::EventLoopProxy,
     keyboard::{Key, ModifiersState, NamedKey},
 };
@@ -26,6 +27,7 @@ pub(super) enum Reply {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Profile {
     Practice,
+    Compose,
     Burst,
     Small,
     Lines,
@@ -35,6 +37,7 @@ pub(super) enum Profile {
 pub(super) fn profile(option: Option<&str>) -> Option<Profile> {
     Some(match option? {
         "--type" => Profile::Practice,
+        "--compose" => Profile::Compose,
         "--typing-stress" => Profile::Burst,
         "--latency-small" => Profile::Small,
         "--latency-lines" => Profile::Lines,
@@ -108,12 +111,14 @@ fn key(
 }
 
 pub(super) struct Host {
+    stream: Option<simulation::Stream>,
     started: Instant,
     tx: SyncSender<TypingRequest>,
     queue: TypingQueue,
     busy: bool,
     blocked: Option<TypingStatus>,
-    overflow: bool,
+    // Show admission errors after previously accepted keys have drained.
+    deferred: Option<TypingStatus>,
     profile: Profile,
     sample: Option<Instant>,
     count: usize,
@@ -125,30 +130,104 @@ impl Host {
         profile: Profile,
         proxy: EventLoopProxy<Reply>,
     ) -> Result<(Self, worker::Job), &'static str> {
+        let stream = (profile == Profile::Compose)
+            .then(simulation::Stream::new)
+            .transpose()?;
         let (tx, job) = worker::start(profile, proxy)?;
-        Ok((
-            Self {
-                started: Instant::now(),
-                tx,
-                queue: TypingQueue::default(),
-                busy: true,
-                blocked: None,
-                overflow: false,
-                profile,
-                sample: None,
-                count: 0,
-                closing: false,
-            },
-            job,
-        ))
+        Ok((Self::new(profile, tx, stream), job))
+    }
+
+    fn new(
+        profile: Profile,
+        tx: SyncSender<TypingRequest>,
+        stream: Option<simulation::Stream>,
+    ) -> Self {
+        Self {
+            stream,
+            started: Instant::now(),
+            tx,
+            queue: TypingQueue::default(),
+            busy: true,
+            blocked: None,
+            deferred: None,
+            profile,
+            sample: None,
+            count: 0,
+            closing: false,
+        }
     }
 
     pub fn measuring(&self) -> bool {
-        self.profile != Profile::Practice
+        !matches!(self.profile, Profile::Practice | Profile::Compose)
+    }
+
+    pub fn stream(&mut self, el: &winit::event_loop::ActiveEventLoop, client: &Client) {
+        use winit::event_loop::ControlFlow;
+        let Some(stream) = self.stream.as_mut() else {
+            return;
+        };
+        if let Some(title) = stream.tick(Instant::now()) {
+            client.window.set_title(&title);
+        }
+        if let Some(next) = stream.next() {
+            el.set_control_flow(ControlFlow::WaitUntil(next));
+        } else {
+            self.stream = None;
+            el.set_control_flow(ControlFlow::Wait);
+        }
     }
 
     pub fn waiting(&self) -> bool {
         self.busy || self.queue.front().is_some()
+    }
+
+    fn ime(&mut self, event: &Ime, ui: &mut Workbench<'_>, text: &mut Text) {
+        if self.measuring()
+            || self.closing
+            || self.blocked.is_some()
+            || self.deferred.is_some()
+            || !ui.accepts_composition()
+        {
+            ui.cancel_composition();
+            return;
+        }
+        let result = match event {
+            Ime::Enabled => {
+                self.queue.end_run();
+                // Do not attach an IME selection to a yet unseen worker reply.
+                if self.waiting() {
+                    self.deferred = Some(TypingStatus::Refused);
+                    return;
+                }
+                ui.begin_composition()
+            }
+            // On Windows, ending composition can produce an empty result
+            // after Backspace or Escape. It cancels the mark without an edit.
+            Ime::Commit(value) if value.is_empty() => {
+                ui.cancel_composition();
+                return;
+            }
+            Ime::Disabled => {
+                ui.cancel_composition();
+                return;
+            }
+            _ if ui.composition().is_none() => return,
+            Ime::Preedit(value, cursor) => ui.update_composition(value, *cursor),
+            Ime::Commit(value) => ui.commit_composition(value, text).and_then(|request| {
+                self.tx.try_send(request).map_err(|_| Error::Stale)?;
+                self.busy = true;
+                ui.typing_status(TypingStatus::Pending);
+                Ok(())
+            }),
+        };
+        if let Err(error) = result {
+            ui.cancel_composition();
+            self.blocked = Some(if error == Error::SourceLimit {
+                TypingStatus::Limit
+            } else {
+                TypingStatus::Refused
+            });
+        }
     }
 
     // Consume editor shortcuts here so they can never reach an approval,
@@ -158,9 +237,16 @@ impl Host {
         event: &WindowEvent,
         controls: &mut controls::Controls,
         ui: &mut Workbench<'_>,
+        text: &mut Text,
     ) -> bool {
         match event {
+            WindowEvent::Ime(event) => {
+                controls.cancel_gesture();
+                self.ime(event, ui, text);
+                true
+            }
             WindowEvent::Focused(false) => {
+                ui.cancel_composition();
                 self.queue.end_run();
                 false
             }
@@ -171,6 +257,7 @@ impl Host {
             } => {
                 if self.measuring()
                     || self.closing
+                    || ui.composition().is_some()
                     || event.state != ElementState::Pressed
                     || *is_synthetic
                     || !ui.is_typing_view()
@@ -179,7 +266,7 @@ impl Host {
                     return true;
                 }
                 controls.cancel_gesture();
-                if self.overflow && self.blocked.is_none() {
+                if self.deferred.is_some() && self.blocked.is_none() {
                     return true;
                 }
                 if self.blocked.is_some() {
@@ -190,7 +277,7 @@ impl Host {
                         self.queue = TypingQueue::default();
                         self.queue.end_run();
                         self.blocked = None;
-                        self.overflow = false;
+                        self.deferred = None;
                         ui.typing_status(TypingStatus::Ready);
                     }
                     return true;
@@ -204,16 +291,19 @@ impl Host {
                 ) {
                     Ok(Some(input)) => {
                         if self.queue.push(input, self.started.elapsed()).is_err() {
-                            self.overflow = true;
+                            self.deferred = Some(TypingStatus::Full);
                         }
                     }
-                    Err(_) => self.blocked = Some(TypingStatus::Limit),
+                    Err(_) => self.deferred = Some(TypingStatus::Limit),
                     _ => {}
                 }
                 true
             }
             WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => {
-                self.waiting() || self.measuring() || self.blocked.is_some()
+                self.waiting()
+                    || self.measuring()
+                    || self.blocked.is_some()
+                    || ui.composition().is_some()
             }
             _ => false,
         }
@@ -243,9 +333,8 @@ impl Host {
         if self.busy {
             return Ok(false);
         }
-        if self.overflow && self.queue.front().is_none() {
-            self.blocked = Some(TypingStatus::Full);
-            self.overflow = false;
+        if self.blocked.is_none() && self.queue.front().is_none() {
+            self.blocked = self.deferred.take();
         }
         if let Some(status) = self.blocked {
             if self.measuring() {
@@ -327,8 +416,8 @@ impl Host {
         match result {
             Ok(()) => {
                 self.queue.pop();
-                if self.overflow {
-                    ui.typing_status(TypingStatus::Full);
+                if let Some(status) = self.deferred {
+                    ui.typing_status(status);
                     client.window.request_redraw();
                 } else if self.busy {
                     ui.typing_status(TypingStatus::Pending);

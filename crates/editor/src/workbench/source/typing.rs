@@ -94,6 +94,7 @@ pub enum TypingStatus {
 
 pub(super) struct Binding {
     pub(super) navigated: bool,
+    pub(super) composition: Option<Preedit>,
     id: DocumentId,
     revision: u64,
     generation: Arc<()>,
@@ -124,6 +125,7 @@ impl TypingInput {
         let (snapshot, _) = self.page.file.as_ref().ok_or(Error::InvalidTabs)?;
         let binding = Binding {
             navigated: false,
+            composition: None,
             id: snapshot.id(),
             revision: snapshot.revision(),
             generation: self.generation,
@@ -157,7 +159,107 @@ pub struct TypingRequest {
     pub(crate) top: usize,
 }
 
+/// Marked text belongs only to the currently displayed typing binding.
+/// Replacing the page or tab strip retires that binding and its mark.
+#[derive(Default)]
+pub struct Preedit {
+    text: String,
+    cursor: Option<(usize, usize)>,
+}
+
+impl Preedit {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn cursor(&self) -> Option<(usize, usize)> {
+        self.cursor
+    }
+}
+
 impl Workbench<'_> {
+    pub fn accepts_composition(&self) -> bool {
+        self.active
+            && !self.suspended
+            && matches!(self.frame.focus, Some(Target::SourceLine(_)))
+            && self
+                .caret_pane()
+                .and_then(|pane| pane.typing.as_ref())
+                .is_some_and(|binding| !binding.blocked())
+    }
+
+    pub fn composition(&self) -> Option<&Preedit> {
+        self.caret_pane()?.typing.as_ref()?.composition.as_ref()
+    }
+
+    fn mark(&mut self) -> Result<&mut Option<Preedit>, Error> {
+        let binding = self
+            .source
+            .as_mut()
+            .and_then(|pane| pane.typing.as_mut())
+            .ok_or(Error::Hidden)?;
+        Ok(&mut binding.composition)
+    }
+
+    pub fn begin_composition(&mut self) -> Result<(), Error> {
+        if !self.accepts_composition() {
+            return Err(Error::Inactive);
+        }
+        *self.mark()? = Some(Preedit::default());
+        Ok(())
+    }
+
+    pub fn cancel_composition(&mut self) {
+        if let Ok(mark) = self.mark() {
+            *mark = None;
+        }
+    }
+
+    /// An empty preedit immediately before a commit erases only the ink.
+    pub fn update_composition(
+        &mut self,
+        value: &str,
+        cursor: Option<(usize, usize)>,
+    ) -> Result<(), Error> {
+        let mark = self.mark()?;
+        if mark.take().is_none() {
+            return Err(Error::Stale);
+        }
+        if value.len() > BATCH {
+            return Err(Error::SourceLimit);
+        }
+        if value.chars().any(char::is_control)
+            || cursor.is_some_and(|(a, b)| !value.is_char_boundary(a) || !value.is_char_boundary(b))
+        {
+            return Err(Error::InvalidSelection);
+        }
+        *mark = Some(Preedit {
+            text: value.to_owned(),
+            cursor,
+        });
+        Ok(())
+    }
+
+    /// Consume once, including on failure. Bind the final replacement now,
+    /// before it can wait for the worker. It must never join a typing run.
+    pub fn commit_composition(
+        &mut self,
+        value: &str,
+        metrics: &mut impl SourceMetrics,
+    ) -> Result<TypingRequest, Error> {
+        if self.mark()?.take().is_none() {
+            return Err(Error::Stale);
+        }
+        if value.len() > BATCH {
+            return Err(Error::SourceLimit);
+        }
+        validate(value)?;
+        let mut request =
+            self.typing_request(&Typing::Insert(value.to_owned()), Duration::ZERO, metrics)?;
+        request.keys.run = None;
+        Ok(request)
+    }
+
     pub fn is_typing_view(&self) -> bool {
         self.caret_pane().is_some_and(|p| p.typing.is_some())
     }

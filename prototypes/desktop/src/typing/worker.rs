@@ -36,7 +36,7 @@ impl PracticeFiles {
         fs::create_dir(files.0.join("home"))?;
         let mut file = File::create_new(project.join(NAME))?;
         let sample = match profile {
-            Profile::Practice => concat!(
+            Profile::Practice | Profile::Compose => concat!(
                 "\r\nType on the first line or select text to replace it.\r\n\r\n",
                 "Try: café   日本語   مرحبا   👨‍👩‍👧‍👦\r\n",
                 "\tIndent this line with Tab or Shift+Tab.\r\n"

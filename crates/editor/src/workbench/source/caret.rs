@@ -249,6 +249,7 @@ impl SourcePane {
         }
         #[cfg(feature = "local-files")]
         if let Some(binding) = &mut self.typing {
+            binding.composition = None;
             binding.navigated = true;
         }
         self.position.anchor = anchor;

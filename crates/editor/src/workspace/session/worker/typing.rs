@@ -206,6 +206,75 @@ fn six_thousand_keys_stay_ordered_through_a_blocked_checkpoint_and_full_queue() 
 }
 
 #[test]
+fn composition_is_transient_single_use_and_separate_from_typing() {
+    let (root, project, home) = workspace_fixture("composition");
+    fs::write(project.join("a"), "").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    let mut ui = view(&s);
+    send(&mut s, &mut ui, Typing::Insert("a".into()));
+    ui.begin_composition().unwrap();
+    ui.update_composition("にほん", Some((9, 9))).unwrap();
+    ui.update_composition("日本", Some((0, 6))).unwrap();
+    assert_eq!(ui.composition().unwrap().text(), "日本");
+    assert_eq!(s.file(id).unwrap().document().revision(), 1);
+    assert_eq!(ui.source_row(0).unwrap().text, Some("a"));
+    ui.update_composition("", None).unwrap();
+    let commit = ui.commit_composition("日本", &mut Ascii).unwrap();
+    assert!(ui.commit_composition("日本", &mut Ascii).is_err());
+    ui.set_source(s.apply_typing(commit.clone()).unwrap().prepare().unwrap());
+    assert!(matches!(s.apply_typing(commit), Err(FileError::StaleView)));
+    send(&mut s, &mut ui, Typing::Insert("b".into()));
+    for text in ["a日本", "a", ""] {
+        send(&mut s, &mut ui, Typing::Undo);
+        assert_eq!(s.file(id).unwrap().document().text(), text);
+    }
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cancelled_invalid_and_retargeted_compositions_cannot_write() {
+    let (root, project, home) = workspace_fixture("composition-cancel");
+    fs::write(project.join("a"), "").unwrap();
+    fs::write(project.join("b"), "").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let a = s.open_tab("a").unwrap();
+    let mut ui = view(&s);
+    let begin = |ui: &mut Workbench<'_>| {
+        ui.begin_composition().unwrap();
+        ui.update_composition("に", Some((3, 3))).unwrap();
+    };
+    begin(&mut ui);
+    ui.set_active(false);
+    ui.set_active(true);
+    assert!(ui.commit_composition("日", &mut Ascii).is_err());
+    begin(&mut ui);
+    assert!(ui.update_composition("語", Some((1, 2))).is_err());
+    assert!(ui.composition().is_none());
+    begin(&mut ui);
+    let huge = "x".repeat(Typing::MAX_INSERT_BYTES + 1);
+    assert!(ui.commit_composition(&huge, &mut Ascii).is_err());
+    assert!(ui.composition().is_none());
+    begin(&mut ui);
+    ui.cancel_composition();
+    assert!(ui.commit_composition("日", &mut Ascii).is_err());
+    begin(&mut ui);
+    let stale = ui.commit_composition("日", &mut Ascii).unwrap();
+    begin(&mut ui);
+    let b = s.open_tab("b").unwrap();
+    ui.set_source(s.typing_input().unwrap().prepare().unwrap());
+    assert!(ui.commit_composition("日", &mut Ascii).is_err());
+    assert!(s.apply_typing(stale).is_err());
+    for id in [a, b] {
+        assert_eq!(s.file(id).unwrap().document().revision(), 0);
+        assert!(!s.tab(id).unwrap().is_dirty());
+    }
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn five_thousand_separate_keys_undo_by_line_and_redo_exactly() {
     let (root, project, home) = workspace_fixture("typing-history");
     let original = "\r\nend";

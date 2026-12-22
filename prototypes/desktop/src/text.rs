@@ -17,6 +17,7 @@ const MAX_GLYPHS: usize = 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct Text {
+    pub candidate: Option<Rect>,
     source: source::Cache,
     fonts: FontSystem,
     glyphs: SwashCache,
@@ -61,6 +62,7 @@ impl Text {
         db.set_sans_serif_family("Segoe UI");
         db.set_monospace_family("Consolas");
         Ok(Self {
+            candidate: None,
             source: source::Cache::default(),
             fonts: FontSystem::new_with_locale_and_db("en-US".into(), db),
             glyphs: SwashCache::new(),
