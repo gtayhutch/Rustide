@@ -24,6 +24,14 @@
     ]
   },
   "default_features_on_direct_dependencies": false,
+  "measurement": {
+    "scope": "Opt-in Windows release tests of the same synthetic workbench. No change to the Cargo graph. Only a sample label and sequence number cross stdout. The observer replies over stdin.",
+    "observer": "tools/Measure-Desktop.ps1 runs separately. PowerShell 7.4 or newer reads HandleCount and PrivateMemorySize64. Isolated CPython 3.12 x64 uses the query-only process handle and GetGuiResources for GDI and USER counts.",
+    "tool": "pywin32 312, https://pypi.org/project/pywin32/312/ (external diagnostics only). Package metadata lists PSF. See win32/License.txt for the component terms. No redistribution.",
+    "wheel": "pywin32-312-cp312-cp312-win_amd64.whl",
+    "sha256": "b457f6d628a47e8a7346ce22acb7e1a46a4a78b52e1d17e1af56871bd19a93bc",
+    "review": "Read b312 win32/src/win32apimodule.cpp PyOpenProcess and win32/src/win32process.i PyGetGuiResources. Compared the wheel digest with PyPI and the three pinned binaries with RECORD. No installer, post-install script or additional package. Limit to local profiling. Recheck source, hashes and scope on change."
+  },
   "checks": [
     "Inspected locked offline metadata and package and feature trees. The Windows build selects 59 registry packages, six dependency scripts and three derive macros. The earlier 61-package font inventory also contained accesskit and uuid, outside this scope. Optional serde and serde_core are inactive.",
     "Verified all 59 registry archives against Cargo.lock and compared their unpacked source files with the archives.",

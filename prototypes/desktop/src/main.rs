@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![windows_subsystem = "windows"]
 
+mod measure;
 mod preview;
 mod text;
 
@@ -30,6 +31,12 @@ fn main() -> Result<(), &'static str> {
         failure: None,
     };
     let event_loop = EventLoop::new().map_err(|_| "could not initialize the event loop")?;
+    if let Some(mode) = std::env::args_os()
+        .nth(1)
+        .and_then(|arg| measure::mode(arg.to_str()?))
+    {
+        return measure::run(event_loop, app, mode);
+    }
     event_loop
         .run_app(&mut app)
         .map_err(|_| "window event loop failed")?;
@@ -55,7 +62,7 @@ impl ApplicationHandler for App<'_> {
         if self.client.is_some() || event_loop.exiting() {
             return;
         }
-        match Client::open(event_loop, &mut self.workbench, &mut self.text) {
+        match Client::open(event_loop, &mut self.workbench, &mut self.text, true) {
             Ok(client) => self.client = Some(client),
             Err(error) => {
                 self.failure = Some(error);
@@ -124,9 +131,11 @@ impl Client {
         event_loop: &ActiveEventLoop,
         ui: &mut Workbench<'_>,
         text: &mut Text,
+        activate: bool,
     ) -> Result<Self, &'static str> {
         let attributes = Window::default_attributes()
             .with_title("Rustide")
+            .with_active(activate)
             .with_visible(false)
             .with_drag_and_drop(false)
             .with_inner_size(LogicalSize::new(INITIAL.width, INITIAL.height))
