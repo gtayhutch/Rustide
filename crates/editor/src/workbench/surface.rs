@@ -35,8 +35,9 @@ impl PaintAttempt {
     }
 }
 
-/// Report only the completed client repaint including all labels. A queued
-/// redraw, offscreen print or retained buffer is not a completion.
+/// FullClient means the host submitted the entire frame at unchanged client
+/// dimensions. A queued redraw or offscreen render cannot confirm submission.
+/// The backend may not be able to verify that the pixels became visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaintResult {
     FullClient { width: u32, height: u32 },
@@ -130,8 +131,8 @@ impl Workbench<'_> {
         })
     }
 
-    /// Requires a trusted host that can observe a completed transfer and
-    /// prevent older work from overwriting it. Never infer this from a timer.
+    /// The host must check the submission result and prevent older work
+    /// from overwriting the frame. Never infer success from a timer.
     pub fn finish_paint(
         &mut self,
         attempt: PaintAttempt,

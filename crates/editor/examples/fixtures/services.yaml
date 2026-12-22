@@ -1,0 +1,27 @@
+services:
+  api-gateway:
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      migrations:
+        condition: service_completed_successfully
+      telemetry:
+        condition: service_started
+  postgres:
+    healthcheck:
+      test: [CMD, pg_isready]
+  redis:
+    image: redis
+  migrations:
+    depends_on:
+      - postgres
+  telemetry:
+    image: collector
+  worker:
+    depends_on:
+      - redis
+  web:
+    depends_on:
+      - api-gateway

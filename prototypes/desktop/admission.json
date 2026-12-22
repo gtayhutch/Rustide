@@ -1,5 +1,5 @@
 {
-  "scope": "Local empty-window prototype only. No deployment or distribution.",
+  "scope": "Local Windows prototype displaying synthetic workbench geometry, tabs and panes. No deployment or distribution.",
   "reviewed": "2026-12-22",
   "target": "x86_64-pc-windows-msvc",
   "rust": "1.97.1",
@@ -21,6 +21,7 @@
   },
   "default_features_on_direct_dependencies": false,
   "checks": [
+    "Rechecked the workbench scope against the empty window. Lockfile, feature trees, build scripts and in-memory editor profile are unchanged. Both previews embed the same synthetic services.yaml fixture.",
     "Inspected locked offline Cargo metadata and normal, build and feature trees. No active procedural macros. smol_str forwards std to optional serde only if enabled. Neither serde nor serde_core is in this build.",
     "Checked all 17 registry archives against Cargo.lock and compared unpacked files with the archives.",
     "cargo audit --no-fetch found no advisories for the lockfile using the cached database at c5d0516f4."

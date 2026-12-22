@@ -8,35 +8,7 @@ use rustide_editor::Document;
 use rustide_editor::compose::Input as Source;
 use rustide_editor::workbench::{Font, Frame, Input, Key, Pane, Rect, TabStrip, Target, Workbench};
 
-const COMPOSE: &str = "\
-services:
-  api-gateway:
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_started
-      migrations:
-        condition: service_completed_successfully
-      telemetry:
-        condition: service_started
-  postgres:
-    healthcheck:
-      test: [CMD, pg_isready]
-  redis:
-    image: redis
-  migrations:
-    depends_on:
-      - postgres
-  telemetry:
-    image: collector
-  worker:
-    depends_on:
-      - redis
-  web:
-    depends_on:
-      - api-gateway
-";
+const COMPOSE: &str = include_str!("fixtures/services.yaml");
 
 const LONG: &str = "\
 services:
