@@ -1,0 +1,406 @@
+//! Use one layout for drawing, grapheme edges, pointer hits and selection ink.
+#[cfg(test)]
+mod tests;
+use super::*;
+use cosmic_text::Motion;
+use rustide_editor::workbench::{CaretStop, SourceMetrics, SourceRow, Target, Workbench};
+use std::{collections::VecDeque, ops::Range};
+
+struct Cluster {
+    bytes: Range<usize>,
+    left: f32,
+    right: f32,
+    rtl: bool,
+}
+
+impl Cluster {
+    fn edge(&self, trailing: bool) -> f32 {
+        if self.rtl == trailing {
+            self.left
+        } else {
+            self.right
+        }
+    }
+}
+
+struct Shaped {
+    buffer: Buffer,
+    clusters: Vec<Cluster>,
+    summary: bool,
+}
+
+impl Shaped {
+    fn new(fonts: &mut FontSystem, text: &str, scale: f32, summary: Option<usize>) -> Self {
+        let mut buffer = Buffer::new_empty(Metrics::new(18.18 * scale, 26.0 * scale));
+        buffer.set_tab_width(4);
+        buffer.set_wrap(Wrap::None);
+        buffer.set_text(
+            text,
+            &Attrs::new().family(Family::Name("Consolas")),
+            Shaping::Advanced,
+            Some(Align::Left),
+        );
+        buffer.shape_until_scroll(fonts, false);
+
+        // The existing shaper exposes Unicode grapheme boundaries via Motion::Next.
+        // A row excludes its terminator. Never infer stops from scalar or glyph count.
+        let mut offsets = vec![0];
+        if text.is_ascii() {
+            offsets.extend(1..=text.len());
+        } else {
+            let mut cursor = Cursor::new(0, 0);
+            while cursor.index < text.len() {
+                let Some((next, _)) = buffer.cursor_motion(fonts, cursor, None, Motion::Next)
+                else {
+                    break;
+                };
+                if next.index <= cursor.index || next.line != 0 {
+                    break;
+                }
+                offsets.push(next.index);
+                cursor = next;
+            }
+        }
+        let mut clusters: Vec<_> = offsets
+            .windows(2)
+            .map(|pair| Cluster {
+                bytes: pair[0]..pair[1],
+                left: f32::INFINITY,
+                right: 0.,
+                rtl: false,
+            })
+            .collect();
+        if let Some(run) = buffer.layout_runs().next() {
+            if let Some(len) = summary {
+                clusters = vec![Cluster {
+                    bytes: 0..len,
+                    left: 0.,
+                    right: run.line_w,
+                    rtl: false,
+                }];
+            } else {
+                for glyph in run.glyphs {
+                    // A ligature can cover multiple graphemes. Conversely, several
+                    // fallback glyphs can belong to just one joined emoji.
+                    let from = clusters.partition_point(|c| c.bytes.end <= glyph.start);
+                    let to = clusters.partition_point(|c| c.bytes.start < glyph.end);
+                    if to <= from {
+                        continue;
+                    }
+                    let count = to - from;
+                    let advance = glyph.w / count as f32;
+                    for (i, c) in clusters[from..to].iter_mut().enumerate() {
+                        c.rtl = glyph.level.is_rtl();
+                        let part = if c.rtl { count - 1 - i } else { i };
+                        let left = glyph.x + part as f32 * advance;
+                        c.left = c.left.min(left);
+                        c.right = c.right.max(left + advance);
+                    }
+                }
+            }
+        }
+        let mut last = 0.;
+        for c in &mut clusters {
+            if !c.left.is_finite() {
+                c.left = last;
+                c.right = last;
+            }
+            last = c.edge(true);
+        }
+        Self {
+            buffer,
+            clusters,
+            summary: summary.is_some(),
+        }
+    }
+
+    fn x(&self, stop: CaretStop) -> f32 {
+        let n = self.clusters.partition_point(|c| c.bytes.end <= stop.byte);
+        if n > 0 && (stop.trailing || n == self.clusters.len()) {
+            self.clusters[n - 1].edge(true)
+        } else {
+            self.clusters.get(n).map_or(0., |c| c.edge(false))
+        }
+    }
+
+    fn under(&self, x: f32) -> Option<&Cluster> {
+        self.clusters
+            .iter()
+            .find(|c| x >= c.left && x < c.right)
+            .or_else(|| {
+                self.clusters.iter().min_by(|a, b| {
+                    let distance = |c: &Cluster| (x - c.left).abs().min((x - c.right).abs());
+                    distance(a).total_cmp(&distance(b))
+                })
+            })
+    }
+
+    fn nearest(&self, x: f32) -> CaretStop {
+        let Some(c) = self.under(x) else {
+            return CaretStop::default();
+        };
+        let trailing = (x >= (c.left + c.right) * 0.5) != c.rtl;
+        CaretStop {
+            byte: if trailing { c.bytes.end } else { c.bytes.start },
+            trailing,
+        }
+    }
+
+    fn step(
+        &mut self,
+        fonts: &mut FontSystem,
+        byte: usize,
+        forward: bool,
+        word: bool,
+    ) -> CaretStop {
+        let mut target = byte;
+        if word && !self.summary {
+            let direction = if forward {
+                Motion::NextWord
+            } else {
+                Motion::PreviousWord
+            };
+            if let Some((cursor, _)) =
+                self.buffer
+                    .cursor_motion(fonts, Cursor::new(0, byte), None, direction)
+            {
+                target = cursor.index;
+            }
+        }
+        // Snap word boundaries outward, even for a word ending in a combining mark.
+        let stop = if forward {
+            self.clusters
+                .iter()
+                .find(|c| c.bytes.end > byte && c.bytes.end >= target)
+                .map(|c| c.bytes.end)
+        } else {
+            self.clusters
+                .iter()
+                .rev()
+                .find(|c| c.bytes.start < byte && c.bytes.start <= target)
+                .map(|c| c.bytes.start)
+        };
+        CaretStop {
+            byte: stop.unwrap_or(byte),
+            trailing: forward,
+        }
+    }
+}
+
+pub(super) struct Cache {
+    scale: f32,
+    scroll: i32,
+    limit: usize,
+    lines: VecDeque<(String, Shaped)>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            scale: 1.,
+            scroll: 0,
+            limit: 2,
+            lines: VecDeque::new(),
+        }
+    }
+}
+
+impl Cache {
+    fn line(&mut self, fonts: &mut FontSystem, row: SourceRow<'_>) -> &mut Shaped {
+        let len = row.end - row.start;
+        // Keep source offsets identical when substituting directional controls.
+        // Preserve tab stops and the joiners used by emoji and complex scripts.
+        let key = match row.text {
+            Some(raw) => raw
+                .chars()
+                .map(|c| match c {
+                    '\t' => c,
+                    '\u{061c}' | '\u{0080}'..='\u{009f}' => '¿',
+                    '\u{200b}'
+                    | '\u{200e}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}' => '�',
+                    c if c.is_control() => '?',
+                    c => c,
+                })
+                .collect(),
+            None => format!("⟨ Long line · {len} bytes ⟩"),
+        };
+        let summary = row.text.is_none();
+        if let Some(i) = self
+            .lines
+            .iter()
+            .position(|(s, line)| s == &key && line.summary == summary)
+        {
+            if i > 0
+                && let Some(line) = self.lines.remove(i)
+            {
+                self.lines.push_front(line);
+            }
+        } else {
+            let shaped = Shaped::new(fonts, &key, self.scale, summary.then_some(len));
+            self.lines.truncate(self.limit - 1);
+            self.lines.push_front((key, shaped));
+        }
+        &mut self.lines[0].1
+    }
+}
+
+impl SourceMetrics for Text {
+    fn x(&mut self, row: SourceRow<'_>, stop: CaretStop) -> f32 {
+        self.source.line(&mut self.fonts, row).x(stop) / self.source.scale
+    }
+
+    fn nearest(&mut self, row: SourceRow<'_>, x: f32) -> CaretStop {
+        let x = x * self.source.scale;
+        self.source.line(&mut self.fonts, row).nearest(x)
+    }
+
+    fn step(&mut self, row: SourceRow<'_>, byte: usize, forward: bool, word: bool) -> CaretStop {
+        self.source
+            .line(&mut self.fonts, row)
+            .step(&mut self.fonts, byte, forward, word)
+    }
+
+    fn word(&mut self, row: SourceRow<'_>, x: f32) -> Range<usize> {
+        let x = x * self.source.scale;
+        let line = self.source.line(&mut self.fonts, row);
+        let Some(cluster) = line.under(x) else {
+            return 0..0;
+        };
+        let single = cluster.bytes.clone();
+        if line.summary
+            || line.buffer.lines[0].text()[single.clone()]
+                .chars()
+                .all(char::is_whitespace)
+        {
+            return single;
+        }
+        let start = line.step(&mut self.fonts, single.end, false, true).byte;
+        let end = line.step(&mut self.fonts, start, true, true).byte;
+        // PreviousWord falls back to byte zero before the first word. Only
+        // accept that edge if walking back from the word end agrees with it.
+        if start <= single.start
+            && end >= single.end
+            && line.step(&mut self.fonts, end, false, true).byte == start
+            && line.buffer.lines[0].text()[start..end]
+                .chars()
+                .any(char::is_alphanumeric)
+        {
+            start..end
+        } else {
+            single
+        }
+    }
+}
+
+impl Text {
+    pub fn source_point(&self, ui: &Workbench<'_>, x: f64, y: f64) -> Option<(usize, f32)> {
+        let view = ui.frame().viewport();
+        let (_, ly) = view.logical_point(x, y)?;
+        for n in ui.source_lines()? {
+            let b = ui.source_bounds(n)?;
+            if (b.y..b.y + b.height).contains(&ly) {
+                let clip = view.physical_rect(b);
+                let offset = (x - clip.x as f64) as f32;
+                let point = if offset < 0. {
+                    0.
+                } else {
+                    (offset + self.source.scroll as f32) / self.source.scale
+                };
+                return Some((n, point));
+            }
+        }
+        None
+    }
+
+    pub fn draw_source(&mut self, ui: &Workbench<'_>, pixels: &mut [u32]) {
+        let Some((current, caret)) = ui.source_caret() else {
+            return;
+        };
+        let Some(visible) = ui.source_lines() else {
+            return;
+        };
+        let Some(position) = ui.source_position() else {
+            return;
+        };
+        let selected = position.selection();
+        let frame = ui.frame();
+        let view = frame.viewport();
+        let scale = view.scale() as f32;
+        let stride = view.physical_size().0 as usize;
+        let mut cache = std::mem::take(&mut self.source);
+        if cache.scale != scale {
+            cache = Cache {
+                scale,
+                ..Cache::default()
+            };
+        }
+        cache.limit = visible.len() + 2;
+        cache.lines.truncate(cache.limit);
+        let width = (2. * scale).round() as i32;
+        if let (Some(bounds), Some(row)) = (ui.source_bounds(current), ui.source_row(current)) {
+            let x = cache.line(&mut self.fonts, row).x(caret).round() as i32;
+            let span = view.physical_rect(bounds).width as i32 - width;
+            cache.scroll = cache.scroll.clamp((x - span).max(0), x);
+        }
+        let scroll = cache.scroll;
+        for n in visible.start.saturating_sub(1)..=visible.end {
+            let Some(row) = ui.source_row(n) else {
+                continue;
+            };
+            let shaped = cache.line(&mut self.fonts, row);
+            let Some(bounds) = ui.source_bounds(n) else {
+                continue;
+            };
+            let clip = view.physical_rect(bounds);
+            let fill = |pixels: &mut [u32], x: i32, end: i32, color: u32| {
+                let left = (x - scroll).clamp(0, clip.width as i32);
+                let right = (end - scroll).clamp(0, clip.width as i32);
+                if left >= right {
+                    return;
+                }
+                let inset = (3. * scale).round() as u32;
+                for y in clip.y + inset..clip.y + clip.height - inset {
+                    let at = y as usize * stride + clip.x as usize;
+                    pixels[at + left as usize..at + right as usize].fill(color);
+                }
+            };
+            if selected.start < row.next && selected.end > row.start {
+                for c in &shaped.clusters {
+                    if row.start + c.bytes.start < selected.end
+                        && row.start + c.bytes.end > selected.start
+                    {
+                        fill(
+                            pixels,
+                            c.left.round() as i32,
+                            c.right.round() as i32,
+                            0xffffcb9f,
+                        );
+                    }
+                }
+                if row.next > row.end && selected.end > row.end {
+                    let end = shaped
+                        .x(CaretStop {
+                            byte: row.end - row.start,
+                            trailing: true,
+                        })
+                        .round() as i32;
+                    fill(pixels, end, end + width * 3, 0xffffcb9f);
+                }
+            }
+            let ink = if shaped.summary {
+                0xffa63c19
+            } else {
+                0xff182e33
+            };
+            self.draw_buffer(&shaped.buffer, clip, scroll, Color(ink), stride, pixels);
+            if n == current && matches!(frame.focus(), Some(Target::SourceLine(_))) {
+                let x = shaped.x(caret).round() as i32;
+                fill(pixels, x, x + width, 0xff09675f);
+            }
+        }
+        self.source = cache;
+    }
+}

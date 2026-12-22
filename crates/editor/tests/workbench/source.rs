@@ -2,6 +2,29 @@ use super::*;
 use rustide_editor::workbench::{PaintResult, SourceInput, TabAction};
 use std::ops::Range;
 
+#[test]
+fn native_rows_keep_utf8_ranges_and_omit_breaks_and_cell_labels() {
+    let doc = Document::new("a\u{301}\r\n日本\r\n\n");
+    let page = SourceInput::caret_example(&[("sample", false)], 0, doc.snapshot()).unwrap();
+    let ui = Workbench::from_source(page, 480, 320).unwrap();
+    let first = ui.source_row(0).unwrap();
+    assert_eq!(
+        (first.start, first.text, first.next),
+        (0, Some("a\u{301}"), 5)
+    );
+    assert_eq!(ui.source_row(1).unwrap().text, Some("日本"));
+    assert_eq!(ui.source_row(2).unwrap().text, Some(""));
+    let last = ui.source_row(3).unwrap();
+    assert_eq!((last.start, last.end, last.next), (14, 14, 14));
+    assert!(ui.source_row(4).is_none());
+    assert!(
+        !ui.frame()
+            .labels()
+            .iter()
+            .any(|label| label.font == rustide_editor::workbench::Font::Source)
+    );
+}
+
 fn display(text: &str, selection: Range<usize>) -> Workbench<'static> {
     let doc = Document::new(text);
     let page = SourceInput::preview("demo.rs", doc.snapshot(), selection, false)

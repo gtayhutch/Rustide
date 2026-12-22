@@ -21,6 +21,10 @@ pub(in crate::workbench) fn shorten(name: &str, limit: usize) -> String {
 
 impl Tabs {
     pub(in crate::workbench) fn header(&self, f: &mut Frame) -> bool {
+        self.draw_header(f, true)
+    }
+
+    pub(in crate::workbench) fn draw_header(&self, f: &mut Frame, closable: bool) -> bool {
         let Self::Open { strip, .. } = self else {
             return false;
         };
@@ -56,7 +60,7 @@ impl Tabs {
                 "saved"
             };
             let label = format!("Tab {} of {n}, {}, {status}", i + 1, entry.path);
-            let select = Rect::new(x, 8, width - 32, 44);
+            let select = Rect::new(x, 8, if closable { width - 32 } else { width }, 44);
             if f.focus == Some(Target::Tab(i)) {
                 f.fill(Rect::new(x + 5, 16, 3, 28), 1, GREEN);
             }
@@ -72,20 +76,23 @@ impl Tabs {
                 if active { GREEN } else { 0xbad5cf },
                 (i + 1).to_string(),
             );
-            let space = width - 64 - u32::from(entry.dirty) * 14;
+            let space = select.width - 32 - u32::from(entry.dirty) * 14;
             f.label(
                 Rect::new(x + 28, 12, space, 36),
                 Font::Body,
                 color,
                 shorten(&entry.name, (space / 8) as usize),
             );
-            let right = x + width - 32;
+            let right = x + select.width;
             if entry.dirty {
                 f.fill(
                     Rect::new(right - 13, 26, 9, 9),
                     5,
                     if active { ORANGE } else { PEACH },
                 );
+            }
+            if !closable {
+                continue;
             }
             f.label(
                 Rect::new(right + 8, 12, 22, 36),

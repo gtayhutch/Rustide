@@ -1,4 +1,5 @@
 //! Single-line layout and clipping for the fixed-font Windows preview.
+mod source;
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +17,7 @@ const MAX_GLYPHS: usize = 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct Text {
+    source: source::Cache,
     fonts: FontSystem,
     glyphs: SwashCache,
     cached_bytes: usize,
@@ -59,6 +61,7 @@ impl Text {
         db.set_sans_serif_family("Segoe UI");
         db.set_monospace_family("Consolas");
         Ok(Self {
+            source: source::Cache::default(),
             fonts: FontSystem::new_with_locale_and_db("en-US".into(), db),
             glyphs: SwashCache::new(),
             cached_bytes: 0,
@@ -140,8 +143,26 @@ impl Text {
 
     fn draw_label(&mut self, label: &Label, view: Viewport, pixels: &mut [u32]) -> usize {
         let line = self.layout(label, view);
-        let b = line.clip;
         let stride = view.physical_size().0 as usize;
+        self.draw_buffer(
+            &line.buffer,
+            line.clip,
+            0,
+            Color(label.argb),
+            stride,
+            pixels,
+        )
+    }
+
+    fn draw_buffer(
+        &mut self,
+        buffer: &Buffer,
+        b: Rect,
+        scroll: i32,
+        color: Color,
+        stride: usize,
+        pixels: &mut [u32],
+    ) -> usize {
         let mut missing = 0;
         let mut put = |x: i32, y: i32, color: Color| {
             if x >= 0 && y >= 0 && (x as u32) < b.width && (y as u32) < b.height {
@@ -149,7 +170,7 @@ impl Text {
                 pixels[i] = blend(pixels[i], color.0);
             }
         };
-        for run in line.buffer.layout_runs() {
+        for run in buffer.layout_runs() {
             for glyph in run.glyphs {
                 if run.text[glyph.start..glyph.end]
                     .chars()
@@ -157,8 +178,7 @@ impl Text {
                 {
                     continue;
                 }
-                let g = glyph.physical((0.0, run.line_y), 1.0);
-                let color = Color(label.argb);
+                let g = glyph.physical((-(scroll as f32), run.line_y), 1.0);
                 if glyph.glyph_id != 0 && self.cache(g.cache_key) {
                     self.glyphs
                         .with_pixels(&mut self.fonts, g.cache_key, color, |x, y, c| {
@@ -171,7 +191,11 @@ impl Text {
                     for y in 0..h {
                         for x in 0..w {
                             if x == 0 || y == 0 || x == w - 1 || y == h - 1 || x == y * w / h {
-                                put(glyph.x as i32 + x, (b.height as i32 - h) / 2 + y, color);
+                                put(
+                                    glyph.x as i32 + x - scroll,
+                                    (b.height as i32 - h) / 2 + y,
+                                    color,
+                                );
                             }
                         }
                     }

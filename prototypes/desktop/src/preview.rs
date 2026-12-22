@@ -5,11 +5,53 @@ use std::ops::DerefMut;
 use rustide_editor::{
     Document,
     compose::{Analysis, Input},
-    workbench::{Error, PaintResult, TabStrip, Workbench},
+    workbench::{Error, PaintResult, SourceInput, SourcePage, TabStrip, Workbench},
 };
 use winit::dpi::PhysicalSize;
 
 const COMPOSE: &str = include_str!("../../../crates/editor/examples/fixtures/services.yaml");
+
+const SAMPLE: &str = concat!(
+    "Accents     café   cafe\u{301}   naïve\r\n",
+    "Emoji       A👨‍👩‍👧‍👦B   👍🏽   🙂\r\n",
+    "Japanese    日本語のテキスト\r\n",
+    "Mixed       hello مرحبا world\r\n",
+    "Tabs\tone\ttwo\tthree\r\n",
+    "Words       double click a word or drag to select\r\n",
+    "Short\r\n",
+    "Columns     move up through the shorter line and back down\r\n",
+    "CRLF        the next line is empty\r\n",
+);
+
+pub fn source(tab: usize) -> Result<SourcePage, Error> {
+    let tabs = [
+        ("unicode.txt", false),
+        ("empty.txt", false),
+        ("pages.txt", false),
+    ];
+    let sample = match tab {
+        0 => SAMPLE.to_owned(),
+        1 => String::new(),
+        2 => {
+            let mut s = "Page through the numbered rows with PgUp and PgDn.\n".to_string();
+            for n in 2..=80 {
+                if n == 3 {
+                    s.push_str(&"0123456789".repeat(20));
+                } else if n == 4 {
+                    s.push_str(&"x".repeat(4096));
+                } else {
+                    s.push_str(&format!(
+                        "Row {n:02}    The quick brown fox jumps over the lazy dog."
+                    ));
+                }
+                s.push('\n');
+            }
+            s
+        }
+        _ => return Err(Error::InvalidTabs),
+    };
+    SourceInput::caret_example(&tabs, tab, Document::new(&sample).snapshot())
+}
 
 pub fn analysis() -> Result<Analysis, &'static str> {
     let document = Document::new(COMPOSE);
@@ -52,6 +94,7 @@ pub fn paint<B: DerefMut<Target = [u32]>>(
         Err(_) => return Err("workbench paint failed"),
     };
     text.draw(ui.frame(), &mut pixels);
+    text.draw_source(ui, &mut pixels);
     for pixel in &mut *pixels {
         *pixel &= 0x00ff_ffff;
     }

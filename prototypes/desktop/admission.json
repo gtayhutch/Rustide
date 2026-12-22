@@ -1,5 +1,5 @@
 {
-  "scope": "Local Windows prototype displaying scaled synthetic workbench geometry and text with a fixed set of installed fonts. No deployment or distribution.",
+  "scope": "Local Windows prototype displaying scaled synthetic workbench geometry and text with read-only caret navigation and a fixed set of installed fonts. No deployment or distribution.",
   "reviewed": "2026-12-22",
   "target": "x86_64-pc-windows-msvc",
   "rust": "1.97.1",
@@ -523,7 +523,8 @@
   "font_boundary": [
     "Read consola.ttf and segoeui.ttf from C:\\Windows\\Fonts. Optional files there are segoeuib.ttf, YuGothR.ttc and seguiemj.ttf. Do not redistribute fonts.",
     "At most 16 MiB of input per font file, 4096 UTF-8 bytes per shaped label, 1024 cached glyph images with 8 MiB total retained image capacity, and 60 MiB per pixel buffer. These are individual limits, not a process memory bound.",
-    "Use only the safe fontdb binary-source API, FontSystem, Buffer shaping, layout and Swash glyph rasterization. Keep the owned font data and caches on the rendering thread. No font discovery, file mapping, native font bindings or cosmic-text editor.",
+    "Use only the safe fontdb binary-source API, FontSystem, Buffer shaping, layout, cursor motion and Swash glyph rasterization. Keep the owned font data and caches on the rendering thread. No font discovery, file mapping, native font bindings or cosmic-text editor.",
+    "Shape up to 1024 UTF-8 bytes per source row. Longer rows use a short summary. Retain at most the visible row count plus two layouts for source text.",
     "Font storage uses self-referential and borrowed font tables. Third-party unsafe lifetime, layout and rasterization internals are not certified for untrusted input. Bound font bytes, label input and retained glyph images."
   ]
 }

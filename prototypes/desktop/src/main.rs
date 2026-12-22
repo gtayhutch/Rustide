@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![windows_subsystem = "windows"]
 
+mod controls;
 mod measure;
 mod preview;
 mod text;
@@ -26,15 +27,19 @@ fn main() -> Result<(), &'static str> {
     let facts = preview::analysis()?;
     let mut app = App {
         workbench: preview::workbench(&facts, INITIAL)?,
+        controls: controls::Controls::default(),
         text: Text::load()?,
         client: None,
         failure: None,
     };
+    let arg = std::env::args_os().nth(1);
+    let option = arg.as_deref().and_then(|v| v.to_str());
+    if option == Some("--caret") {
+        app.workbench
+            .set_source(preview::source(0).map_err(|_| "could not open sample")?);
+    }
     let event_loop = EventLoop::new().map_err(|_| "could not initialize the event loop")?;
-    if let Some(mode) = std::env::args_os()
-        .nth(1)
-        .and_then(|arg| measure::mode(arg.to_str()?))
-    {
+    if let Some(mode) = option.and_then(measure::mode) {
         return measure::run(event_loop, app, mode);
     }
     event_loop
@@ -45,6 +50,7 @@ fn main() -> Result<(), &'static str> {
 
 struct App<'a> {
     workbench: Workbench<'a>,
+    controls: controls::Controls,
     text: Text,
     client: Option<Client>,
     failure: Option<&'static str>,
@@ -78,6 +84,19 @@ impl ApplicationHandler for App<'_> {
         if client.window.id() != id {
             return;
         }
+        if self.workbench.source_caret().is_some() {
+            let changed = self
+                .controls
+                .input(&event, &mut self.workbench, &mut self.text);
+            if changed {
+                // Complete the submission before dispatching another repeat or drag.
+                if let Err(error) = client.paint(&mut self.workbench, &mut self.text) {
+                    self.failure = Some(error);
+                    self.shutdown(event_loop);
+                }
+                return;
+            }
+        }
         let result = match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                 return self.shutdown(event_loop);
@@ -94,8 +113,12 @@ impl ApplicationHandler for App<'_> {
             WindowEvent::CursorMoved { position, .. } => {
                 let over_text = self
                     .text
-                    .hit(self.workbench.frame(), position.x, position.y)
-                    .is_some();
+                    .source_point(&self.workbench, position.x, position.y)
+                    .is_some()
+                    || self
+                        .text
+                        .hit(self.workbench.frame(), position.x, position.y)
+                        .is_some();
                 client.window.set_cursor(if over_text {
                     CursorIcon::Text
                 } else {

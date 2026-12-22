@@ -17,7 +17,7 @@ impl SourcePane {
         }
         let (w, h) = f.size();
         f.fill(Rect::new(0, 0, w, h), 0, PAPER);
-        tabs.header(f);
+        tabs.draw_header(f, self.caret.is_none());
         self.heading(f);
         let pane = self.viewport(f.size());
         let top = pane.bounds().y;
@@ -48,10 +48,23 @@ impl SourcePane {
                 Rect::new(240, y, w - 604, 36),
                 Font::Caption,
                 PAPER,
-                "↑ ↓  Line    ·    ← →  Pan    ·    PgUp / PgDn  Page    ·    Enter  Go to source",
+                if self.caret.is_some() {
+                    "Shift  Select    ·    Ctrl + ← →  Word    ·    PgUp / PgDn  Page"
+                } else {
+                    "↑ ↓  Line    ·    ← →  Pan    ·    PgUp / PgDn  Page    ·    Enter  Go to source"
+                },
             );
         }
-        f.launcher();
+        if self.caret.is_some() {
+            f.label(
+                Rect::new(w - 136, y, 130, 36),
+                Font::Caption,
+                PAPER,
+                "Read only",
+            );
+        } else {
+            f.launcher();
+        }
         f.label(
             if compact {
                 Rect::new(172, y, w - 320, 36)
@@ -88,6 +101,15 @@ impl SourcePane {
             INK,
             shorten(&self.path, ((w - 354 - x) / 10) as usize),
         );
+        if self.caret.is_some() {
+            f.label(
+                Rect::new(w - 200, 56, 184, 52),
+                Font::Caption,
+                GREEN,
+                "Ctrl + 1 / 2 / 3    Switch file",
+            );
+            return;
+        }
         self.file_buttons(f);
         if self.dirty {
             let b = Rect::new(w - 90, 66, 74, 32);
@@ -168,8 +190,7 @@ impl SourcePane {
         let b = Rect::new(0, y, w - 14, 26);
         let left = self.position.horizontal_columns as usize;
         let right = left + Self::columns(w);
-        let mut mark = self.index.row(row, left);
-        let target = Target::SourceLine(mark.start);
+        let target = Target::SourceLine(self.index.start(row));
         let number = (row + 1).to_string();
         if active {
             f.fill(b, 0, 0xe0f1e9);
@@ -190,6 +211,11 @@ impl SourcePane {
             name: format!("Line {}", row + 1),
             selected: active,
         });
+        // The native presenter shapes a complete row once, including the selection.
+        if self.caret.is_some() {
+            return;
+        }
+        let mut mark = self.index.row(row, left);
         let selection = self.position.selection();
         let text = self.index.text();
         let mut parts = [String::new(), String::new(), String::new()];

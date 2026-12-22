@@ -1,5 +1,6 @@
 //! Explicit read-only display of an immutable revision. All model coordinates
 //! are UTF-8 byte offsets. A display column can never authorize an edit.
+pub(super) mod caret;
 mod draw;
 mod index;
 mod versions;
@@ -117,6 +118,7 @@ impl SourceInput {
                 active: self.strip.active().ok_or(Error::InvalidTabs)?,
                 extra: self.extra.map(|v| v.prepare(&self.strip)).transpose()?,
                 wheel_units: 0,
+                caret: None,
                 path: path.to_owned(),
                 dirty,
                 index,
@@ -203,6 +205,7 @@ impl Workbench<'_> {
 }
 
 pub(super) struct SourcePane {
+    caret: Option<caret::State>,
     pub(super) active: usize,
     extra: Option<versions::FileView>,
     wheel_units: i32,
@@ -238,7 +241,11 @@ impl SourcePane {
     }
 
     fn selected(&self) -> index::Mark {
-        self.index.locate(self.position.selection().start)
+        self.index.locate(if self.caret.is_some() {
+            self.position.cursor
+        } else {
+            self.position.selection().start
+        })
     }
 
     pub(super) fn focus(&self) -> Target {
@@ -253,6 +260,10 @@ impl SourcePane {
         let mut pane = self.viewport(size);
         pane.reveal(at.row);
         self.first = pane.visible().start;
+        if self.caret.is_some() {
+            self.position.top_byte = self.index.start(self.first);
+            return;
+        }
         let left = self.position.horizontal_columns as usize;
         let width = Self::columns(size.0);
         if !(left..left + width).contains(&at.column) {
@@ -296,6 +307,9 @@ impl SourcePane {
     /// Arrow and page movement preview a location. Only Enter requests
     /// navigation. If the location is hidden, reveal it first.
     pub(super) fn key(&mut self, key: Key, size: (u32, u32)) -> bool {
+        if self.caret.is_some() {
+            return false;
+        }
         let at = self.selected();
         let pane = self.viewport(size);
         let last = self.index.rows - 1;

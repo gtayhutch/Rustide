@@ -19,6 +19,9 @@ pub use frame::{Font, Frame, Item, Label, Rect, Tile, Viewport};
 pub use pane::{Pane, PaneLayout};
 pub use picker::MAX_FILTER_BYTES;
 pub use source::FileControl;
+pub use source::caret::{
+    CaretCommand, CaretStop, MAX_LINE_BYTES, PointAction, SourceMetrics, SourceRow,
+};
 #[cfg(feature = "local-files")]
 pub(crate) use source::{CopyDestination, CopyPlan, FileViewInput};
 pub use source::{SourceInput, SourceNotice, SourcePage, SourcePosition};
