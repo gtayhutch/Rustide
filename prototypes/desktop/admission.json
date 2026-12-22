@@ -1,17 +1,18 @@
 {
-  "scope": "Local Windows prototype displaying scaled synthetic workbench geometry and text with read-only caret navigation and a fixed set of installed fonts. No deployment or distribution.",
+  "scope": "Local Windows prototype with a fixed set of installed fonts, synthetic samples, caret navigation and disposable typing and checkpoint tests. No deployment or distribution.",
   "reviewed": "2026-12-22",
   "target": "x86_64-pc-windows-msvc",
   "rust": "1.97.1",
-  "lockfile_sha256": "27b935e5da72c036887e9c86a077c6a311c96c57b8dd422f7d383ee9b9878b90",
+  "lockfile_sha256": "74941af10f85416f5c7cc5bec819a0cf07147f1c32ff69cb3a320800dac5397f",
   "conditions": [
-    "Synthetic workbench data only. Read only the named Windows font files. No workspace files, credentials, network activity or external services.",
+    "Synthetic data only. Limit file access to the fixed installed fonts and isolated, newly created practice files and recovery storage. No real projects, credentials, network activity or external services.",
     "Create the window as the first COM user on a fresh main thread. Disable drag and drop to avoid the OLE path.",
-    "Recheck admission before changing the target, dependencies, features, build inputs or scope."
+    "Recheck admission before changing the target, dependencies, features, build inputs or scope.",
+    "Use winapi-util only for file::information on an open standard file through the reviewed editor identity code. No console, process or system information helpers."
   ],
   "local_packages": [
     "rustide-desktop 0.0.0",
-    "rustide-editor 0.1.0 (path, default features disabled)"
+    "rustide-editor 0.1.0 (path, default features disabled, local-files)"
   ],
   "direct_features": {
     "winit": [
@@ -33,8 +34,8 @@
     "review": "Read b312 win32/src/win32apimodule.cpp PyOpenProcess and win32/src/win32process.i PyGetGuiResources. Compared the wheel digest with PyPI and the three pinned binaries with RECORD. No installer, post-install script or additional package. Limit to local profiling. Recheck source, hashes and scope on change."
   },
   "checks": [
-    "Inspected locked offline metadata and package and feature trees. The Windows build selects 59 registry packages, six dependency scripts and three derive macros. The earlier 61-package font inventory also contained accesskit and uuid, outside this scope. Optional serde and serde_core are inactive.",
-    "Verified all 59 registry archives against Cargo.lock and compared their unpacked source files with the archives.",
+    "Locked Windows tree with the local-files feature adds only winapi-util 0.1.11. The 60 active registry packages still use six dependency scripts and three derive macros. Optional serde and serde_core are inactive.",
+    "Verified all 60 registry archives against Cargo.lock and compared their unpacked source files with the archives.",
     "cargo audit --no-fetch at c5d0516f4 found one unmaintained package and no known vulnerability in this lockfile."
   ],
   "build_scripts_read": {
@@ -50,7 +51,7 @@
     "winit Windows taskbar code ignores CoInitializeEx failure and later calls CoUninitialize. Initializing first is a precondition, not proof of success. Taskbar object ownership needs review.",
     "softbuffer Win32 bitmap selection, deletion on resize and unchecked presentation failures need native resource tests and resolution.",
     "RUSTSEC-2026-0192: ttf-parser 0.25.1 via fontdb 0.23.0 is unmaintained. Only the fixed installed font set is in scope. Recheck cosmic-text for migration to a maintained parser before release.",
-    "Deployment review remains incomplete for 57 of 59 active packages according to frozen cargo vet. Only windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted. Review transitive unsafe code, generated trait invariants, provenance, resource bounds and licenses before release."
+    "Deployment review remains incomplete for 57 of 60 active packages according to frozen cargo vet. Only winapi-util 0.1.11, windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted. Review transitive unsafe code, generated trait invariants, provenance, resource bounds and licenses before release."
   ],
   "registry_packages": [
     {
@@ -394,6 +395,11 @@
       "license": "MIT/Apache-2.0"
     },
     {
+      "name": "winapi-util",
+      "version": "0.1.11",
+      "license": "Unlicense OR MIT"
+    },
+    {
       "name": "windows-link",
       "version": "0.2.1",
       "license": "MIT OR Apache-2.0"
@@ -446,6 +452,11 @@
         "Win32_Foundation",
         "Win32_Graphics",
         "Win32_Graphics_Gdi",
+        "Win32_Storage",
+        "Win32_Storage_FileSystem",
+        "Win32_System",
+        "Win32_System_Console",
+        "Win32_System_SystemInformation",
         "Win32_UI",
         "Win32_UI_Shell",
         "Win32_UI_WindowsAndMessaging",

@@ -3,6 +3,8 @@
 pub(super) mod caret;
 mod draw;
 mod index;
+#[cfg(feature = "local-files")]
+pub(crate) mod typing;
 mod versions;
 pub(super) use index::Contents;
 pub(super) use versions::Comparison;
@@ -96,7 +98,11 @@ impl SourceInput {
     }
 
     /// Run off the UI and session threads. Only this step walks the snapshot.
-    pub fn prepare(mut self) -> Result<SourcePage, Error> {
+    pub fn prepare(self) -> Result<SourcePage, Error> {
+        self.prepare_with(Index::new)
+    }
+
+    fn prepare_with(mut self, index: impl FnOnce(Snapshot) -> Index) -> Result<SourcePage, Error> {
         if let Some(center) = &mut self.center {
             center.prepare_comparison()?;
         }
@@ -112,13 +118,15 @@ impl SourceInput {
                 return Err(Error::InvalidSelection);
             }
             let (path, dirty) = self.strip.active_file().ok_or(Error::InvalidTabs)?;
-            let index = Index::new(snapshot);
+            let index = index(snapshot);
             let first = index.locate(position.top_byte).row;
             Some(SourcePane {
                 active: self.strip.active().ok_or(Error::InvalidTabs)?,
                 extra: self.extra.map(|v| v.prepare(&self.strip)).transpose()?,
                 wheel_units: 0,
                 caret: None,
+                #[cfg(feature = "local-files")]
+                typing: None,
                 path: path.to_owned(),
                 dirty,
                 index,
@@ -183,6 +191,8 @@ impl Workbench<'_> {
             if page.reveal {
                 source.first = at.row.saturating_sub(3);
                 source.reveal(size);
+            } else if source.caret.is_some() {
+                source.reveal(size);
             } else {
                 source.fit(size);
             }
@@ -205,6 +215,8 @@ impl Workbench<'_> {
 }
 
 pub(super) struct SourcePane {
+    #[cfg(feature = "local-files")]
+    typing: Option<typing::Binding>,
     caret: Option<caret::State>,
     pub(super) active: usize,
     extra: Option<versions::FileView>,
@@ -218,6 +230,22 @@ pub(super) struct SourcePane {
 }
 
 impl SourcePane {
+    fn typing_blocked(&self) -> bool {
+        #[cfg(feature = "local-files")]
+        if let Some(binding) = &self.typing {
+            return binding.blocked();
+        }
+        false
+    }
+
+    fn input_label(&self) -> Option<&'static str> {
+        #[cfg(feature = "local-files")]
+        if let Some(binding) = &self.typing {
+            return Some(binding.label(self.dirty));
+        }
+        None
+    }
+
     fn viewport(&self, (w, h): (u32, u32)) -> PaneLayout {
         let y = if self.notice.is_some() { 158 } else { 108 };
         let mut pane = PaneLayout::new(Rect::new(0, y, w, h - y - 36), y + 6, 26, 0);

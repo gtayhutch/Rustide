@@ -89,7 +89,7 @@ impl SourceRow<'_> {
 }
 
 impl SourcePane {
-    fn row(&self, row: usize) -> SourceRow<'_> {
+    pub(super) fn row(&self, row: usize) -> SourceRow<'_> {
         let text = self.index.text();
         let start = self.index.start(row);
         let next = if row + 1 < self.index.rows {
@@ -259,7 +259,7 @@ impl SourcePane {
 }
 
 impl Workbench<'_> {
-    fn caret_pane(&self) -> Option<&SourcePane> {
+    pub(super) fn caret_pane(&self) -> Option<&SourcePane> {
         let pane = self.source.as_ref()?;
         (pane.caret.is_some()
             && pane.extra.is_none()

@@ -14,7 +14,7 @@ publish = false
 workspace = true
 
 [dependencies]
-rustide-editor = { path = "../../crates/editor", default-features = false }
+rustide-editor = { path = "../../crates/editor", default-features = false, features = ["local-files"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }

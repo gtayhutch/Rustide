@@ -1,0 +1,378 @@
+//! Ordered practice input. Only an acknowledged page can replace the frame.
+#[cfg(test)]
+mod tests;
+mod worker;
+
+use super::{Client, Text, Workbench, controls};
+use rustide_editor::workbench::{
+    Error, SourcePage, Typing, TypingQueue, TypingRequest, TypingStatus,
+};
+use std::{
+    sync::mpsc::{SyncSender, TrySendError},
+    time::Instant,
+};
+use winit::{
+    event::{ElementState, WindowEvent},
+    event_loop::EventLoopProxy,
+    keyboard::{Key, ModifiersState, NamedKey},
+};
+
+pub(super) enum Reply {
+    Page(Box<SourcePage>),
+    Refused,
+    Stopped,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Profile {
+    Practice,
+    Burst,
+    Small,
+    Lines,
+    Large,
+}
+
+pub(super) fn profile(option: Option<&str>) -> Option<Profile> {
+    Some(match option? {
+        "--type" => Profile::Practice,
+        "--typing-stress" => Profile::Burst,
+        "--latency-small" => Profile::Small,
+        "--latency-lines" => Profile::Lines,
+        "--latency-large" => Profile::Large,
+        _ => return None,
+    })
+}
+
+fn key(
+    logical: &Key,
+    text: Option<&str>,
+    keys: ModifiersState,
+    synthetic: bool,
+    repeat: bool,
+) -> Result<Option<Typing>, Error> {
+    use NamedKey as N;
+    if synthetic || keys.super_key() {
+        return Ok(None);
+    }
+    let ctrl = keys.control_key();
+    let alt = keys.alt_key();
+    if !alt {
+        if let Some(cmd) = controls::movement(logical, ctrl) {
+            return Ok(Some(Typing::Move(cmd, keys.shift_key())));
+        }
+        match logical {
+            Key::Named(N::Backspace | N::Delete) => {
+                return Ok(Some(Typing::Delete {
+                    forward: *logical == Key::Named(N::Delete),
+                    word: ctrl,
+                }));
+            }
+            Key::Named(N::Enter) if !ctrl && !repeat => return Ok(Some(Typing::Newline)),
+            Key::Named(N::Tab) if !ctrl => {
+                return Ok(Some(if keys.shift_key() {
+                    Typing::Outdent
+                } else {
+                    Typing::Tab
+                }));
+            }
+            _ => {}
+        }
+    }
+    // Windows AltGr may be reported as Ctrl+Alt. KeyEvent.text is the
+    // authoritative committed value, including dead-key combinations.
+    if ctrl != alt || matches!(logical,Key::Named(n) if *n!=N::Space) {
+        return Ok(None);
+    }
+    let Some(s) = text.filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) else {
+        return Ok(None);
+    };
+    if s.len() > Typing::MAX_INSERT_BYTES {
+        return Err(Error::SourceLimit);
+    }
+    Ok(Some(Typing::Insert(s.to_owned())))
+}
+
+pub(super) struct Host {
+    tx: SyncSender<TypingRequest>,
+    queue: TypingQueue,
+    busy: bool,
+    blocked: Option<TypingStatus>,
+    overflow: bool,
+    profile: Profile,
+    sample: Option<Instant>,
+    count: usize,
+    pub closing: bool,
+}
+
+impl Host {
+    pub fn start(
+        profile: Profile,
+        proxy: EventLoopProxy<Reply>,
+    ) -> Result<(Self, worker::Job), &'static str> {
+        let (tx, job) = worker::start(profile, proxy)?;
+        Ok((
+            Self {
+                tx,
+                queue: TypingQueue::default(),
+                busy: true,
+                blocked: None,
+                overflow: false,
+                profile,
+                sample: None,
+                count: 0,
+                closing: false,
+            },
+            job,
+        ))
+    }
+
+    pub fn measuring(&self) -> bool {
+        self.profile != Profile::Practice
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.busy || self.queue.front().is_some()
+    }
+
+    // Consume editor shortcuts here so they can never reach an approval,
+    // sample tab switch, or another text field on a later frame.
+    pub fn intercept(
+        &mut self,
+        event: &WindowEvent,
+        controls: &mut controls::Controls,
+        ui: &mut Workbench<'_>,
+    ) -> bool {
+        match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if self.measuring()
+                    || self.closing
+                    || event.state != ElementState::Pressed
+                    || *is_synthetic
+                    || !ui.is_typing_view()
+                    || ui.frame().focus().is_none()
+                {
+                    return true;
+                }
+                controls.cancel_gesture();
+                if self.overflow && self.blocked.is_none() {
+                    return true;
+                }
+                if self.blocked.is_some() {
+                    if event.logical_key == Key::Named(NamedKey::Escape)
+                        && !event.repeat
+                        && !self.busy
+                    {
+                        self.queue = TypingQueue::default();
+                        self.blocked = None;
+                        self.overflow = false;
+                        ui.typing_status(TypingStatus::Ready);
+                    }
+                    return true;
+                }
+                match key(
+                    &event.logical_key,
+                    event.text.as_deref(),
+                    controls.keys,
+                    false,
+                    event.repeat,
+                ) {
+                    Ok(Some(input)) => {
+                        if self.queue.push(input).is_err() {
+                            self.overflow = true;
+                        }
+                    }
+                    Err(_) => self.blocked = Some(TypingStatus::Limit),
+                    _ => {}
+                }
+                true
+            }
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => {
+                self.waiting() || self.measuring() || self.blocked.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn receive(&mut self, reply: Reply, ui: &mut Workbench<'_>) -> Result<(), &'static str> {
+        if !self.busy {
+            return Err("unexpected practice reply");
+        }
+        self.busy = false;
+        match reply {
+            Reply::Page(page) => ui.set_source(*page),
+            Reply::Refused => self.blocked = Some(TypingStatus::Refused),
+            Reply::Stopped => return Err("practice worker stopped"),
+        }
+        Ok(())
+    }
+
+    // Called after submission. An accepted operation remains in the queue
+    // until it enters the coordinator. No blocking receive on this thread.
+    pub fn drive(
+        &mut self,
+        ui: &mut Workbench<'_>,
+        text: &mut Text,
+        client: &mut Client,
+    ) -> Result<bool, &'static str> {
+        if self.busy {
+            return Ok(false);
+        }
+        if self.overflow && self.queue.front().is_none() {
+            self.blocked = Some(TypingStatus::Full);
+            self.overflow = false;
+        }
+        if let Some(status) = self.blocked {
+            if self.measuring() {
+                return Err("latency input refused");
+            }
+            ui.typing_status(status);
+            client.paint(ui, text)?;
+            return Ok(self.closing);
+        }
+        if self.profile == Profile::Burst {
+            if self.count == 0 {
+                self.count = 1;
+                burst(&mut self.queue)?;
+            } else if self.queue.front().is_none() {
+                verify_burst(ui)?;
+                println!("burst passed");
+                return Ok(true);
+            }
+        } else if self.measuring() {
+            if let Some(instant) = self.sample.take() {
+                let us = instant.elapsed().as_micros();
+                self.count += 1;
+                if ui.source_position().is_none_or(|p| p.cursor != self.count) {
+                    return Err("unexpected caret after typing");
+                }
+                println!("frame {} {us}", self.count);
+            }
+            if self.count == 21 {
+                return Ok(true);
+            }
+            self.sample = Some(Instant::now());
+            let input = key(
+                &Key::Character("x".into()),
+                Some("x"),
+                ModifiersState::empty(),
+                false,
+                self.count > 0,
+            )
+            .map_err(|_| "key rejected")?
+            .ok_or("missing input")?;
+            self.queue.push(input).map_err(|_| "benchmark overflow")?;
+        }
+        let Some(input) = self.queue.front() else {
+            return Ok(self.closing);
+        };
+        let result = if let Typing::Move(cmd, extend) = input {
+            ui.navigate_source(*cmd, *extend, text)
+        } else {
+            ui.typing_request(input, text)
+                .and_then(|req| match self.tx.try_send(req) {
+                    Ok(()) => {
+                        self.busy = true;
+                        Ok(())
+                    }
+                    Err(TrySendError::Full(_)) => Err(Error::Unpresented),
+                    Err(TrySendError::Disconnected(_)) => Err(Error::Stale),
+                })
+        };
+        match result {
+            Ok(()) => {
+                self.queue.pop();
+                if self.overflow {
+                    ui.typing_status(TypingStatus::Full);
+                    client.window.request_redraw();
+                } else if self.busy {
+                    ui.typing_status(TypingStatus::Pending);
+                } else if self.waiting() || self.closing {
+                    client.window.request_redraw();
+                }
+            }
+            Err(Error::Unpresented) => {
+                client.window.request_redraw();
+                return Ok(false);
+            }
+            Err(Error::Inactive) => return Ok(self.closing),
+            Err(e) => {
+                if self.measuring() {
+                    return Err("invalid benchmark command");
+                }
+                let status = if e == Error::SourceLimit {
+                    TypingStatus::Limit
+                } else {
+                    TypingStatus::Refused
+                };
+                self.blocked = Some(status);
+                ui.typing_status(status);
+            }
+        }
+        client.paint(ui, text)?;
+        Ok(false)
+    }
+}
+
+// Replay raw key fields through the same queue, worker, user events and
+// surface as interactive typing. Verify every row of the submitted page.
+fn burst(queue: &mut TypingQueue) -> Result<(), &'static str> {
+    let mut send = |logical: Key, text, keys, repeat| {
+        let input = key(&logical, text, keys, false, repeat)
+            .map_err(|_| "key rejected")?
+            .ok_or("missing key")?;
+        queue.push(input).map_err(|_| "burst overflow")
+    };
+    let plain = ModifiersState::empty();
+    for _ in 0..100 {
+        for i in 0..48 {
+            send(Key::Character("x".into()), Some("x"), plain, i > 0)?;
+        }
+        for (logical, value) in [("q", "@"), ("7", "{"), ("l", "ł")] {
+            send(
+                Key::Character(logical.into()),
+                Some(value),
+                ModifiersState::CONTROL | ModifiersState::ALT,
+                false,
+            )?;
+        }
+        send(Key::Named(NamedKey::Enter), Some("\r"), plain, false)?;
+    }
+    send(Key::Named(NamedKey::ArrowUp), None, plain, false)?;
+    send(Key::Character("y".into()), Some("y"), plain, false)
+}
+
+fn verify_burst(ui: &Workbench<'_>) -> Result<(), &'static str> {
+    let regular = format!("{}@{{ł", "x".repeat(48));
+    let last = format!("y{regular}");
+    let mut start = 0;
+    for n in 0..=100 {
+        let row = ui.source_row(n).ok_or("missing row")?;
+        let expected = match n {
+            99 => last.as_str(),
+            100 => "",
+            _ => regular.as_str(),
+        };
+        if row.start != start
+            || row.text != Some(expected)
+            || row.next != start + expected.len() + usize::from(n < 100)
+        {
+            return Err("wrong typed content");
+        }
+        if n == 99
+            && ui
+                .source_position()
+                .is_none_or(|p| p.cursor != start + 1 || p.cursor != p.anchor)
+        {
+            return Err("wrong final caret");
+        }
+        start = row.next;
+    }
+    if ui.source_row(101).is_some() {
+        return Err("unexpected trailing content");
+    }
+    Ok(())
+}

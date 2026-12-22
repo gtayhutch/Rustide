@@ -5,6 +5,7 @@ mod controls;
 mod measure;
 mod preview;
 mod text;
+mod typing;
 
 use std::{num::NonZeroU32, rc::Rc};
 
@@ -28,6 +29,7 @@ fn main() -> Result<(), &'static str> {
     let mut app = App {
         workbench: preview::workbench(&facts, INITIAL)?,
         controls: controls::Controls::default(),
+        typing: None,
         text: Text::load()?,
         client: None,
         failure: None,
@@ -38,19 +40,34 @@ fn main() -> Result<(), &'static str> {
         app.workbench
             .set_source(preview::source(0).map_err(|_| "could not open sample")?);
     }
-    let event_loop = EventLoop::new().map_err(|_| "could not initialize the event loop")?;
+    let event_loop = EventLoop::<typing::Reply>::with_user_event()
+        .build()
+        .map_err(|_| "could not initialize the event loop")?;
     if let Some(mode) = option.and_then(measure::mode) {
         return measure::run(event_loop, app, mode);
     }
-    event_loop
+    let mut job = None;
+    if let Some(profile) = typing::profile(option) {
+        let (host, thread) = typing::Host::start(profile, event_loop.create_proxy())?;
+        app.typing = Some(host);
+        job = Some(thread);
+    }
+    let result = event_loop
         .run_app(&mut app)
-        .map_err(|_| "window event loop failed")?;
+        .map_err(|_| "window event loop failed");
+    // Only after the native loop returns may shutdown wait for disk I/O.
+    drop(app.typing.take());
+    if let Some(thread) = job {
+        thread.join().map_err(|_| "practice worker interrupted")??;
+    }
+    result?;
     app.failure.map_or(Ok(()), Err)
 }
 
 struct App<'a> {
     workbench: Workbench<'a>,
     controls: controls::Controls,
+    typing: Option<typing::Host>,
     text: Text,
     client: Option<Client>,
     failure: Option<&'static str>,
@@ -63,12 +80,48 @@ impl App<'_> {
     }
 }
 
-impl ApplicationHandler for App<'_> {
+impl ApplicationHandler<typing::Reply> for App<'_> {
+    fn user_event(&mut self, el: &ActiveEventLoop, reply: typing::Reply) {
+        let Some(host) = &mut self.typing else { return };
+        self.controls.cancel_gesture();
+        // Only the isolated timing driver injects input without OS focus.
+        if host.measuring() {
+            self.workbench.set_active(true);
+        }
+        let result = host.receive(reply, &mut self.workbench).and_then(|_| {
+            if let Some(client) = &mut self.client {
+                let submitted = client.paint(&mut self.workbench, &mut self.text)?;
+                if host.measuring() && !submitted {
+                    return Err("unstable timing frame");
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            self.failure = Some(e);
+            self.shutdown(el);
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let (Some(host), Some(client)) = (&mut self.typing, &mut self.client) {
+            match host.drive(&mut self.workbench, &mut self.text, client) {
+                Ok(true) => self.shutdown(el),
+                Ok(false) => {}
+                Err(e) => {
+                    self.failure = Some(e);
+                    self.shutdown(el);
+                }
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.client.is_some() || event_loop.exiting() {
             return;
         }
-        match Client::open(event_loop, &mut self.workbench, &mut self.text, true) {
+        let measuring = self.typing.as_ref().is_some_and(typing::Host::measuring);
+        match Client::open(event_loop, &mut self.workbench, &mut self.text, !measuring) {
             Ok(client) => self.client = Some(client),
             Err(error) => {
                 self.failure = Some(error);
@@ -83,6 +136,21 @@ impl ApplicationHandler for App<'_> {
         };
         if client.window.id() != id {
             return;
+        }
+        if let Some(host) = &mut self.typing {
+            if matches!(event, WindowEvent::CloseRequested) && host.waiting() && !host.measuring() {
+                host.closing = true;
+                return;
+            }
+            if host.intercept(&event, &mut self.controls, &mut self.workbench) {
+                if !host.waiting() && !host.measuring() {
+                    client.window.request_redraw();
+                }
+                return;
+            }
+            if host.measuring() && matches!(event, WindowEvent::Focused(_)) {
+                return;
+            }
         }
         if self.workbench.source_caret().is_some() {
             let changed = self

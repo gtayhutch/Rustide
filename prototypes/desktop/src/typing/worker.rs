@@ -1,0 +1,160 @@
+//! One coordinator waits for workspace replies and prepares the view.
+//! The window thread only enqueues input and receives completed pages.
+use super::{Profile, Reply};
+use rustide_editor::{
+    workbench::{SourcePage, TypingRequest},
+    workspace::{CloseChoice, FileError, MAX_FILE_BYTES, RecoveryWorker},
+};
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::PathBuf,
+    sync::mpsc::{self, SyncSender},
+    thread::{self, JoinHandle},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use winit::event_loop::EventLoopProxy;
+
+pub(super) type Job = JoinHandle<Result<(), &'static str>>;
+const NAME: &str = "practice.txt";
+
+// No command-line paths. Refuse collisions, never reuse another session's
+// files, and discard only this synthetic exercise after orderly shutdown.
+pub(super) struct PracticeFiles(pub(super) PathBuf);
+impl PracticeFiles {
+    pub(super) fn create(profile: Profile) -> io::Result<Self> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("rustide-practice-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let files = Self(dir);
+        let project = files.0.join("project");
+        fs::create_dir(&project)?;
+        fs::create_dir(files.0.join("home"))?;
+        let mut file = File::create_new(project.join(NAME))?;
+        let sample = match profile {
+            Profile::Practice => concat!(
+                "\r\nType on the first line or select text to replace it.\r\n\r\n",
+                "Try: café   日本語   مرحبا   👨‍👩‍👧‍👦\r\n",
+                "\tIndent this line with Tab or Shift+Tab.\r\n"
+            )
+            .to_owned(),
+            Profile::Small => "\nShort sample.\n".to_owned(),
+            Profile::Burst => String::new(),
+            Profile::Lines => "\n".to_owned() + &"fn sample() {}\n".repeat(99_998),
+            Profile::Large => {
+                "\n".to_owned() + &format!("{}\n", "x".repeat(255)).repeat(MAX_FILE_BYTES / 256 - 8)
+            }
+        };
+        file.write_all(sample.as_bytes())?;
+        Ok(files)
+    }
+}
+
+impl Drop for PracticeFiles {
+    fn drop(&mut self) {
+        if let (Ok(root), Ok(dir)) = (std::env::temp_dir().canonicalize(), self.0.canonicalize())
+            && dir.parent() == Some(root.as_path())
+            && dir.file_name() == self.0.file_name()
+        {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+pub(super) fn resolve(
+    worker: &RecoveryWorker,
+    request: &TypingRequest,
+    measure: bool,
+) -> Result<SourcePage, Reply> {
+    let sent = std::time::Instant::now();
+    loop {
+        let current = request.clone();
+        match worker.submit(move |s| s.apply_typing(current)) {
+            Ok(reply) => {
+                let input = reply
+                    .recv()
+                    .map_err(|_| Reply::Stopped)?
+                    .map_err(|_| Reply::Refused)?;
+                let received = std::time::Instant::now();
+                let page = input.prepare().map_err(|_| Reply::Stopped)?;
+                if measure {
+                    println!(
+                        "stages {} {}",
+                        received.duration_since(sent).as_micros(),
+                        received.elapsed().as_micros()
+                    );
+                }
+                return Ok(page);
+            }
+            // Only the coordinator may wait. Keep the same binding while the
+            // workspace is full, and do not begin the next request.
+            Err(FileError::QueueFull) => thread::park_timeout(std::time::Duration::from_millis(1)),
+            Err(_) => return Err(Reply::Stopped),
+        }
+    }
+}
+
+pub(super) fn start(
+    profile: Profile,
+    proxy: EventLoopProxy<Reply>,
+) -> Result<(SyncSender<TypingRequest>, Job), &'static str> {
+    let (send, requests) = mpsc::sync_channel(1);
+    let job = thread::Builder::new()
+        .name("rustide-prepare".into())
+        .spawn(move || {
+            let result = serve(profile, &proxy, requests);
+            if result.is_err() {
+                let _ = proxy.send_event(Reply::Stopped);
+            }
+            result
+        })
+        .map_err(|_| "could not start practice worker")?;
+    Ok((send, job))
+}
+
+fn serve(
+    profile: Profile,
+    proxy: &EventLoopProxy<Reply>,
+    requests: mpsc::Receiver<TypingRequest>,
+) -> Result<(), &'static str> {
+    let files = PracticeFiles::create(profile).map_err(|_| "practice setup failed")?;
+    let mut worker = RecoveryWorker::start(files.0.join("project"), files.0.join("home"))
+        .map_err(|_| "practice storage unavailable")?;
+    let (id, input) = worker
+        .submit(|s| {
+            let id = s.open_tab(NAME)?;
+            Ok::<_, FileError>((id, s.typing_input()?))
+        })
+        .map_err(|_| "worker unavailable")?
+        .recv()
+        .map_err(|_| "worker stopped")?
+        .map_err(|_| "practice open failed")?;
+    let initial = input.prepare().map_err(|_| "practice layout failed")?;
+    if proxy.send_event(Reply::Page(Box::new(initial))).is_ok() {
+        for request in requests {
+            let event = match resolve(
+                &worker,
+                &request,
+                matches!(profile, Profile::Small | Profile::Lines | Profile::Large),
+            ) {
+                Ok(page) => Reply::Page(Box::new(page)),
+                Err(e) => e,
+            };
+            if proxy.send_event(event).is_err() {
+                break;
+            }
+        }
+    }
+    worker
+        .submit(move |s| s.close(s.request_close(id)?, CloseChoice::Discard))
+        .map_err(|_| "could not enqueue practice close")?
+        .recv()
+        .map_err(|_| "worker stopped")?
+        .map_err(|_| "practice close failed")?;
+    worker.shutdown().map_err(|_| "practice shutdown failed")?;
+    Ok(())
+}

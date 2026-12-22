@@ -60,7 +60,7 @@ impl SourcePane {
                 Rect::new(w - 136, y, 130, 36),
                 Font::Caption,
                 PAPER,
-                "Read only",
+                self.input_label().unwrap_or("Read only"),
             );
         } else {
             f.launcher();
@@ -103,10 +103,16 @@ impl SourcePane {
         );
         if self.caret.is_some() {
             f.label(
-                Rect::new(w - 200, 56, 184, 52),
+                Rect::new(w - 300, 56, 284, 52),
                 Font::Caption,
                 GREEN,
-                "Ctrl + 1 / 2 / 3    Switch file",
+                if self.typing_blocked() {
+                    "Esc   Discard pending keys and resume"
+                } else if self.input_label().is_some() {
+                    "Practice only   ·   Discarded on close"
+                } else {
+                    "Ctrl + 1 / 2 / 3    Switch file"
+                },
             );
             return;
         }

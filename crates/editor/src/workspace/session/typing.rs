@@ -1,0 +1,41 @@
+//! Input carries a document and a one-use view identity, never a cached Tab.
+use super::{FileError, Session, ViewState};
+use crate::workbench::{TypingInput, TypingRequest};
+use std::sync::Arc;
+
+impl Session {
+    pub fn typing_input(&self) -> Result<TypingInput, FileError> {
+        let id = self.active_tab().ok_or(FileError::NotOpen)?;
+        let item = &self.open[self.index(id)?];
+        Ok(TypingInput {
+            update: None,
+            page: self.source_input(),
+            generation: item.generation.clone(),
+            command: self.command_epoch.clone(),
+        })
+    }
+
+    /// Resolve the live tab here, after all earlier worker requests.
+    pub fn apply_typing(&mut self, request: TypingRequest) -> Result<TypingInput, FileError> {
+        let tab = self.tab(request.id)?;
+        let i = self.command_target(&tab)?;
+        if tab.revision() != request.revision
+            || !Arc::ptr_eq(&self.command_epoch, &request.command)
+            || !Arc::ptr_eq(&self.open[i].generation, &request.generation)
+        {
+            return Err(FileError::StaleView);
+        }
+        // No selection or command state changes before the atomic edit succeeds.
+        self.replace(tab.id(), request.range, &request.text)?;
+        self.open[i].view = ViewState {
+            anchor: request.anchor,
+            cursor: request.cursor,
+            top_byte: request.top,
+            horizontal_columns: 0,
+        };
+        self.invalidate_commands();
+        let mut input = self.typing_input()?;
+        input.update = request.update;
+        Ok(input)
+    }
+}

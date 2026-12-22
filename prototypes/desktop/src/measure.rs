@@ -84,7 +84,11 @@ struct Trial<'a> {
     replies: Receiver<()>,
 }
 
-pub(super) fn run(event_loop: EventLoop<()>, app: App<'_>, mode: Mode) -> Result<(), &'static str> {
+pub(super) fn run(
+    event_loop: EventLoop<typing::Reply>,
+    app: App<'_>,
+    mode: Mode,
+) -> Result<(), &'static str> {
     // One byte per sample. Keep pumping native events even if the observer stalls.
     let (sender, replies) = mpsc::sync_channel(0);
     std::thread::Builder::new()
@@ -118,7 +122,7 @@ pub(super) fn run(event_loop: EventLoop<()>, app: App<'_>, mode: Mode) -> Result
     Ok(())
 }
 
-impl ApplicationHandler for Trial<'_> {
+impl ApplicationHandler<typing::Reply> for Trial<'_> {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

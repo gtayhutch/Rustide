@@ -12,6 +12,8 @@ mod busy;
 mod latency;
 #[cfg(test)]
 mod overlap;
+#[cfg(test)]
+mod typing;
 
 enum Command {
     Run(Box<dyn FnOnce(&mut Session) + Send>),

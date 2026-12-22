@@ -1,0 +1,339 @@
+//! Committed keyboard input. Plan from the acknowledged layout, then let
+//! the session revalidate the binding before changing the document.
+use super::caret::{CaretCommand, MAX_LINE_BYTES, SourceMetrics, SourceRow, State};
+use super::{Error, MAX_BYTES, SourceInput, SourcePage, SourcePane, Target, Workbench};
+use crate::DocumentId;
+use std::{collections::VecDeque, ops::Range, sync::Arc};
+
+const BATCH: usize = 256;
+const CAPACITY: usize = 8192;
+
+#[derive(Debug, PartialEq)]
+pub enum Typing {
+    Insert(String),
+    Delete { forward: bool, word: bool },
+    Newline,
+    Tab,
+    Outdent,
+    Move(CaretCommand, bool),
+}
+
+impl Typing {
+    pub const MAX_INSERT_BYTES: usize = BATCH;
+}
+
+#[derive(Default)]
+pub struct TypingQueue(VecDeque<Typing>);
+
+impl TypingQueue {
+    /// Refuse pressure explicitly. Never evict older input. A movement,
+    /// indentation, newline or deletion always ends an insertion batch.
+    pub fn push(&mut self, input: Typing) -> Result<(), Error> {
+        if let Typing::Insert(value) = &input {
+            validate(value)?;
+            if let Some(Typing::Insert(last)) = self.0.back_mut()
+                && last.len() + value.len() <= BATCH
+            {
+                last.push_str(value);
+                return Ok(());
+            }
+        }
+        if self.0.len() >= CAPACITY {
+            return Err(Error::SourceLimit);
+        }
+        self.0.push_back(input);
+        Ok(())
+    }
+
+    pub fn front(&self) -> Option<&Typing> {
+        self.0.front()
+    }
+    pub fn pop(&mut self) -> Option<Typing> {
+        self.0.pop_front()
+    }
+}
+
+fn validate(s: &str) -> Result<(), Error> {
+    if s.is_empty() || s.len() > BATCH || s.chars().any(char::is_control) {
+        return Err(Error::InvalidSelection);
+    }
+    Ok(())
+}
+
+pub struct TypingInput {
+    pub(crate) page: SourceInput,
+    pub(crate) generation: Arc<()>,
+    pub(crate) command: Arc<()>,
+    pub(crate) update: Option<super::index::Update>,
+}
+
+#[derive(Clone, Copy)]
+pub enum TypingStatus {
+    Ready,
+    Pending,
+    Limit,
+    Refused,
+    Full,
+}
+
+pub(super) struct Binding {
+    id: DocumentId,
+    revision: u64,
+    generation: Arc<()>,
+    command: Arc<()>,
+    status: TypingStatus,
+}
+
+impl Binding {
+    pub(super) fn blocked(&self) -> bool {
+        !matches!(self.status, TypingStatus::Ready | TypingStatus::Pending)
+    }
+    pub(super) fn label(&self, dirty: bool) -> &'static str {
+        match self.status {
+            TypingStatus::Ready if dirty => "Unsaved",
+            TypingStatus::Ready => "Ready",
+            TypingStatus::Pending => "Applying…",
+            TypingStatus::Limit => "Edit too large",
+            TypingStatus::Refused => "Edit refused",
+            TypingStatus::Full => "Input full",
+        }
+    }
+}
+
+impl TypingInput {
+    /// Prepare on the host's background thread. No workbench or renderer
+    /// objects need to cross the window thread boundary.
+    pub fn prepare(self) -> Result<SourcePage, Error> {
+        let (snapshot, _) = self.page.file.as_ref().ok_or(Error::InvalidTabs)?;
+        let binding = Binding {
+            id: snapshot.id(),
+            revision: snapshot.revision(),
+            generation: self.generation,
+            command: self.command,
+            status: TypingStatus::Ready,
+        };
+        let mut page = self.page.prepare_with(|snapshot| match self.update {
+            Some(update) => update.apply(snapshot),
+            None => super::Index::new(snapshot),
+        })?;
+        let pane = page.pane.as_mut().ok_or(Error::InvalidTabs)?;
+        pane.caret = Some(State::default());
+        pane.typing = Some(binding);
+        Ok(page)
+    }
+}
+
+#[derive(Clone)]
+pub struct TypingRequest {
+    pub(crate) update: Option<super::index::Update>,
+    pub(crate) id: DocumentId,
+    pub(crate) revision: u64,
+    pub(crate) generation: Arc<()>,
+    pub(crate) command: Arc<()>,
+    pub(crate) range: Range<usize>,
+    pub(crate) text: String,
+    pub(crate) anchor: usize,
+    pub(crate) cursor: usize,
+    pub(crate) top: usize,
+}
+
+impl Workbench<'_> {
+    pub fn is_typing_view(&self) -> bool {
+        self.caret_pane().is_some_and(|p| p.typing.is_some())
+    }
+
+    pub fn typing_status(&mut self, status: TypingStatus) {
+        if let Some(binding) = self.source.as_mut().and_then(|p| p.typing.as_mut()) {
+            binding.status = status;
+            self.refresh();
+        }
+    }
+
+    pub fn typing_request(
+        &self,
+        input: &Typing,
+        metrics: &mut impl SourceMetrics,
+    ) -> Result<TypingRequest, Error> {
+        if !self.active || self.suspended {
+            return Err(Error::Inactive);
+        }
+        if !self.frame.display.ready() {
+            return Err(Error::Unpresented);
+        }
+        if !matches!(self.frame.focus, Some(Target::SourceLine(_))) {
+            return Err(Error::Hidden);
+        }
+        let pane = self.caret_pane().ok_or(Error::Hidden)?;
+        let binding = pane.typing.as_ref().ok_or(Error::Hidden)?;
+        let mut request = TypingRequest {
+            update: None,
+            id: binding.id,
+            revision: binding.revision,
+            generation: binding.generation.clone(),
+            command: binding.command.clone(),
+            range: pane.position.selection(),
+            text: String::new(),
+            anchor: pane.position.anchor,
+            cursor: pane.position.cursor,
+            top: pane.position.top_byte,
+        };
+        pane.plan(input, metrics, &mut request)?;
+        if pane.index.text().len() - request.range.len() + request.text.len() > MAX_BYTES {
+            return Err(Error::SourceLimit);
+        }
+        request.top = request.top.min(request.range.start);
+        request.update = Some(pane.index.update(request.range.clone()));
+        Ok(request)
+    }
+}
+
+impl SourcePane {
+    fn plan(
+        &self,
+        input: &Typing,
+        metrics: &mut impl SourceMetrics,
+        r: &mut TypingRequest,
+    ) -> Result<(), Error> {
+        let text = self.index.text();
+        let mark = self.selected();
+        let line = self.row(mark.row);
+        let pos = mark.at - line.start;
+        match input {
+            Typing::Insert(s) => {
+                validate(s)?;
+                r.text = s.clone();
+            }
+            Typing::Move(..) => return Err(Error::InvalidSelection),
+            Typing::Newline => {
+                let ending = if line.next > line.end {
+                    &text[line.end..line.next]
+                } else if mark.row > 0 {
+                    let prev = self.row(mark.row - 1);
+                    &text[prev.end..prev.next]
+                } else {
+                    "\n"
+                };
+                if (ending == "\n" && text[..r.range.start].ends_with('\r'))
+                    || (ending == "\r" && text[r.range.end..].starts_with('\n'))
+                {
+                    r.text.push_str("\r\n");
+                } else {
+                    r.text.push_str(ending);
+                }
+            }
+            Typing::Tab if r.range.is_empty() => r.text.push('\t'),
+            Typing::Outdent | Typing::Tab => return self.indent(r, matches!(input, Typing::Tab)),
+            Typing::Delete { forward, word } if r.range.is_empty() => {
+                let other = if *forward && mark.at == line.end {
+                    line.next
+                } else if !forward && pos == 0 {
+                    if mark.row == 0 {
+                        0
+                    } else {
+                        self.row(mark.row - 1).end
+                    }
+                } else {
+                    if line.text.is_none() {
+                        return Err(Error::SourceLimit);
+                    }
+                    let step = metrics.step(line, pos, *forward, *word).byte;
+                    if step > line.end - line.start
+                        || (*forward && step < pos)
+                        || (!forward && step > pos)
+                    {
+                        return Err(Error::InvalidSelection);
+                    }
+                    line.start + step
+                };
+                r.range = mark.at.min(other)..mark.at.max(other);
+            }
+            Typing::Delete { .. } => {}
+        }
+        let first = self.row(self.index.locate(r.range.start).row);
+        let last = self.row(self.index.locate(r.range.end).row);
+        if r.range.len() > 64 * 1024 || first.text.is_none() || last.text.is_none() {
+            return Err(Error::SourceLimit);
+        }
+        let before = text
+            .get(first.start..r.range.start)
+            .ok_or(Error::InvalidSelection)?;
+        let after = text
+            .get(r.range.end..last.end)
+            .ok_or(Error::InvalidSelection)?;
+        r.cursor = r.range.start + r.text.len();
+        if !matches!(input, Typing::Newline) {
+            if before.len() + r.text.len() + after.len() > MAX_LINE_BYTES {
+                return Err(Error::SourceLimit);
+            }
+            // Inserting before an accent or removing a separator can join
+            // previously distinct clusters. Recompute the new trailing edge.
+            let byte = r.cursor - first.start;
+            if byte > 0 && !after.is_empty() {
+                let joined = [before, &r.text, after].concat();
+                let row = SourceRow {
+                    start: 0,
+                    end: joined.len(),
+                    next: joined.len(),
+                    text: Some(&joined),
+                };
+                let edge = metrics.step(row, byte - 1, true, false).byte;
+                if edge < byte || !joined.is_char_boundary(edge) {
+                    return Err(Error::InvalidSelection);
+                }
+                r.cursor = first.start + edge;
+            }
+        }
+        if r.text.is_empty()
+            && text[..r.range.start].ends_with('\r')
+            && text[r.range.end..].starts_with('\n')
+        {
+            r.cursor += 1;
+        }
+        r.anchor = r.cursor;
+        Ok(())
+    }
+
+    // Shift a bounded block as a single reversible replacement, preserving
+    // line endings, selection direction and an excluded final line.
+    fn indent(&self, r: &mut TypingRequest, increase: bool) -> Result<(), Error> {
+        let first = self.index.locate(r.range.start).row;
+        let end = self.index.locate(r.range.end);
+        let last = if !r.range.is_empty() && end.start == end.at {
+            end.row - 1
+        } else {
+            end.row
+        };
+        let start = self.index.start(first);
+        let finish = self.row(last).next;
+        if last - first >= 256 || finish - start > 64 * 1024 {
+            return Err(Error::SourceLimit);
+        }
+        for n in first..=last {
+            let row = self.row(n);
+            let body = row.text.ok_or(Error::SourceLimit)?;
+            let skip = if increase {
+                if body.len() == MAX_LINE_BYTES {
+                    return Err(Error::SourceLimit);
+                }
+                r.text.push('\t');
+                0
+            } else if body.starts_with('\t') {
+                1
+            } else {
+                body.bytes().take(4).take_while(|&b| b == b' ').count()
+            };
+            for (old, new) in [
+                (self.position.anchor, &mut r.anchor),
+                (self.position.cursor, &mut r.cursor),
+            ] {
+                if old >= row.start && (old < row.next || n == last) {
+                    *new = start + r.text.len() + (old - row.start).saturating_sub(skip);
+                }
+            }
+            r.text
+                .push_str(&self.index.text()[row.start + skip..row.next]);
+        }
+        r.range = start..finish;
+        Ok(())
+    }
+}

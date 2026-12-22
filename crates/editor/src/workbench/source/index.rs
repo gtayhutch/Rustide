@@ -6,6 +6,94 @@ use std::sync::Arc;
 
 const STRIDE: usize = 512;
 
+// Share the previous sparse marks without holding an extra text snapshot.
+// Only a validated single replacement can produce an incremental update.
+#[cfg(feature = "local-files")]
+#[derive(Clone)]
+pub(crate) struct Update {
+    marks: Arc<Vec<Mark>>,
+    len: usize,
+    rows: usize,
+    widest: usize,
+    changed: std::ops::Range<usize>,
+}
+
+#[cfg(feature = "local-files")]
+impl Index {
+    pub(super) fn update(&self, changed: std::ops::Range<usize>) -> Update {
+        Update {
+            marks: self.marks.clone(),
+            len: self.text().len(),
+            rows: self.rows,
+            widest: self.widest,
+            changed,
+        }
+    }
+}
+
+#[cfg(feature = "local-files")]
+impl Update {
+    pub(super) fn apply(self, snapshot: Snapshot) -> Index {
+        let text = snapshot.text();
+        let delta = text.len() as isize - self.len as isize;
+        // Start before a possible CR at the splice. Resume copying after
+        // an unaffected line break, where columns and tab stops agree.
+        let prefix = self
+            .marks
+            .partition_point(|m| m.at < self.changed.start)
+            .max(1);
+        let suffix = self.marks.partition_point(|m| m.start <= self.changed.end);
+        let mut marks = Vec::with_capacity(text.len() / STRIDE + 1);
+        marks.extend_from_slice(&self.marks[..prefix]);
+        let mut at = marks[prefix - 1];
+        let stop = self
+            .marks
+            .get(suffix)
+            .map_or(text.len(), |m| m.at.strict_add_signed(delta));
+        let mut widest = self.widest;
+        let mut next = at.at + STRIDE;
+        for c in text[at.at..stop].chars() {
+            at.advance(text, c);
+            widest = widest.max(at.column);
+            if at.at >= next {
+                marks.push(at);
+                next = at.at + STRIDE;
+            }
+        }
+        let mut rows = at.row + 1;
+        if let Some(m) = self.marks.get(suffix) {
+            let lines = at.row as isize - m.row as isize;
+            rows = self.rows.strict_add_signed(lines);
+            for old in &self.marks[suffix..] {
+                let byte = old.at.strict_add_signed(delta);
+                if byte >= next {
+                    if byte - next > STRIDE {
+                        return Index::new(snapshot);
+                    }
+                    marks.push(Mark {
+                        at: byte,
+                        start: old.start.strict_add_signed(delta),
+                        row: old.row.strict_add_signed(lines),
+                        column: old.column,
+                    });
+                    next = byte + STRIDE;
+                }
+            }
+        }
+        if text.len() > next + STRIDE {
+            return Index::new(snapshot);
+        }
+        // Marks remain at least one stride apart. The caret view uses
+        // shaped widths and needs only an upper bound for legacy columns.
+        Index {
+            text: Contents::Text(snapshot.text),
+            marks: Arc::new(marks),
+            rows,
+            widest,
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Mark {
     pub at: usize,
@@ -55,7 +143,7 @@ impl Contents {
 
 pub(super) struct Index {
     text: Contents,
-    marks: Vec<Mark>,
+    marks: Arc<Vec<Mark>>,
     pub rows: usize,
     pub widest: usize,
 }
@@ -87,7 +175,7 @@ impl Index {
         }
         Self {
             text: contents,
-            marks,
+            marks: Arc::new(marks),
             rows: mark.row + 1,
             widest,
         }
@@ -132,6 +220,39 @@ impl Index {
             at: start,
             row,
             column: 0,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "local-files"))]
+#[test]
+fn incremental_splices_agree_with_fresh_indexes_across_strides() {
+    use crate::Document;
+    let mut doc = Document::new(&"α\tA\r\n日\rx\n🙂".repeat(900));
+    let mut index = Index::new(doc.snapshot());
+    for step in 0..180 {
+        let replace = ["x", "\r\n", "e\u{301}", "\t界", "", "\r", "\n"][step % 7];
+        let len = doc.text().len();
+        let from = doc.text().floor_char_boundary((step * 511) % (len + 1));
+        let to = doc.text().ceil_char_boundary((from + step % 15).min(len));
+        let change = index.update(from..to);
+        doc.replace(from..to, replace).unwrap();
+        index = change.apply(doc.snapshot());
+        let check = Index::new(doc.snapshot());
+        assert_eq!(index.rows, check.rows);
+        assert!(index.marks.len() <= doc.text().len() / STRIDE + 1);
+        for row in (0..index.rows).step_by(79).chain([index.rows - 1]) {
+            assert_eq!(index.start(row), check.start(row));
+        }
+        for byte in
+            (0..doc.text().len())
+                .step_by(97)
+                .chain([from, from + replace.len(), doc.text().len()])
+        {
+            let at = doc.text().floor_char_boundary(byte);
+            let a = index.locate(at);
+            let b = check.locate(at);
+            assert_eq!((a.start, a.row, a.column), (b.start, b.row, b.column));
         }
     }
 }

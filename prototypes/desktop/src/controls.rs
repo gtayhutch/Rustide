@@ -12,13 +12,13 @@ type Point = PhysicalPosition<f64>;
 
 #[derive(Default)]
 pub(super) struct Controls {
-    keys: ModifiersState,
+    pub(super) keys: ModifiersState,
     pointer: Option<Point>,
     drag: Option<Point>,
     last: Option<(Instant, Point, u8)>,
 }
 
-fn movement(key: &Key, ctrl: bool) -> Option<CaretCommand> {
+pub(super) fn movement(key: &Key, ctrl: bool) -> Option<CaretCommand> {
     use CaretCommand::*;
     use NamedKey as N;
     let Key::Named(key) = key else { return None };
@@ -45,6 +45,9 @@ fn close(a: Point, b: Point, scale: f64) -> bool {
 
 impl Controls {
     fn switch(&mut self, ui: &mut Workbench<'_>, tab: usize) -> bool {
+        if ui.is_typing_view() {
+            return false;
+        }
         if ui.capture(Input::Cancel).is_err() {
             return false;
         }
@@ -55,6 +58,11 @@ impl Controls {
         self.last = None;
         ui.set_source(page);
         true
+    }
+
+    pub(super) fn cancel_gesture(&mut self) {
+        self.drag = None;
+        self.last = None;
     }
 
     fn press(&mut self, ui: &mut Workbench<'_>, text: &mut Text, now: Instant) -> bool {

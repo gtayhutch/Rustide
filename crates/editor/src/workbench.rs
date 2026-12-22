@@ -23,6 +23,8 @@ pub use source::caret::{
     CaretCommand, CaretStop, MAX_LINE_BYTES, PointAction, SourceMetrics, SourceRow,
 };
 #[cfg(feature = "local-files")]
+pub use source::typing::{Typing, TypingInput, TypingQueue, TypingRequest, TypingStatus};
+#[cfg(feature = "local-files")]
 pub(crate) use source::{CopyDestination, CopyPlan, FileViewInput};
 pub use source::{SourceInput, SourceNotice, SourcePage, SourcePosition};
 pub use surface::{PaintAttempt, PaintResult, PaintWatch};

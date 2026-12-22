@@ -13,6 +13,7 @@ pub mod review;
 pub(super) mod search;
 mod strip;
 mod tabs;
+mod typing;
 mod worker;
 
 use super::{
