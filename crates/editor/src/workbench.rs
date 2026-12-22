@@ -15,7 +15,7 @@ mod source;
 mod surface;
 mod tabs;
 pub use divider::Divider;
-pub use frame::{Font, Frame, Item, Label, Rect, Tile};
+pub use frame::{Font, Frame, Item, Label, Rect, Tile, Viewport};
 pub use pane::{Pane, PaneLayout};
 pub use picker::MAX_FILTER_BYTES;
 pub use source::FileControl;
@@ -130,8 +130,8 @@ pub enum Key {
     Escape,
 }
 
-/// Coordinates are physical pixels relative to the top-left corner. Hosts
-/// must treat negative coordinates as outside, never clamp to the first row.
+/// Coordinates are logical units relative to the top-left corner. Hosts use
+/// Viewport::logical_point for hits and never clamp outside points to a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     /// One committed character for the filter or draft path. The host owns
@@ -309,13 +309,18 @@ impl<'a> Workbench<'a> {
     /// Minimize or failed layout suspends input immediately. The previous
     /// dimensions remain available until a valid resize resumes presentation.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        self.resize_scaled(width, height, 1.0)
+    }
+
+    /// Update physical client dimensions and logical layout as one revision.
+    pub fn resize_scaled(&mut self, width: u32, height: u32, scale: f64) -> Result<(), Error> {
         self.cancel_resolution();
         self.palette = None;
         self.cancel_copy();
         self.reset_wheel();
         self.pressed = None;
         self.cancel_drag();
-        let result = self.frame.resize(width, height, self.preferred);
+        let result = self.frame.resize(width, height, scale, self.preferred);
         self.suspended = result.is_err();
         if self.suspended {
             self.tabs.dismiss();

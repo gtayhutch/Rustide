@@ -196,6 +196,80 @@ fn missing_services_still_navigate_to_the_reference_and_never_gain_a_node() {
 }
 
 #[test]
+fn scaled_layout_and_pointer_edges_agree_at_fractional_sizes() {
+    use rustide_editor::workbench::{PaintResult, Viewport};
+
+    let (_, facts) = fixture(EXAMPLE);
+    let mut ui = Workbench::new(&facts, 840, 460).unwrap();
+    ui.invalidate_surface();
+    for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+        let (w, h) = ((840.0 * scale) as u32 + 1, (460.0 * scale) as u32 + 1);
+        ui.resize_scaled(w, h, scale).unwrap();
+        let grid = ui.frame().viewport();
+        assert_eq!(grid.physical_size(), (w, h));
+        assert_eq!(grid.logical_size(), ui.frame().size());
+        let mut pixels = vec![0; (w * h) as usize];
+        let attempt = ui.take_repaint(&mut pixels).unwrap().unwrap();
+        assert!(!pixels.contains(&0));
+        ui.finish_paint(
+            attempt,
+            PaintResult::FullClient {
+                width: w,
+                height: h,
+            },
+        )
+        .unwrap();
+        let (lw, lh) = grid.logical_size();
+        for x in 0..lw {
+            let r = grid.physical_rect(Rect {
+                x,
+                y: 0,
+                width: 1,
+                height: lh,
+            });
+            assert_eq!(r.height, h);
+            for px in r.x..r.x + r.width {
+                assert_eq!(
+                    grid.logical_point(px as f64 + 0.99, h as f64 - 0.1),
+                    Some((x, lh - 1))
+                );
+            }
+        }
+        for item in ui.frame().items() {
+            let r = grid.physical_rect(item.bounds);
+            let (x, y) = grid
+                .logical_point((r.x + r.width - 1) as f64, (r.y + r.height - 1) as f64)
+                .unwrap();
+            assert_eq!(ui.frame().hit(x, y), Some(item.target));
+        }
+        assert_eq!(grid.logical_point(-0.01, 0.0), None);
+        assert_eq!(grid.logical_point(w as f64, 0.0), None);
+        assert_eq!(grid.logical_point(0.0, f64::NAN), None);
+    }
+    assert!(Viewport::new(5120, 3072, 1.0).is_ok());
+    for scale in [0.0, f64::NAN, f64::INFINITY] {
+        assert!(Viewport::new(800, 600, scale).is_err());
+    }
+}
+
+#[test]
+fn frame_budget_accepts_5k_and_rejects_excess_before_painting() {
+    let (_, facts) = fixture(EXAMPLE);
+    let ui = Workbench::new(&facts, 5120, 2880).unwrap();
+    let mut pixels = vec![0; 5120 * 2880];
+    ui.frame().paint(&mut pixels).unwrap();
+    assert!(pixels.iter().all(|&p| p != 0));
+    assert!(matches!(
+        Workbench::new(&facts, 5120, 3073),
+        Err(Error::Size)
+    ));
+    assert!(matches!(
+        Workbench::new(&facts, u32::MAX, u32::MAX),
+        Err(Error::Size)
+    ));
+}
+
+#[test]
 fn limits_fail_before_writing_and_relayout_keeps_the_focused_row_visible() {
     let mut text = String::from("services:\n  api:\n    depends_on:\n");
     for i in 0..50 {

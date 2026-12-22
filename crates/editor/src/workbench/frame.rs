@@ -15,7 +15,7 @@ pub(super) fn display_char(c: char) -> char {
     }
 }
 
-/// Half-open physical pixel rectangle. Host label drawing clips to this box.
+/// Half-open rectangle. Layout uses logical units until mapped by the viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: u32,
@@ -82,7 +82,87 @@ pub struct Item {
     pub selected: bool,
 }
 
+/// Layout, rasterization and hit testing use the same rounded edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    physical: (u32, u32),
+    logical: (u32, u32),
+    scale: f64,
+}
+
+impl Viewport {
+    /// One full ARGB surface, including 5120 by 2880, without a staging bitmap.
+    pub const MAX_BYTES: u64 = 60 * 1024 * 1024;
+
+    pub fn new(width: u32, height: u32, scale: f64) -> Result<Self, Error> {
+        Self::for_client(width, height, scale)?.ok_or(Error::Size)
+    }
+
+    /// A minimized or temporarily undersized client can wait for a resize.
+    /// An invalid scale or an over-budget allocation must fail before drawing.
+    pub fn for_client(width: u32, height: u32, scale: f64) -> Result<Option<Self>, Error> {
+        if !(1.0..=5.0).contains(&scale)
+            || u64::from(width) * u64::from(height) > Self::MAX_BYTES / 4
+        {
+            return Err(Error::Size);
+        }
+        let units = |n| (f64::from(n) / scale).round() as u32;
+        let logical = (units(width), units(height));
+        if logical.0 < 480 || logical.1 < 320 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            physical: (width, height),
+            logical,
+            scale,
+        }))
+    }
+
+    pub fn physical_size(self) -> (u32, u32) {
+        self.physical
+    }
+    pub fn logical_size(self) -> (u32, u32) {
+        self.logical
+    }
+    pub fn scale(self) -> f64 {
+        self.scale
+    }
+
+    /// Map both endpoints, never independently round a position and a width.
+    pub fn physical_rect(self, rect: Rect) -> Rect {
+        fn edge(n: u32, units: u32, pixels: u32) -> u32 {
+            ((u64::from(n.min(units)) * u64::from(pixels) + u64::from(units / 2))
+                / u64::from(units)) as u32
+        }
+        let x = |n| edge(n, self.logical.0, self.physical.0);
+        let y = |n| edge(n, self.logical.1, self.physical.1);
+        let (left, top) = (x(rect.x), y(rect.y));
+        Rect::new(
+            left,
+            top,
+            x(rect.x.saturating_add(rect.width)) - left,
+            y(rect.y.saturating_add(rect.height)) - top,
+        )
+    }
+
+    /// Invert the half-open edge rule, including fractional-scale boundaries.
+    pub fn logical_point(self, x: f64, y: f64) -> Option<(u32, u32)> {
+        fn index(p: f64, units: u32, pixels: u32) -> Option<u32> {
+            if !(0.0..f64::from(pixels)).contains(&p) {
+                return None;
+            }
+            let end = (p as u64 + 1) * u64::from(units);
+            Some(((end - u64::from(units / 2) - 1) / u64::from(pixels)) as u32)
+        }
+        Some((
+            index(x, self.logical.0, self.physical.0)?,
+            index(y, self.logical.1, self.physical.1)?,
+        ))
+    }
+}
+
 pub struct Frame {
+    viewport: Viewport,
     pub(super) epoch: Arc<()>,
     pub(super) display: Display,
     pub(super) width: u32,
@@ -97,9 +177,10 @@ pub struct Frame {
 
 impl Frame {
     pub(super) fn new(width: u32, height: u32) -> Result<Self, Error> {
-        Self::validate_size(width, height)?;
+        let viewport = Viewport::new(width, height, 1.0)?;
         let divider = Divider::new(width, height, None);
         Ok(Self {
+            viewport,
             epoch: Arc::new(()),
             display: Display::Offline,
             width,
@@ -113,25 +194,19 @@ impl Frame {
         })
     }
 
-    fn validate_size(width: u32, height: u32) -> Result<(), Error> {
-        if !(480..=4096).contains(&width)
-            || !(320..=4096).contains(&height)
-            || width * height > 3840 * 2160
-        {
-            return Err(Error::Size);
-        }
-        Ok(())
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
     }
 
     pub(super) fn resize(
         &mut self,
         width: u32,
         height: u32,
+        scale: f64,
         preferred: Option<u32>,
     ) -> Result<(), Error> {
-        Self::validate_size(width, height)?;
-        self.width = width;
-        self.height = height;
+        self.viewport = Viewport::new(width, height, scale)?;
+        (self.width, self.height) = self.viewport.logical_size();
         self.relayout(preferred);
         Ok(())
     }
@@ -156,6 +231,7 @@ impl Frame {
         self.labels.clear();
     }
 
+    /// Logical layout dimensions. Paint receipts use the physical size.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -269,13 +345,15 @@ impl Frame {
     /// Paint the geometric layer into an exact row-major ARGB8888 buffer.
     /// Overlay the plain-text labels after painting. No host calls or allocation.
     pub fn paint(&self, pixels: &mut [u32]) -> Result<(), Error> {
-        let stride = self.width as usize;
-        if pixels.len() != stride * self.height as usize {
+        let (width, height) = self.viewport.physical_size();
+        let stride = width as usize;
+        if pixels.len() != stride * height as usize {
             return Err(Error::Buffer);
         }
         for tile in &self.tiles {
-            let b = tile.bounds;
-            let r = tile.radius;
+            let b = self.viewport.physical_rect(tile.bounds);
+            let r = ((tile.radius as f64 * self.viewport.scale()).round() as u32)
+                .min(b.width.min(b.height) / 2);
             for dy in 0..b.height {
                 let edge = dy.min(b.height - 1 - dy);
                 // Integer circle test at pixel centers, doubled to avoid fractions.

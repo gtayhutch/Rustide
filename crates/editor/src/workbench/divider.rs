@@ -6,7 +6,7 @@ const MIN_SERVICES: u32 = 160;
 const MIN_CANVAS: u32 = 288;
 const STEP: u32 = 16;
 
-/// The vertical separator's hit band and accessible range in client pixels.
+/// The vertical separator's hit band and accessible range in logical units.
 /// The value is the width of the services pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Divider {

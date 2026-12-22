@@ -127,7 +127,7 @@ impl Workbench<'_> {
         self.in_flight = Some(self.frame.epoch.clone());
         Ok(PaintAttempt {
             id: self.frame.epoch.clone(),
-            size: self.frame.size(),
+            size: self.frame.viewport().physical_size(),
         })
     }
 

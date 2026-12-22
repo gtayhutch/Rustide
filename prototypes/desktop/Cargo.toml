@@ -19,3 +19,4 @@ rustide-editor = { path = "../../crates/editor", default-features = false }
 [target.x86_64-pc-windows-msvc.dependencies]
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "=0.4.8", default-features = false }
+cosmic-text = { version = "=0.19.0", default-features = false, features = ["no_std", "swash"] }

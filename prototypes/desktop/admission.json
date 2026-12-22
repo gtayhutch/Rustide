@@ -1,11 +1,11 @@
 {
-  "scope": "Local Windows prototype displaying synthetic workbench geometry, tabs and panes. No deployment or distribution.",
+  "scope": "Local Windows prototype displaying scaled synthetic workbench geometry and text with a fixed set of installed fonts. No deployment or distribution.",
   "reviewed": "2026-12-22",
   "target": "x86_64-pc-windows-msvc",
   "rust": "1.97.1",
-  "lockfile_sha256": "81056034138eac2cd24c16e6ad4cfbb4778b0cd9c90ce515a172b38ac8609049",
+  "lockfile_sha256": "27b935e5da72c036887e9c86a077c6a311c96c57b8dd422f7d383ee9b9878b90",
   "conditions": [
-    "Synthetic data only. No opening files, credentials, network activity or external services.",
+    "Synthetic workbench data only. Read only the named Windows font files. No workspace files, credentials, network activity or external services.",
     "Create the window as the first COM user on a fresh main thread. Disable drag and drop to avoid the OLE path.",
     "Recheck admission before changing the target, dependencies, features, build inputs or scope."
   ],
@@ -17,24 +17,32 @@
     "winit": [
       "rwh_06"
     ],
-    "softbuffer": []
+    "softbuffer": [],
+    "cosmic-text": [
+      "no_std",
+      "swash"
+    ]
   },
   "default_features_on_direct_dependencies": false,
   "checks": [
-    "Rechecked the workbench scope against the empty window. Lockfile, feature trees, build scripts and in-memory editor profile are unchanged. Both previews embed the same synthetic services.yaml fixture.",
-    "Inspected locked offline Cargo metadata and normal, build and feature trees. No active procedural macros. smol_str forwards std to optional serde only if enabled. Neither serde nor serde_core is in this build.",
-    "Checked all 17 registry archives against Cargo.lock and compared unpacked files with the archives.",
-    "cargo audit --no-fetch found no advisories for the lockfile using the cached database at c5d0516f4."
+    "Inspected locked offline metadata and package and feature trees. The Windows build selects 59 registry packages, six dependency scripts and three derive macros. The earlier 61-package font inventory also contained accesskit and uuid, outside this scope. Optional serde and serde_core are inactive.",
+    "Verified all 59 registry archives against Cargo.lock and compared their unpacked source files with the archives.",
+    "cargo audit --no-fetch at c5d0516f4 found one unmaintained package and no known vulnerability in this lockfile."
   ],
   "build_scripts_read": {
     "rustide-desktop": "build.rs checks the target and emits MSVC linker flags for ../gpui/windows.manifest.",
     "winit 0.30.13": "build.rs and cfg_aliases 0.2.2 src/lib.rs use Cargo environment variables and emit platform configuration.",
-    "windows_x86_64_msvc 0.52.6": "build.rs emits the bundled import library search path."
+    "windows_x86_64_msvc 0.52.6": "build.rs emits the bundled import library search path.",
+    "libm 0.2.16": "build.rs and configure.rs inspect Cargo feature, target and optimization settings and emit compiler settings.",
+    "proc-macro2 1.0.107": "build.rs checks rustc version and compiles three bundled Span probes with rustc for metadata only. Creates and removes OUT_DIR/probe. No compiler wrapper or bootstrap override configured.",
+    "quote 1.0.47": "build.rs invokes Cargo rustc --version for diagnostic configuration.",
+    "slotmap 1.1.1": "build.rs uses version_check 0.9.5 to query rustc --verbose --version and emit compiler configuration."
   },
   "release_blockers": [
     "winit Windows taskbar code ignores CoInitializeEx failure and later calls CoUninitialize. Initializing first is a precondition, not proof of success. Taskbar object ownership needs review.",
     "softbuffer Win32 bitmap selection, deletion on resize and unchecked presentation failures need native resource tests and resolution.",
-    "Full safe-interface, unsafe internals, provenance and license reviews remain open. Frozen cargo vet lacks deployment evidence for 15 active packages. Only windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted."
+    "RUSTSEC-2026-0192: ttf-parser 0.25.1 via fontdb 0.23.0 is unmaintained. Only the fixed installed font set is in scope. Recheck cosmic-text for migration to a maintained parser before release.",
+    "Deployment review remains incomplete for 57 of 59 active packages according to frozen cargo vet. Only windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted. Review transitive unsafe code, generated trait invariants, provenance, resource bounds and licenses before release."
   ],
   "registry_packages": [
     {
@@ -43,19 +51,119 @@
       "license": "MIT OR Apache-2.0"
     },
     {
+      "name": "bytemuck",
+      "version": "1.25.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "bytemuck_derive",
+        "derive",
+        "extern_crate_alloc",
+        "min_const_generics"
+      ]
+    },
+    {
+      "name": "bytemuck_derive",
+      "version": "1.12.1",
+      "license": "Zlib OR Apache-2.0 OR MIT"
+    },
+    {
       "name": "cfg_aliases",
       "version": "0.2.2",
       "license": "MIT"
     },
     {
+      "name": "core_maths",
+      "version": "0.1.1",
+      "license": "MIT"
+    },
+    {
+      "name": "cosmic-text",
+      "version": "0.19.0",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "core_maths",
+        "hashbrown",
+        "no_std",
+        "swash"
+      ]
+    },
+    {
       "name": "cursor-icon",
       "version": "1.2.0",
-      "license": "MIT OR Apache-2.0 OR Zlib"
+      "license": "MIT OR Apache-2.0 OR Zlib",
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ]
     },
     {
       "name": "dpi",
       "version": "0.1.2",
-      "license": "Apache-2.0 AND MIT"
+      "license": "Apache-2.0 AND MIT",
+      "features": [
+        "default",
+        "std"
+      ]
+    },
+    {
+      "name": "font-types",
+      "version": "0.11.3",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "bytemuck"
+      ]
+    },
+    {
+      "name": "font-types",
+      "version": "0.12.7",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "bytemuck"
+      ]
+    },
+    {
+      "name": "fontdb",
+      "version": "0.23.0",
+      "license": "MIT"
+    },
+    {
+      "name": "harfrust",
+      "version": "0.5.2",
+      "license": "MIT"
+    },
+    {
+      "name": "hashbrown",
+      "version": "0.17.2",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "libm",
+      "version": "0.2.16",
+      "license": "MIT",
+      "features": [
+        "arch",
+        "default"
+      ]
+    },
+    {
+      "name": "linebender_resource_handle",
+      "version": "0.1.1",
+      "license": "Apache-2.0 OR MIT"
+    },
+    {
+      "name": "log",
+      "version": "0.4.35",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "once_cell",
+      "version": "1.21.4",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "alloc",
+        "race"
+      ]
     },
     {
       "name": "pin-project-lite",
@@ -63,19 +171,163 @@
       "license": "Apache-2.0 OR MIT"
     },
     {
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "proc-macro"
+      ]
+    },
+    {
+      "name": "quote",
+      "version": "1.0.47",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "proc-macro"
+      ]
+    },
+    {
+      "name": "rangemap",
+      "version": "1.10.0",
+      "license": "MIT/Apache-2.0"
+    },
+    {
       "name": "raw-window-handle",
       "version": "0.6.2",
-      "license": "MIT OR Apache-2.0 OR Zlib"
+      "license": "MIT OR Apache-2.0 OR Zlib",
+      "features": [
+        "alloc",
+        "std"
+      ]
+    },
+    {
+      "name": "read-fonts",
+      "version": "0.37.0",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "libm"
+      ]
+    },
+    {
+      "name": "read-fonts",
+      "version": "0.47.0",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "libm"
+      ]
+    },
+    {
+      "name": "rustc-hash",
+      "version": "2.1.5",
+      "license": "Apache-2.0 OR MIT"
+    },
+    {
+      "name": "self_cell",
+      "version": "1.3.0",
+      "license": "Apache-2.0 OR GPL-2.0-only"
+    },
+    {
+      "name": "skrifa",
+      "version": "0.40.0",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "libm"
+      ]
+    },
+    {
+      "name": "skrifa",
+      "version": "0.50.0",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "libm"
+      ]
+    },
+    {
+      "name": "slotmap",
+      "version": "1.1.1",
+      "license": "Zlib"
+    },
+    {
+      "name": "smallvec",
+      "version": "1.16.7",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "const_generics",
+        "union"
+      ]
     },
     {
       "name": "smol_str",
       "version": "0.2.2",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "std"
+      ]
+    },
+    {
+      "name": "smol_str",
+      "version": "0.3.7",
       "license": "MIT OR Apache-2.0"
     },
     {
       "name": "softbuffer",
       "version": "0.4.8",
       "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "stable_deref_trait",
+      "version": "1.2.1",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "alloc"
+      ]
+    },
+    {
+      "name": "swash",
+      "version": "0.2.11",
+      "license": "Apache-2.0 OR MIT",
+      "features": [
+        "libm",
+        "render",
+        "scale"
+      ]
+    },
+    {
+      "name": "syn",
+      "version": "3.0.10",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "clone-impls",
+        "default",
+        "derive",
+        "extra-traits",
+        "fold",
+        "parsing",
+        "printing",
+        "proc-macro",
+        "visit"
+      ]
+    },
+    {
+      "name": "synstructure",
+      "version": "0.14.0",
+      "license": "MIT",
+      "features": [
+        "default",
+        "proc-macro"
+      ]
+    },
+    {
+      "name": "tinyvec",
+      "version": "1.13.3",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "alloc",
+        "default"
+      ]
     },
     {
       "name": "tracing",
@@ -88,9 +340,50 @@
       "license": "MIT"
     },
     {
+      "name": "ttf-parser",
+      "version": "0.25.1",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "apple-layout",
+        "core_maths",
+        "glyph-names",
+        "no-std-float",
+        "opentype-layout",
+        "variable-fonts"
+      ]
+    },
+    {
+      "name": "unicode-bidi",
+      "version": "0.3.18",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "hardcoded-data"
+      ]
+    },
+    {
+      "name": "unicode-ident",
+      "version": "1.0.27",
+      "license": "(MIT OR Apache-2.0) AND Unicode-3.0"
+    },
+    {
+      "name": "unicode-linebreak",
+      "version": "0.1.5",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "unicode-script",
+      "version": "0.5.9",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
       "name": "unicode-segmentation",
       "version": "1.14.0",
       "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "version_check",
+      "version": "0.9.5",
+      "license": "MIT/Apache-2.0"
     },
     {
       "name": "windows-link",
@@ -100,12 +393,56 @@
     {
       "name": "windows-sys",
       "version": "0.52.0",
-      "license": "MIT OR Apache-2.0"
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "Win32",
+        "Win32_Devices",
+        "Win32_Devices_HumanInterfaceDevice",
+        "Win32_Foundation",
+        "Win32_Globalization",
+        "Win32_Graphics",
+        "Win32_Graphics_Dwm",
+        "Win32_Graphics_Gdi",
+        "Win32_Media",
+        "Win32_Security",
+        "Win32_System",
+        "Win32_System_Com",
+        "Win32_System_Com_StructuredStorage",
+        "Win32_System_LibraryLoader",
+        "Win32_System_Ole",
+        "Win32_System_SystemInformation",
+        "Win32_System_SystemServices",
+        "Win32_System_Threading",
+        "Win32_System_WindowsProgramming",
+        "Win32_UI",
+        "Win32_UI_Accessibility",
+        "Win32_UI_Controls",
+        "Win32_UI_HiDpi",
+        "Win32_UI_Input",
+        "Win32_UI_Input_Ime",
+        "Win32_UI_Input_KeyboardAndMouse",
+        "Win32_UI_Input_Pointer",
+        "Win32_UI_Input_Touch",
+        "Win32_UI_Shell",
+        "Win32_UI_TextServices",
+        "Win32_UI_WindowsAndMessaging",
+        "default"
+      ]
     },
     {
       "name": "windows-sys",
       "version": "0.61.2",
-      "license": "MIT OR Apache-2.0"
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "Win32",
+        "Win32_Foundation",
+        "Win32_Graphics",
+        "Win32_Graphics_Gdi",
+        "Win32_UI",
+        "Win32_UI_Shell",
+        "Win32_UI_WindowsAndMessaging",
+        "default"
+      ]
     },
     {
       "name": "windows-targets",
@@ -120,7 +457,65 @@
     {
       "name": "winit",
       "version": "0.30.13",
-      "license": "Apache-2.0"
+      "license": "Apache-2.0",
+      "features": [
+        "rwh_06"
+      ]
+    },
+    {
+      "name": "yazi",
+      "version": "0.2.2",
+      "license": "Apache-2.0 OR MIT"
+    },
+    {
+      "name": "yoke",
+      "version": "0.8.4",
+      "license": "Unicode-3.0",
+      "features": [
+        "alloc",
+        "default",
+        "derive",
+        "zerofrom"
+      ]
+    },
+    {
+      "name": "yoke-derive",
+      "version": "0.8.4",
+      "license": "Unicode-3.0"
+    },
+    {
+      "name": "zeno",
+      "version": "0.3.3",
+      "license": "Apache-2.0 OR MIT",
+      "features": [
+        "eval",
+        "libm"
+      ]
+    },
+    {
+      "name": "zerofrom",
+      "version": "0.1.8",
+      "license": "Unicode-3.0",
+      "features": [
+        "alloc",
+        "derive"
+      ]
+    },
+    {
+      "name": "zerofrom-derive",
+      "version": "0.1.8",
+      "license": "Unicode-3.0"
     }
+  ],
+  "macros_reviewed": {
+    "bytemuck_derive 1.12.1": "Token expansion for third-party layout traits, including unsafe implementations and bit-pattern checks.",
+    "yoke-derive 0.8.4": "Yokeable can generate unsafe lifetime conversions for third-party borrowed data.",
+    "zerofrom-derive 0.1.8": "Generates value conversions from borrowed input. No filesystem, process or network use identified in these derive entry points."
+  },
+  "font_boundary": [
+    "Read consola.ttf and segoeui.ttf from C:\\Windows\\Fonts. Optional files there are segoeuib.ttf, YuGothR.ttc and seguiemj.ttf. Do not redistribute fonts.",
+    "At most 16 MiB of input per font file, 4096 UTF-8 bytes per shaped label, 1024 cached glyph images with 8 MiB total retained image capacity, and 60 MiB per pixel buffer. These are individual limits, not a process memory bound.",
+    "Use only the safe fontdb binary-source API, FontSystem, Buffer shaping, layout and Swash glyph rasterization. Keep the owned font data and caches on the rendering thread. No font discovery, file mapping, native font bindings or cosmic-text editor.",
+    "Font storage uses self-referential and borrowed font tables. Third-party unsafe lifetime, layout and rasterization internals are not certified for untrusted input. Bound font bytes, label input and retained glyph images."
   ]
 }

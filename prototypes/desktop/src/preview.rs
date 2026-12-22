@@ -1,4 +1,5 @@
 //! Synthetic data and the synchronous transfer of a single workbench frame.
+use crate::text::Text;
 use std::ops::DerefMut;
 
 use rustide_editor::{
@@ -20,10 +21,10 @@ pub fn analysis() -> Result<Analysis, &'static str> {
 
 pub fn workbench(facts: &Analysis, size: PhysicalSize<u32>) -> Result<Workbench<'_>, &'static str> {
     let files = [
-        ("src/main.rs", true),
+        ("src/café.rs", true),
         ("compose.yaml", true),
-        ("src/routes.rs", false),
-        ("tests/checkout.rs", false),
+        ("src/日本語.rs", false),
+        ("tests/مرحبا 🙂", false),
     ];
     let mut ui =
         Workbench::new(facts, size.width, size.height).map_err(|_| "workbench creation failed")?;
@@ -32,14 +33,16 @@ pub fn workbench(facts: &Analysis, size: PhysicalSize<u32>) -> Result<Workbench<
     Ok(ui)
 }
 
-/// The callback consumes the buffer and samples the client size after submission.
-/// A resize during submission needs a fresh frame. A failed submission stops the host.
+/// The callback consumes the buffer and samples the client size and display scale.
+/// A change needs a fresh frame. A failed submission stops the host.
 pub fn paint<B: DerefMut<Target = [u32]>>(
     ui: &mut Workbench<'_>,
+    text: &mut Text,
     mut pixels: B,
-    submit: impl FnOnce(B) -> Result<PhysicalSize<u32>, &'static str>,
+    submit: impl FnOnce(B) -> Result<(PhysicalSize<u32>, f64), &'static str>,
 ) -> Result<bool, &'static str> {
-    let (width, height) = ui.frame().size();
+    let view = ui.frame().viewport();
+    let (width, height) = view.physical_size();
     // Transfers are synchronous. Even a clean view must redraw on OS exposure.
     let attempt = match ui.take_repaint(&mut pixels) {
         Ok(Some(attempt)) => attempt,
@@ -48,12 +51,13 @@ pub fn paint<B: DerefMut<Target = [u32]>>(
             .map_err(|_| "workbench redraw failed")?,
         Err(_) => return Err("workbench paint failed"),
     };
+    text.draw(ui.frame(), &mut pixels);
     for pixel in &mut *pixels {
         *pixel &= 0x00ff_ffff;
     }
     let submitted = submit(pixels);
     // softbuffer does not check the native copy result. This only confirms submission.
-    let result = if submitted == Ok(PhysicalSize::new(width, height)) {
+    let result = if submitted == Ok((PhysicalSize::new(width, height), view.scale())) {
         PaintResult::FullClient { width, height }
     } else {
         PaintResult::Failed
