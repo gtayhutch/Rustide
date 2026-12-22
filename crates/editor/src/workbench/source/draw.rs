@@ -49,7 +49,7 @@ impl SourcePane {
                 Font::Caption,
                 PAPER,
                 if self.input_label().is_some() {
-                    "Ctrl + Z  Undo    ·    Ctrl + Y  Redo    ·    Shift  Select"
+                    "Ctrl+C  Copy    ·    Ctrl+X  Cut    ·    Ctrl+V  Paste"
                 } else if self.caret.is_some() {
                     "Shift  Select    ·    Ctrl + ← →  Word    ·    PgUp / PgDn  Page"
                 } else {

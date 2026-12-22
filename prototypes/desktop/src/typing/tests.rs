@@ -6,6 +6,34 @@ use rustide_editor::{
 use std::{fs, time::Duration};
 
 #[test]
+fn clipboard_shortcuts_require_a_fresh_plain_ctrl_press() {
+    let ctrl = ModifiersState::CONTROL;
+    for k in ["c", "X", "v"] {
+        let logical = Key::Character(k.into());
+        assert!(key(&logical, None, ctrl, false, false).unwrap().is_some());
+        for (keys, synthetic, repeat) in [
+            (ctrl, true, false),
+            (ctrl, false, true),
+            (ctrl | ModifiersState::SHIFT, false, false),
+            (ctrl | ModifiersState::SUPER, false, false),
+        ] {
+            assert_eq!(key(&logical, None, keys, synthetic, repeat).unwrap(), None);
+        }
+        assert_eq!(
+            key(
+                &logical,
+                Some("ł"),
+                ctrl | ModifiersState::ALT,
+                false,
+                false
+            )
+            .unwrap(),
+            Some(Typing::Insert("ł".into()))
+        );
+    }
+}
+
+#[test]
 fn altgr_typing_shortcuts_and_repeats_use_separate_paths() {
     let ctrl = ModifiersState::CONTROL;
     let altgr = ctrl | ModifiersState::ALT;
@@ -298,7 +326,8 @@ fn japanese_preedit_tracks_the_caret_and_only_commit_reaches_the_worker() {
     let request = rx.try_recv().unwrap();
     assert!(rx.try_recv().is_err());
     let page = worker::resolve(&worker, &request, false).ok().unwrap();
-    host.receive(Reply::Page(Box::new(page)), &mut ui).unwrap();
+    host.receive(Reply::Page(Box::new(page)), &mut ui, &mut text)
+        .unwrap();
     assert_eq!(ui.source_row(0).unwrap().text, Some("日本"));
     assert_eq!(ui.source_position().unwrap().cursor, 6);
     ime(Ime::Enabled, &mut host, &mut ui, &mut text);

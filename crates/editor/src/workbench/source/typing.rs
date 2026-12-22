@@ -9,9 +9,24 @@ use std::{collections::VecDeque, ops::Range, sync::Arc, time::Duration};
 const BATCH: usize = 256;
 const CAPACITY: usize = 8192;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipboardCommand {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// Issued for one acknowledged selection. The host holds this on the UI
+/// thread while the native transfer runs. Only completion can yield an edit.
+pub struct ClipboardTarget {
+    command: ClipboardCommand,
+    request: TypingRequest,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Typing {
     Insert(String),
+    Clipboard(ClipboardCommand),
     Delete { forward: bool, word: bool },
     Newline,
     Tab,
@@ -23,6 +38,7 @@ pub enum Typing {
 
 impl Typing {
     pub const MAX_INSERT_BYTES: usize = BATCH;
+    pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 }
 
 #[derive(Default)]
@@ -61,6 +77,12 @@ impl TypingQueue {
         self.boundary = true;
     }
 
+    pub fn cancel_clipboard(&mut self) {
+        self.pending
+            .retain(|(key, _)| !matches!(key, Typing::Clipboard(_)));
+        self.end_run();
+    }
+
     pub fn front(&self) -> Option<(&Typing, KeyTime)> {
         self.pending.front().map(|(key, time)| (key, *time))
     }
@@ -90,6 +112,12 @@ pub enum TypingStatus {
     Limit,
     Refused,
     Full,
+    Copied,
+    NoSelection,
+    ClipboardFailed,
+    ClipboardLimit,
+    ClipboardCancelled,
+    ClipboardPending,
 }
 
 pub(super) struct Binding {
@@ -104,7 +132,10 @@ pub(super) struct Binding {
 
 impl Binding {
     pub(super) fn blocked(&self) -> bool {
-        !matches!(self.status, TypingStatus::Ready | TypingStatus::Pending)
+        matches!(
+            self.status,
+            TypingStatus::Limit | TypingStatus::Refused | TypingStatus::Full
+        )
     }
     pub(super) fn label(&self, dirty: bool) -> &'static str {
         match self.status {
@@ -114,6 +145,12 @@ impl Binding {
             TypingStatus::Limit => "Edit too large",
             TypingStatus::Refused => "Edit refused",
             TypingStatus::Full => "Input full",
+            TypingStatus::Copied => "Copied",
+            TypingStatus::NoSelection => "Select text first",
+            TypingStatus::ClipboardFailed => "Clipboard failed",
+            TypingStatus::ClipboardLimit => "Text too large",
+            TypingStatus::ClipboardCancelled => "Cancelled",
+            TypingStatus::ClipboardPending => "Esc cancels",
         }
     }
 }
@@ -271,12 +308,10 @@ impl Workbench<'_> {
         }
     }
 
-    pub fn typing_request(
+    fn typing_context(
         &self,
-        input: &Typing,
         time: impl Into<KeyTime>,
-        metrics: &mut impl SourceMetrics,
-    ) -> Result<TypingRequest, Error> {
+    ) -> Result<(&SourcePane, TypingRequest), Error> {
         if !self.active || self.suspended {
             return Err(Error::Inactive);
         }
@@ -291,7 +326,7 @@ impl Workbench<'_> {
         let mut time = time.into();
         time.boundary |= binding.navigated;
         let before = (pane.position.anchor, pane.position.cursor);
-        let mut request = TypingRequest {
+        let request = TypingRequest {
             keys: Keys {
                 run: None,
                 time,
@@ -310,6 +345,16 @@ impl Workbench<'_> {
             cursor: pane.position.cursor,
             top: pane.position.top_byte,
         };
+        Ok((pane, request))
+    }
+
+    pub fn typing_request(
+        &self,
+        input: &Typing,
+        time: impl Into<KeyTime>,
+        metrics: &mut impl SourceMetrics,
+    ) -> Result<TypingRequest, Error> {
+        let (pane, mut request) = self.typing_context(time)?;
         match input {
             Typing::Undo => request.history = Some(crate::Direction::Backward),
             Typing::Redo => request.history = Some(crate::Direction::Forward),
@@ -319,17 +364,137 @@ impl Workbench<'_> {
             return Ok(request);
         }
         pane.plan(input, metrics, &mut request)?;
-        request.keys.after = (request.anchor, request.cursor);
-        if pane.index.text().len() - request.range.len() + request.text.len() > MAX_BYTES {
+        pane.finish_request(request)
+    }
+
+    /// Copy and cut require a selection. Validate a cut's deletion before
+    /// allowing the host to replace anything on the system clipboard.
+    pub fn begin_clipboard(
+        &self,
+        command: ClipboardCommand,
+        metrics: &mut impl SourceMetrics,
+    ) -> Result<(ClipboardTarget, Option<String>), Error> {
+        let (pane, mut request) = self.typing_context(Duration::ZERO)?;
+        if !self.accepts_composition() || self.composition().is_some() {
+            return Err(Error::Inactive);
+        }
+        if request.range.len() > Typing::MAX_CLIPBOARD_BYTES {
             return Err(Error::SourceLimit);
         }
-        request.top = request.top.min(request.range.start);
-        request.update = Some(pane.index.update(request.range.clone()));
-        Ok(request)
+        let output = if command == ClipboardCommand::Paste {
+            None
+        } else {
+            let selected = pane
+                .index
+                .text()
+                .get(request.range.clone())
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .ok_or(Error::InvalidSelection)?;
+            if command == ClipboardCommand::Cut {
+                pane.check_replacement(&mut request, metrics)?;
+                request = pane.finish_request(request)?;
+            }
+            Some(selected.to_owned())
+        };
+        Ok((ClipboardTarget { command, request }, output))
+    }
+
+    /// Only call after a successful transfer and close. A changed selection,
+    /// tab, composition or view invalidates the entire transfer.
+    pub fn finish_clipboard(
+        &self,
+        target: ClipboardTarget,
+        input: Option<&str>,
+        metrics: &mut impl SourceMetrics,
+    ) -> Result<Option<TypingRequest>, Error> {
+        let (pane, mut current) = self.typing_context(Duration::ZERO)?;
+        let original = target.request;
+        if !self.accepts_composition()
+            || self.composition().is_some()
+            || current.id != original.id
+            || current.revision != original.revision
+            || !Arc::ptr_eq(&current.generation, &original.generation)
+            || !Arc::ptr_eq(&current.command, &original.command)
+            || current.keys.before != original.keys.before
+        {
+            return Err(Error::Stale);
+        }
+        match (target.command, input) {
+            (ClipboardCommand::Copy, None) => Ok(None),
+            (ClipboardCommand::Cut, None) => Ok(Some(original)),
+            (ClipboardCommand::Paste, Some(text)) => {
+                pane.paste(text, &mut current)?;
+                pane.check_replacement(&mut current, metrics)?;
+                pane.finish_request(current).map(Some)
+            }
+            _ => Err(Error::InvalidSelection),
+        }
     }
 }
 
 impl SourcePane {
+    fn finish_request(&self, mut request: TypingRequest) -> Result<TypingRequest, Error> {
+        request.keys.after = (request.anchor, request.cursor);
+        if self.index.text().len() - request.range.len() + request.text.len() > MAX_BYTES {
+            return Err(Error::SourceLimit);
+        }
+        request.top = request.top.min(request.range.start);
+        request.update = Some(self.index.update(request.range.clone()));
+        Ok(request)
+    }
+
+    fn line_ending(&self) -> &str {
+        let n = self.selected().row;
+        let mut line = self.row(n);
+        if line.next == line.end && n > 0 {
+            line = self.row(n - 1);
+        }
+        if line.next == line.end {
+            "\n"
+        } else {
+            &self.index.text()[line.end..line.next]
+        }
+    }
+
+    fn paste(&self, input: &str, r: &mut TypingRequest) -> Result<(), Error> {
+        if input.len() > Typing::MAX_CLIPBOARD_BYTES {
+            return Err(Error::SourceLimit);
+        }
+        if input.is_empty()
+            || input
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+        {
+            return Err(Error::InvalidSelection);
+        }
+        let ending = self.line_ending();
+        let text = self.index.text();
+        let mut chars = input.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' || c == '\n' {
+                if c == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                // Do not merge an inserted break with an untouched CR or LF.
+                if (ending == "\n" && r.text.is_empty() && text[..r.range.start].ends_with('\r'))
+                    || (ending == "\r"
+                        && chars.peek().is_none()
+                        && text[r.range.end..].starts_with('\n'))
+                {
+                    r.text.push_str("\r\n");
+                } else {
+                    r.text.push_str(ending);
+                }
+            } else {
+                r.text.push(c);
+            }
+            if r.text.len() > Typing::MAX_CLIPBOARD_BYTES {
+                return Err(Error::SourceLimit);
+            }
+        }
+        Ok(())
+    }
+
     fn plan(
         &self,
         input: &Typing,
@@ -348,16 +513,11 @@ impl SourcePane {
                     r.keys.run = Some(Run::Insert);
                 }
             }
-            Typing::Move(..) | Typing::Undo | Typing::Redo => return Err(Error::InvalidSelection),
+            Typing::Move(..) | Typing::Undo | Typing::Redo | Typing::Clipboard(_) => {
+                return Err(Error::InvalidSelection);
+            }
             Typing::Newline => {
-                let ending = if line.next > line.end {
-                    &text[line.end..line.next]
-                } else if mark.row > 0 {
-                    let prev = self.row(mark.row - 1);
-                    &text[prev.end..prev.next]
-                } else {
-                    "\n"
-                };
+                let ending = self.line_ending();
                 if (ending == "\n" && text[..r.range.start].ends_with('\r'))
                     || (ending == "\r" && text[r.range.end..].starts_with('\n'))
                 {
@@ -397,9 +557,21 @@ impl SourcePane {
             }
             Typing::Delete { .. } => {}
         }
+        self.check_replacement(r, metrics)
+    }
+
+    fn check_replacement(
+        &self,
+        r: &mut TypingRequest,
+        metrics: &mut impl SourceMetrics,
+    ) -> Result<(), Error> {
+        let text = self.index.text();
         let first = self.row(self.index.locate(r.range.start).row);
         let last = self.row(self.index.locate(r.range.end).row);
-        if r.range.len() > 64 * 1024 || first.text.is_none() || last.text.is_none() {
+        if r.range.len() > Typing::MAX_CLIPBOARD_BYTES
+            || first.text.is_none()
+            || last.text.is_none()
+        {
             return Err(Error::SourceLimit);
         }
         let before = text
@@ -409,15 +581,23 @@ impl SourcePane {
             .get(r.range.end..last.end)
             .ok_or(Error::InvalidSelection)?;
         r.cursor = r.range.start + r.text.len();
-        if !matches!(input, Typing::Newline) {
-            if before.len() + r.text.len() + after.len() > MAX_LINE_BYTES {
+        let mut prefix = before;
+        let mut parts = r.text.split(['\r', '\n']).peekable();
+        while let Some(part) = parts.next() {
+            let final_line = parts.peek().is_none();
+            if prefix.len() + part.len() + if final_line { after.len() } else { 0 } > MAX_LINE_BYTES
+            {
                 return Err(Error::SourceLimit);
+            }
+            if !final_line {
+                prefix = "";
+                continue;
             }
             // Inserting before an accent or removing a separator can join
             // previously distinct clusters. Recompute the new trailing edge.
-            let byte = r.cursor - first.start;
+            let byte = prefix.len() + part.len();
             if byte > 0 && !after.is_empty() {
-                let joined = [before, &r.text, after].concat();
+                let joined = [prefix, part, after].concat();
                 let row = SourceRow {
                     start: 0,
                     end: joined.len(),
@@ -428,7 +608,7 @@ impl SourcePane {
                 if edge < byte || !joined.is_char_boundary(edge) {
                     return Err(Error::InvalidSelection);
                 }
-                r.cursor = first.start + edge;
+                r.cursor += edge - byte;
             }
         }
         if r.text.is_empty()

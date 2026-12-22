@@ -7,7 +7,7 @@ mod preview;
 mod text;
 mod typing;
 
-use std::{num::NonZeroU32, rc::Rc};
+use std::{num::NonZeroU32, sync::Arc};
 
 use rustide_editor::workbench::{Viewport, Workbench};
 use softbuffer::{Context, Surface};
@@ -83,20 +83,27 @@ impl App<'_> {
 impl ApplicationHandler<typing::Reply> for App<'_> {
     fn user_event(&mut self, el: &ActiveEventLoop, reply: typing::Reply) {
         let Some(host) = &mut self.typing else { return };
+        if matches!(reply, typing::Reply::Clipboard(_))
+            && self.client.as_ref().is_none_or(|c| !c.window.has_focus())
+        {
+            host.cancel_clipboard(&mut self.workbench);
+        }
         self.controls.cancel_gesture();
         // Only the isolated timing driver injects input without OS focus.
         if host.measuring() {
             self.workbench.set_active(true);
         }
-        let result = host.receive(reply, &mut self.workbench).and_then(|_| {
-            if let Some(client) = &mut self.client {
-                let submitted = client.paint(&mut self.workbench, &mut self.text)?;
-                if host.measuring() && !submitted {
-                    return Err("unstable timing frame");
+        let result = host
+            .receive(reply, &mut self.workbench, &mut self.text)
+            .and_then(|_| {
+                if let Some(client) = &mut self.client {
+                    let submitted = client.paint(&mut self.workbench, &mut self.text)?;
+                    if host.measuring() && !submitted {
+                        return Err("unstable timing frame");
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
         if let Err(e) = result {
             self.failure = Some(e);
             self.shutdown(el);
@@ -139,8 +146,10 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
             return;
         }
         if let Some(host) = &mut self.typing {
-            if matches!(event, WindowEvent::CloseRequested) && host.waiting() && !host.measuring() {
-                host.closing = true;
+            if matches!(event, WindowEvent::CloseRequested)
+                && !host.measuring()
+                && host.begin_close(&mut self.workbench)
+            {
                 return;
             }
             if matches!(
@@ -228,8 +237,8 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
 
 // Keep the window alive through surface teardown, all on the event-loop thread.
 struct Client {
-    surface: Surface<OwnedDisplayHandle, Rc<Window>>,
-    window: Rc<Window>,
+    surface: Surface<OwnedDisplayHandle, Arc<Window>>,
+    window: Arc<Window>,
     ime_allowed: bool,
     ime_area: Option<rustide_editor::workbench::Rect>,
 }
@@ -272,7 +281,7 @@ impl Client {
             ));
         // Window creation must be the first COM user on this fresh main thread.
         // winit 0.30.13's taskbar code assumes COM initialization succeeded.
-        let window = Rc::new(
+        let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .map_err(|_| "window creation failed")?,
@@ -280,7 +289,7 @@ impl Client {
         let context = Context::new(event_loop.owned_display_handle())
             .map_err(|_| "display context creation failed")?;
         let surface =
-            Surface::new(&context, Rc::clone(&window)).map_err(|_| "surface creation failed")?;
+            Surface::new(&context, Arc::clone(&window)).map_err(|_| "surface creation failed")?;
         let mut client = Self {
             surface,
             window,

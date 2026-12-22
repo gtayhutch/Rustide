@@ -31,6 +31,149 @@ fn view(s: &Session) -> Workbench<'static> {
 }
 
 #[test]
+fn clipboard_edits_restore_directed_selections_and_do_not_join_keyboard_runs() {
+    use crate::workbench::{CaretCommand::*, ClipboardCommand::*};
+    let (root, project, home) = workspace_fixture("clipboard-history");
+    let initial = "abc\r\nend\nlast";
+    fs::write(project.join("a"), initial).unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    let mut ui = view(&s);
+    let key = |s: &mut Session, ui: &mut Workbench<'_>, key| {
+        let request = ui.typing_request(&key, Duration::ZERO, &mut Ascii).unwrap();
+        ui.set_source(s.apply_typing(request).unwrap().prepare().unwrap());
+    };
+    for command in [Copy, Cut] {
+        assert!(ui.begin_clipboard(command, &mut Ascii).is_err());
+    }
+    ui.navigate_source(End, false, &mut Ascii).unwrap();
+    ui.navigate_source(Left, true, &mut Ascii).unwrap();
+    ui.navigate_source(Left, true, &mut Ascii).unwrap();
+    let (copy, output) = ui.begin_clipboard(Copy, &mut Ascii).unwrap();
+    assert_eq!(output.as_deref(), Some("bc"));
+    assert!(
+        ui.finish_clipboard(copy, None, &mut Ascii)
+            .unwrap()
+            .is_none()
+    );
+    let (cut, output) = ui.begin_clipboard(Cut, &mut Ascii).unwrap();
+    assert_eq!(output.as_deref(), Some("bc"));
+    assert!(!s.tab(id).unwrap().is_dirty());
+    let delete = ui.finish_clipboard(cut, None, &mut Ascii).unwrap().unwrap();
+    ui.set_source(s.apply_typing(delete).unwrap().prepare().unwrap());
+    assert_eq!(s.file(id).unwrap().document().text(), "a\r\nend\nlast");
+    key(&mut s, &mut ui, Typing::Undo);
+    let before = ui.source_position().unwrap();
+    assert_eq!((before.anchor, before.cursor), (3, 1));
+    let (paste, output) = ui.begin_clipboard(Paste, &mut Ascii).unwrap();
+    assert!(output.is_none());
+    let edit = ui
+        .finish_clipboard(paste, Some("1\n2\r3\r\n\t4"), &mut Ascii)
+        .unwrap()
+        .unwrap();
+    let stale = edit.clone();
+    ui.set_source(s.apply_typing(edit).unwrap().prepare().unwrap());
+    assert!(matches!(s.apply_typing(stale), Err(FileError::StaleView)));
+    let pasted = "a1\r\n2\r\n3\r\n\t4\r\nend\nlast";
+    assert_eq!(s.file(id).unwrap().document().text(), pasted);
+    key(&mut s, &mut ui, Typing::Insert("x".into()));
+    key(&mut s, &mut ui, Typing::Undo);
+    assert_eq!(s.file(id).unwrap().document().text(), pasted);
+    key(&mut s, &mut ui, Typing::Undo);
+    assert_eq!(s.file(id).unwrap().document().text(), initial);
+    assert_eq!(ui.source_position().unwrap(), before);
+    key(&mut s, &mut ui, Typing::Redo);
+    assert_eq!(s.file(id).unwrap().document().text(), pasted);
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clipboard_preserves_local_breaks_including_at_adjacent_terminators() {
+    use crate::workbench::{CaretCommand::*, ClipboardCommand::Paste};
+    let (root, project, home) = workspace_fixture("clipboard-breaks");
+    for (name, initial, movement, input, expected) in [
+        ("lf", "end\n", Home, "a\r\nb\rc", "a\nb\ncend\n"),
+        ("cr", "end\r", DocumentEnd, "x\ny", "end\rx\ry"),
+        ("empty", "", Home, "a\rb", "a\nb"),
+        ("adjacent", "a\rb\n", Right, "\n", "a\r\rb\n"),
+        ("boundary", "\rb\n", Right, "\n", "\r\r\nb\n"),
+    ] {
+        fs::write(project.join(name), initial).unwrap();
+        let mut s = Session::new(&project, &home).unwrap();
+        let id = s.open_tab(name).unwrap();
+        let mut ui = view(&s);
+        ui.navigate_source(movement, false, &mut Ascii).unwrap();
+        let (target, _) = ui.begin_clipboard(Paste, &mut Ascii).unwrap();
+        let edit = ui
+            .finish_clipboard(target, Some(input), &mut Ascii)
+            .unwrap()
+            .unwrap();
+        ui.set_source(s.apply_typing(edit).unwrap().prepare().unwrap());
+        assert_eq!(s.file(id).unwrap().document().text(), expected);
+        let undo = ui
+            .typing_request(&Typing::Undo, Duration::ZERO, &mut Ascii)
+            .unwrap();
+        s.apply_typing(undo).unwrap();
+        assert_eq!(s.file(id).unwrap().document().text(), initial);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clipboard_requires_the_original_live_target_and_enforces_limits_after_conversion() {
+    use crate::workbench::{CaretCommand::*, ClipboardCommand::*, MAX_LINE_BYTES};
+    let (root, project, home) = workspace_fixture("clipboard-bounds");
+    fs::write(project.join("a"), "row\r\nend").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    let mut ui = view(&s);
+    let paste = |ui: &Workbench<'_>, value: &str| {
+        let (target, _) = ui.begin_clipboard(Paste, &mut Ascii)?;
+        ui.finish_clipboard(target, Some(value), &mut Ascii)
+    };
+    for value in [
+        "",
+        "\0",
+        "x\u{1b}",
+        &"x".repeat(MAX_LINE_BYTES),
+        &"\n".repeat(32769),
+        &format!("a\n{}\nb", "b".repeat(MAX_LINE_BYTES + 1)),
+        &"z".repeat(65537),
+    ] {
+        assert!(paste(&ui, value).is_err());
+    }
+    let exact = paste(&ui, &"\n".repeat(32768)).unwrap().unwrap();
+    assert_eq!(exact.text.len(), 65536);
+    let (pending, _) = ui.begin_clipboard(Paste, &mut Ascii).unwrap();
+    ui.navigate_source(End, true, &mut Ascii).unwrap();
+    assert!(ui.finish_clipboard(pending, Some("y"), &mut Ascii).is_err());
+    let (cut, _) = ui.begin_clipboard(Cut, &mut Ascii).unwrap();
+    ui.begin_composition().unwrap();
+    assert!(ui.finish_clipboard(cut, None, &mut Ascii).is_err());
+    assert!(ui.begin_clipboard(Paste, &mut Ascii).is_err());
+    ui.cancel_composition();
+    let (cut, _) = ui.begin_clipboard(Cut, &mut Ascii).unwrap();
+    ui.set_active(false);
+    assert!(ui.finish_clipboard(cut, None, &mut Ascii).is_err());
+    ui.set_active(true);
+    let (pending, _) = ui.begin_clipboard(Paste, &mut Ascii).unwrap();
+    assert_eq!(s.file(id).unwrap().document().text(), "row\r\nend");
+    s.close(s.request_close(id).unwrap(), CloseChoice::Discard)
+        .unwrap();
+    let reopened = s.open_tab("a").unwrap();
+    let next = view(&s);
+    assert!(
+        next.finish_clipboard(pending, Some("x"), &mut Ascii)
+            .is_err()
+    );
+    assert!(s.apply_typing(exact).is_err());
+    assert!(!s.tab(reopened).unwrap().is_dirty());
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn refused_input_preserves_the_frame_selection_and_pending_commands() {
     use crate::workbench::{Error, MAX_LINE_BYTES};
     let (root, project, home) = workspace_fixture("typing-limits");

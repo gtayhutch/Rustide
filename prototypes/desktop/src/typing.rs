@@ -1,4 +1,5 @@
 //! Ordered practice input. Only an acknowledged page can replace the frame.
+mod clipboard;
 mod simulation;
 #[cfg(test)]
 mod tests;
@@ -6,7 +7,8 @@ mod worker;
 
 use super::{Client, Text, Workbench, controls};
 use rustide_editor::workbench::{
-    Error, SourcePage, Typing, TypingQueue, TypingRequest, TypingStatus,
+    ClipboardCommand, ClipboardTarget, Error, SourcePage, Typing, TypingQueue, TypingRequest,
+    TypingStatus,
 };
 use std::{
     sync::mpsc::{SyncSender, TrySendError},
@@ -20,6 +22,7 @@ use winit::{
 
 pub(super) enum Reply {
     Page(Box<SourcePage>),
+    Clipboard(Result<Option<String>, TypingStatus>),
     Refused,
     Stopped,
 }
@@ -74,6 +77,17 @@ fn key(
             if !keys.shift_key() && letter.eq_ignore_ascii_case("y") {
                 return Ok(Some(Typing::Redo));
             }
+            if !keys.shift_key() {
+                for (shortcut, command) in [
+                    ("c", ClipboardCommand::Copy),
+                    ("x", ClipboardCommand::Cut),
+                    ("v", ClipboardCommand::Paste),
+                ] {
+                    if letter.eq_ignore_ascii_case(shortcut) {
+                        return Ok(Some(Typing::Clipboard(command)));
+                    }
+                }
+            }
         }
         if let Some(cmd) = controls::movement(logical, ctrl) {
             return Ok(Some(Typing::Move(cmd, keys.shift_key())));
@@ -114,6 +128,9 @@ pub(super) struct Host {
     stream: Option<simulation::Stream>,
     started: Instant,
     tx: SyncSender<TypingRequest>,
+    proxy: Option<EventLoopProxy<Reply>>,
+    clipboard: Option<ClipboardTarget>,
+    draining_clipboard: bool,
     queue: TypingQueue,
     busy: bool,
     blocked: Option<TypingStatus>,
@@ -122,7 +139,7 @@ pub(super) struct Host {
     profile: Profile,
     sample: Option<Instant>,
     count: usize,
-    pub closing: bool,
+    closing: bool,
 }
 
 impl Host {
@@ -133,8 +150,10 @@ impl Host {
         let stream = (profile == Profile::Compose)
             .then(simulation::Stream::new)
             .transpose()?;
-        let (tx, job) = worker::start(profile, proxy)?;
-        Ok((Self::new(profile, tx, stream), job))
+        let (tx, job) = worker::start(profile, proxy.clone())?;
+        let mut host = Self::new(profile, tx, stream);
+        host.proxy = Some(proxy);
+        Ok((host, job))
     }
 
     fn new(
@@ -146,6 +165,9 @@ impl Host {
             stream,
             started: Instant::now(),
             tx,
+            proxy: None,
+            clipboard: None,
+            draining_clipboard: false,
             queue: TypingQueue::default(),
             busy: true,
             blocked: None,
@@ -179,6 +201,23 @@ impl Host {
 
     pub fn waiting(&self) -> bool {
         self.busy || self.queue.front().is_some()
+    }
+
+    pub fn cancel_clipboard(&mut self, ui: &mut Workbench<'_>) {
+        // Allow ordinary typing while Windows finishes delayed rendering.
+        // No second transfer until the first has actually closed.
+        if self.clipboard.take().is_some() {
+            self.draining_clipboard = true;
+            self.busy = false;
+            ui.typing_status(TypingStatus::ClipboardCancelled);
+        }
+        self.queue.cancel_clipboard();
+    }
+
+    pub fn begin_close(&mut self, ui: &mut Workbench<'_>) -> bool {
+        self.cancel_clipboard(ui);
+        self.closing = true;
+        self.waiting() || self.draining_clipboard
     }
 
     fn ime(&mut self, event: &Ime, ui: &mut Workbench<'_>, text: &mut Text) {
@@ -247,7 +286,7 @@ impl Host {
             }
             WindowEvent::Focused(false) => {
                 ui.cancel_composition();
-                self.queue.end_run();
+                self.cancel_clipboard(ui);
                 false
             }
             WindowEvent::KeyboardInput {
@@ -266,6 +305,10 @@ impl Host {
                     return true;
                 }
                 controls.cancel_gesture();
+                if self.clipboard.is_some() && event.logical_key == Key::Named(NamedKey::Escape) {
+                    self.cancel_clipboard(ui);
+                    return true;
+                }
                 if self.deferred.is_some() && self.blocked.is_none() {
                     return true;
                 }
@@ -309,12 +352,52 @@ impl Host {
         }
     }
 
-    pub fn receive(&mut self, reply: Reply, ui: &mut Workbench<'_>) -> Result<(), &'static str> {
+    fn complete_clipboard(
+        &mut self,
+        result: Result<Option<String>, TypingStatus>,
+        ui: &mut Workbench<'_>,
+        text: &mut Text,
+    ) -> Result<TypingStatus, TypingStatus> {
+        let target = self
+            .clipboard
+            .take()
+            .ok_or(TypingStatus::ClipboardCancelled)?;
+        let input = result?;
+        let request = ui
+            .finish_clipboard(target, input.as_deref(), text)
+            .map_err(clipboard_error)?;
+        if let Some(request) = request {
+            self.tx
+                .try_send(request)
+                .map_err(|_| TypingStatus::ClipboardFailed)?;
+            self.busy = true;
+            Ok(TypingStatus::Pending)
+        } else {
+            Ok(TypingStatus::Copied)
+        }
+    }
+
+    pub fn receive(
+        &mut self,
+        reply: Reply,
+        ui: &mut Workbench<'_>,
+        text: &mut Text,
+    ) -> Result<(), &'static str> {
+        if self.draining_clipboard && matches!(reply, Reply::Clipboard(_)) {
+            self.draining_clipboard = false;
+            return Ok(());
+        }
         if !self.busy {
             return Err("unexpected practice reply");
         }
         self.busy = false;
         match reply {
+            Reply::Clipboard(result) => {
+                let status = self
+                    .complete_clipboard(result, ui, text)
+                    .unwrap_or_else(|s| s);
+                ui.typing_status(status);
+            }
             Reply::Page(page) => ui.set_source(*page),
             Reply::Refused => self.blocked = Some(TypingStatus::Refused),
             Reply::Stopped => return Err("practice worker stopped"),
@@ -330,7 +413,7 @@ impl Host {
         text: &mut Text,
         client: &mut Client,
     ) -> Result<bool, &'static str> {
-        if self.busy {
+        if self.busy || (self.closing && self.draining_clipboard) {
             return Ok(false);
         }
         if self.blocked.is_none() && self.queue.front().is_none() {
@@ -400,6 +483,36 @@ impl Host {
         let Some((input, time)) = self.queue.front() else {
             return Ok(self.closing);
         };
+        if let Typing::Clipboard(command) = *input {
+            let status = match ui.begin_clipboard(command, text) {
+                Ok(_) if self.draining_clipboard => TypingStatus::ClipboardFailed,
+                Ok(_) if !client.window.has_focus() => TypingStatus::ClipboardCancelled,
+                Ok((target, output)) => {
+                    let proxy = self.proxy.clone().ok_or("missing clipboard event sender")?;
+                    match clipboard::start(client.window.clone(), proxy, output) {
+                        Ok(()) => {
+                            self.clipboard = Some(target);
+                            self.busy = true;
+                            TypingStatus::ClipboardPending
+                        }
+                        Err(status) => status,
+                    }
+                }
+                Err(Error::Unpresented) => {
+                    client.window.request_redraw();
+                    return Ok(false);
+                }
+                Err(Error::InvalidSelection) => TypingStatus::NoSelection,
+                Err(error) => clipboard_error(error),
+            };
+            self.queue.pop();
+            ui.typing_status(status);
+            client.paint(ui, text)?;
+            if !self.busy {
+                client.window.request_redraw();
+            }
+            return Ok(false);
+        }
         let result = if let Typing::Move(cmd, extend) = input {
             ui.navigate_source(*cmd, *extend, text)
         } else {
@@ -445,6 +558,16 @@ impl Host {
         }
         client.paint(ui, text)?;
         Ok(false)
+    }
+}
+
+fn clipboard_error(error: Error) -> TypingStatus {
+    match error {
+        Error::SourceLimit => TypingStatus::ClipboardLimit,
+        Error::Stale | Error::Inactive | Error::Hidden | Error::Unpresented => {
+            TypingStatus::ClipboardCancelled
+        }
+        _ => TypingStatus::ClipboardFailed,
     }
 }
 
