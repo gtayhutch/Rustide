@@ -22,6 +22,10 @@ use winit::{
 };
 
 pub(super) enum Reply {
+    Search(
+        Box<SourcePage>,
+        Option<rustide_editor::workspace::SearchTicket>,
+    ),
     Page(Box<SourcePage>),
     ReviewClose(Box<SourcePage>),
     Closed,
@@ -31,6 +35,10 @@ pub(super) enum Reply {
 }
 
 enum Request {
+    Search(
+        Box<rustide_editor::workbench::TabRequest>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ),
     Type(Box<TypingRequest>),
     File(Box<rustide_editor::workbench::TabRequest>),
     OpenDisk,
@@ -236,8 +244,11 @@ impl Host {
         self.cancel_clipboard(ui);
         if self.project() {
             ui.cancel_composition();
+            self.files.cancel_scan();
+            self.files.pending = None;
             if self.blocked.is_none() && self.deferred.is_none() {
                 self.closing = true;
+                self.files.quit = true;
             }
             return true;
         }
@@ -422,8 +433,11 @@ impl Host {
             return Err("unexpected practice reply");
         }
         self.busy = false;
+        let reply = self.files.complete_search(reply);
+        let continue_quit = self.files.quit && self.files.retiring;
         self.files.received();
         match reply {
+            Reply::Search(..) => return Err("unresolved search"),
             Reply::Closed => self.files.closed = true,
             Reply::Clipboard(result) => {
                 let status = self
@@ -431,7 +445,13 @@ impl Host {
                     .unwrap_or_else(|s| s);
                 ui.typing_status(status);
             }
-            Reply::Page(page) => ui.set_source(*page),
+            Reply::Page(page) => {
+                ui.set_source(*page);
+                if continue_quit {
+                    self.files.quit = ui.source_notice().is_none();
+                    self.closing = self.files.quit;
+                }
+            }
             Reply::ReviewClose(page) => {
                 ui.set_source(*page);
                 self.closing = true;
@@ -467,6 +487,7 @@ impl Host {
             self.files.pending = None;
             if self.project() {
                 self.closing = false;
+                self.files.quit = false;
             }
             if self.measuring() {
                 return Err("latency input refused");

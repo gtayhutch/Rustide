@@ -1,5 +1,6 @@
 //! Single-line layout and clipping for the fixed-font Windows preview.
 mod source;
+mod syntax;
 #[cfg(test)]
 mod tests;
 
@@ -190,7 +191,7 @@ impl Text {
             &line.buffer,
             line.clip,
             0,
-            Color(label.argb),
+            |_| Color(label.argb),
             stride,
             pixels,
         )
@@ -201,7 +202,7 @@ impl Text {
         buffer: &Buffer,
         b: Rect,
         scroll: i32,
-        color: Color,
+        ink: impl Fn(usize) -> Color,
         stride: usize,
         pixels: &mut [u32],
     ) -> usize {
@@ -221,6 +222,7 @@ impl Text {
                     continue;
                 }
                 let g = glyph.physical((-(scroll as f32), run.line_y), 1.0);
+                let color = ink(glyph.start);
                 if glyph.glyph_id != 0 && self.cache(g.cache_key) {
                     self.glyphs
                         .with_pixels(&mut self.fonts, g.cache_key, color, |x, y, c| {

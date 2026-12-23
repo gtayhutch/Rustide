@@ -22,6 +22,13 @@ if ([IO.File]::ReadAllText($marker) -cne 'Rustide synthetic project v1' -or
     [IO.File]::ReadAllText($document) -cne "Synthetic document`r`nSecond line`r`n") {
     throw 'The practice document or its marker is incorrect.'
 }
+$examples = @{'src\main.rs' = 'let harbor ='; 'config\demo.yaml' = 'harbor:'; 'demo.toml' = '[harbor]'}
+foreach ($entry in $examples.GetEnumerator()) {
+    $path = Join-Path $sample $entry.Key
+    if (![IO.File]::ReadAllText($path).Contains($entry.Value)) { throw 'Missing workspace search sample.' }
+}
+foreach ($name in $examples.Keys) { [IO.File]::Delete((Join-Path $sample $name)) }
+foreach ($name in 'src', 'config') { [IO.Directory]::Delete((Join-Path $sample $name)) }
 [IO.File]::Delete($document)
 [IO.File]::Delete($marker)
 [IO.Directory]::Delete($sample)

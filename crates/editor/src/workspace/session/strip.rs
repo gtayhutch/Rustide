@@ -1,5 +1,6 @@
 //! Graphical commands enter through the same serialized session as edits,
 //! checkpoints, conflicts and review cancellation. No path-based lookup.
+mod browser;
 mod copies;
 mod find;
 mod recovery;
@@ -20,7 +21,7 @@ impl Session {
             .iter()
             .position(|item| Some(item.file.document().id()) == self.active);
         // Capture only the ordinary editing actions supported by this page.
-        // Review, approval and workspace search have separate lifetimes.
+        // Review and approval have separate lifetimes.
         let mut edits = Vec::new();
         if source && active.is_some() {
             let platform = if cfg!(target_os = "macos") {
@@ -45,6 +46,9 @@ impl Session {
                                     | Action::Next
                                     | Action::Previous
                                     | Action::ClearFind
+                                    | Action::FindInFiles
+                                    | Action::NextResult
+                                    | Action::PreviousResult
                             )
                         })
                         .cloned(),
@@ -52,6 +56,7 @@ impl Session {
             }
         }
         let binding = StripBinding {
+            listing: None,
             edits,
             command: self.command_epoch.clone(),
             diagram: active.and_then(|i| {
@@ -104,7 +109,10 @@ impl Session {
                     _ => Err(FileError::StaleView),
                 }
             }
-            TabAction::Recovery
+            TabAction::Explore
+            | TabAction::Results
+            | TabAction::Entry(_)
+            | TabAction::Recovery
             | TabAction::CompareDraft
             | TabAction::PrepareRescue
             | TabAction::Resolve(_)
@@ -122,7 +130,8 @@ impl Session {
                         ViewState {
                             top_byte: position.top_byte,
                             horizontal_columns: position.horizontal_columns,
-                            ..tab.view()
+                            anchor: position.anchor,
+                            cursor: position.cursor,
                         },
                     )?;
                 }

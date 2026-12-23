@@ -14,6 +14,15 @@ impl Session {
         request: TabRequest,
         selectable: impl FnOnce(&str, Range<usize>) -> bool,
     ) -> (Result<(), FileError>, SourceInput) {
+        if matches!(
+            request.action(),
+            TabAction::Explore
+                | TabAction::Entry(_)
+                | TabAction::Results
+                | TabAction::Edit(_, Action::NextResult | Action::PreviousResult)
+        ) {
+            return self.browse(request, selectable);
+        }
         let TabAction::Edit(
             i,
             action @ (Action::Find | Action::Next | Action::Previous | Action::ClearFind),

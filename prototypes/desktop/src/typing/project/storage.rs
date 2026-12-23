@@ -88,7 +88,16 @@ impl FileHost for Storage {
         Ok(home)
     }
     fn check_replacement(&self, path: &Path) -> Result<(), FileError> {
-        if path.as_os_str() != self.root.join("project").join(super::NAME).as_os_str() {
+        let root = self.root.join("project");
+        if ![super::NAME, "src/main.rs", "config/demo.yaml", "demo.toml"]
+            .iter()
+            .any(|name| {
+                path.as_os_str()
+                    == root
+                        .join(name.replace('/', std::path::MAIN_SEPARATOR_STR))
+                        .as_os_str()
+            })
+        {
             return Err(FileError::OutsideWorkspace);
         }
         check(

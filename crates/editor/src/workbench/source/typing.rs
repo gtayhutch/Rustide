@@ -112,6 +112,7 @@ pub struct TypingInput {
 
 #[derive(Clone, Copy)]
 pub enum TypingStatus {
+    Searching,
     Ready,
     Pending,
     Saving,
@@ -137,6 +138,9 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    pub(super) fn searching(&self) -> bool {
+        matches!(self.status, TypingStatus::Searching)
+    }
     pub(super) fn saving(&self) -> bool {
         matches!(self.status, TypingStatus::Saving)
     }
@@ -149,6 +153,7 @@ impl Binding {
     }
     pub(super) fn label(&self, dirty: bool) -> &'static str {
         match self.status {
+            TypingStatus::Searching => "Esc stops search",
             TypingStatus::Ready if dirty => "Unsaved",
             TypingStatus::Ready => "Ready",
             TypingStatus::Pending => "Applying…",

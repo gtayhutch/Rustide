@@ -21,10 +21,15 @@ pub(in crate::workbench) fn shorten(name: &str, limit: usize) -> String {
 
 impl Tabs {
     pub(in crate::workbench) fn header(&self, f: &mut Frame) -> bool {
-        self.draw_header(f, true)
+        self.draw_header(f, true, false)
     }
 
-    pub(in crate::workbench) fn draw_header(&self, f: &mut Frame, closable: bool) -> bool {
+    pub(in crate::workbench) fn draw_header(
+        &self,
+        f: &mut Frame,
+        closable: bool,
+        menus: bool,
+    ) -> bool {
         let Self::Open { strip, .. } = self else {
             return false;
         };
@@ -40,7 +45,15 @@ impl Tabs {
             6
         };
         let n = strip.entries.len().max(1) as u32;
-        let step = ((w - start - 6) / n).min(236);
+        // Leave room for File, Edit, Find and F1 when each tab can still
+        // show a short name, its dirty marker and the entire close target.
+        let available = w - start - 6;
+        let reserve = if menus && available >= n * 128 + 210 {
+            210
+        } else {
+            0
+        };
+        let step = ((available - reserve) / n).min(236);
         for (i, entry) in strip.entries.iter().enumerate() {
             let x = start + i as u32 * step;
             let width = step - 4;

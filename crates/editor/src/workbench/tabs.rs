@@ -19,6 +19,12 @@ pub enum TabDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabAction {
+    #[cfg(feature = "local-files")]
+    Explore,
+    #[cfg(feature = "local-files")]
+    Results,
+    #[cfg(feature = "local-files")]
+    Entry(usize),
     Recovery,
     /// Recheck the selected private receipt for a read-only comparison.
     CompareDraft,
@@ -65,7 +71,14 @@ impl TabRequest {
 }
 
 #[cfg(feature = "local-files")]
+pub(crate) enum Listing {
+    Folder(std::path::PathBuf, Vec<crate::workspace::Entry>),
+    Results(crate::workspace::SearchResults),
+}
+
+#[cfg(feature = "local-files")]
 pub(crate) struct StripBinding {
+    pub(crate) listing: Option<Box<Listing>>,
     pub edits: Vec<crate::workspace::controls::CommandItem>,
     pub command: super::Arc<()>,
     pub diagram: Option<super::Arc<()>>,
@@ -117,7 +130,7 @@ pub struct TabStrip {
     entries: Vec<Entry>,
     active: Option<usize>,
     #[cfg(feature = "local-files")]
-    pub(super) binding: Option<StripBinding>,
+    pub(crate) binding: Option<StripBinding>,
 }
 
 impl TabStrip {
@@ -257,6 +270,9 @@ impl Tabs {
                     Action::Next => Key::FindNext,
                     Action::Previous => Key::FindPrevious,
                     Action::ClearFind => Key::ClearFind,
+                    Action::FindInFiles => Key::FindInFiles,
+                    Action::NextResult => Key::NextResult,
+                    Action::PreviousResult => Key::PreviousResult,
                     _ => return None,
                 },
                 item,
@@ -266,7 +282,7 @@ impl Tabs {
 
     #[cfg(feature = "local-files")]
     pub(super) fn editor_key(&mut self, key: Key, query: Option<crate::FindQuery>) -> bool {
-        if (key == Key::Find) != query.is_some() {
+        if matches!(key, Key::Find | Key::FindInFiles) != query.is_some() {
             return false;
         }
         let Some(action) = self

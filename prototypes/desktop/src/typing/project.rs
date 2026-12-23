@@ -1,4 +1,4 @@
-//! A single disposable project document. Only the session can approve a
+//! Disposable project documents. Only the session can approve a
 //! close. A disappearing event loop never means discard.
 mod storage;
 #[cfg(test)]
@@ -8,9 +8,14 @@ use super::{
     worker::{self, NAME},
 };
 use crate::controls::Controls;
+use rustide_editor::workspace::controls::Action;
 use rustide_editor::{
     workbench::{Error, Input, Key, RecoveryControl, TabAction, Target, TypingStatus, Workbench},
     workspace::{FileError, RecoveryWorker},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::{path::Path, sync::mpsc::Receiver};
 use winit::{
@@ -46,8 +51,50 @@ fn open(worker: &RecoveryWorker, restart: bool) -> Result<Reply, &'static str> {
     )))
 }
 
+// This is the coordinator, not the window or recovery thread. Only one
+// ticket can be active. Never wait for a blocked disk read to acknowledge Esc.
+fn search(
+    worker: &RecoveryWorker,
+    request: rustide_editor::workbench::TabRequest,
+    cancel: &AtomicBool,
+) -> Result<Reply, &'static str> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let start = worker
+        .submit(move |s| s.start_editor_search(request))
+        .map_err(|_| "worker unavailable")?
+        .recv()
+        .map_err(|_| "worker stopped")?;
+    let (ticket, result) = match start {
+        Ok(ticket) => {
+            let result = loop {
+                if cancel.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(15) {
+                    ticket.cancel();
+                    break Err(FileError::StaleSearch);
+                }
+                match ticket.try_take() {
+                    Ok(Some(results)) => break Ok(results),
+                    Err(e) => break Err(e),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(4)),
+                }
+            };
+            (Some(ticket), result)
+        }
+        Err(e) => (None, Err(e)),
+    };
+    let page = worker
+        .submit(move |s| s.editor_results(result))
+        .map_err(|_| "worker unavailable")?
+        .recv()
+        .map_err(|_| "worker stopped")?
+        .prepare_editor()
+        .map_err(|_| "invalid search page")?;
+    Ok(Reply::Search(Box::new(page), ticket))
+}
+
 fn resolve(worker: &RecoveryWorker, request: Request) -> Result<Reply, &'static str> {
     match request {
+        Request::Search(req, cancel) => search(worker, *req, &cancel),
         Request::Type(req) => Ok(match worker::prepare(worker, &req, false, true) {
             Ok(page) => Reply::Page(Box::new(page)),
             Err(e) => e,
@@ -58,10 +105,11 @@ fn resolve(worker: &RecoveryWorker, request: Request) -> Result<Reply, &'static 
             let (closed, review, input) = worker
                 .submit(move |s| {
                     let close = matches!(req.action(), TabAction::Close(..));
+                    let active_close = matches!(req.action(),TabAction::Close(i,_) if s.tabs().nth(i).is_some_and(|tab| Some(tab.id())==s.active_tab()));
                     let (result, input) = s.apply_editor_command(*req, crate::text::selectable);
                     (
                         close && result.is_ok() && s.active_tab().is_none(),
-                        close && matches!(result, Err(FileError::StaleClose)),
+                        active_close && matches!(result, Err(FileError::StaleClose)),
                         input,
                     )
                 })
@@ -108,27 +156,39 @@ pub(super) fn serve(
             break;
         }
     }
-    // Loss of the window can race the last edit. Explicitly retain its
-    // draft while we still have an opportunity to wait for the worker.
+    retain_drafts(&worker)?;
+    worker.shutdown().map_err(|_| "session still open")
+}
+
+// Window loss can race the last edits. A failed checkpoint for one
+// document must not prevent us trying the other open documents.
+fn retain_drafts(worker: &RecoveryWorker) -> Result<(), &'static str> {
     worker
         .submit(|s| {
-            if let Some(id) = s.active_tab() {
-                s.close(
-                    s.request_close(id)?,
-                    rustide_editor::workspace::CloseChoice::KeepRecovery,
-                )?;
+            let ids: Vec<_> = s.tabs().map(|t| t.id()).collect();
+            let mut status = Ok(());
+            for id in ids {
+                let result = s.request_close(id).and_then(|request| {
+                    s.close(
+                        request,
+                        rustide_editor::workspace::CloseChoice::KeepRecovery,
+                    )
+                });
+                status = status.and(result.map(|_| ()));
             }
-            Ok::<_, FileError>(())
+            status
         })
         .map_err(|_| "worker unavailable")?
         .recv()
         .map_err(|_| "worker stopped")?
-        .map_err(|_| "could not verify recovery")?;
-    worker.shutdown().map_err(|_| "session still open")
+        .map_err(|_| "could not verify recovery")
 }
 
 #[derive(Default)]
 pub(super) struct Commands {
+    pub(super) quit: bool,
+    pub(super) retiring: bool,
+    scan: Option<Arc<AtomicBool>>,
     pub(super) pending: Option<(Key, String)>,
     request: Option<Request>,
     in_flight: bool,
@@ -137,6 +197,30 @@ pub(super) struct Commands {
 }
 
 impl Commands {
+    pub(super) fn cancel_scan(&self) {
+        if let Some(cancel) = &self.scan {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn complete_search(&mut self, reply: Reply) -> Reply {
+        if let Reply::Search(mut page, ticket) = reply {
+            if self
+                .scan
+                .take()
+                .is_none_or(|cancel| cancel.load(Ordering::Acquire))
+            {
+                if let Some(ticket) = ticket {
+                    ticket.cancel();
+                }
+                page.cancel_search();
+            }
+            Reply::Page(page)
+        } else {
+            reply
+        }
+    }
+
     // File verification can still be running when Ctrl+F arrives. Once a
     // filter is requested, subsequent text must never join the source queue.
     // Enter has no authority until the new field has actually been presented.
@@ -148,7 +232,7 @@ impl Commands {
         text: Option<&str>,
     ) -> bool {
         use rustide_editor::workbench::MAX_FILTER_BYTES;
-        if let Some((Key::Find | Key::ShowPalette, value)) = &mut self.pending {
+        if let Some((Key::Find | Key::FindInFiles | Key::ShowPalette, value)) = &mut self.pending {
             if plain {
                 match key {
                     Logical::Named(NamedKey::Escape) => self.pending = None,
@@ -171,7 +255,7 @@ impl Commands {
             }
             return true;
         }
-        if let Some(key @ (Key::Find | Key::ShowPalette)) = command
+        if let Some(key @ (Key::Find | Key::FindInFiles | Key::ShowPalette)) = command
             && self.pending.is_none()
             && (!self.locked() || self.saving)
         {
@@ -188,12 +272,21 @@ impl Commands {
         self.pending.is_some() || self.request.is_some() || self.in_flight || self.closed
     }
     pub(super) fn received(&mut self) {
+        self.retiring = false;
         self.in_flight = false;
         self.saving = false;
     }
 
     fn collect(&mut self, ui: &mut Workbench<'_>) {
         if let Some(request) = ui.take_tab_request() {
+            if matches!(request.action(), TabAction::Edit(_, Action::FindInFiles)) {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.scan = Some(cancel.clone());
+                self.request = Some(Request::Search(Box::new(request), cancel));
+                ui.typing_status(TypingStatus::Searching);
+                return;
+            }
+            self.retiring = matches!(request.action(), TabAction::Close(..));
             self.saving = matches!(request.action(), TabAction::Save(_));
             self.request = Some(Request::File(Box::new(request)));
             ui.typing_status(if self.saving {
@@ -211,9 +304,13 @@ impl Commands {
     }
 
     fn dispatch(&mut self, ui: &mut Workbench<'_>, input: Input) -> Result<(), Error> {
+        let deciding = matches!(ui.frame().focus(), Some(Target::Decision(_)));
         let pending = ui.capture(input)?;
         ui.dispatch(pending)?;
         self.collect(ui);
+        if deciding && !self.retiring && !matches!(ui.frame().focus(), Some(Target::Decision(_))) {
+            self.quit = false;
+        }
         Ok(())
     }
 }
@@ -233,8 +330,17 @@ fn shortcut(key: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
             (Logical::Named(NamedKey::F1), false) => Some(Key::ShowPalette),
             (Logical::Named(NamedKey::F3), false) => Some(Key::FindNext),
             (Logical::Named(NamedKey::F3), true) => Some(Key::FindPrevious),
+            (Logical::Named(NamedKey::F4), false) => Some(Key::NextResult),
+            (Logical::Named(NamedKey::F4), true) => Some(Key::PreviousResult),
             _ => None,
         };
+    }
+    if *key == Logical::Named(NamedKey::Tab) {
+        return Some(if keys.shift_key() {
+            Key::PreviousTab
+        } else {
+            Key::NextTab
+        });
     }
     let Logical::Character(c) = key else {
         return None;
@@ -242,6 +348,9 @@ fn shortcut(key: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
     match (c.as_str(), keys.shift_key()) {
         ("p" | "P", true) => Some(Key::ShowPalette),
         ("f" | "F", false) => Some(Key::Find),
+        ("f" | "F", true) => Some(Key::FindInFiles),
+        ("e" | "E", true) => Some(Key::Explorer),
+        ("h" | "H", true) => Some(Key::Results),
         ("a" | "A", false) => Some(Key::SelectAll),
         ("s" | "S", false) => Some(Key::Save),
         ("s" | "S", true) => Some(Key::SaveCopy),
@@ -282,7 +391,18 @@ impl Host {
         ui: &mut Workbench<'_>,
     ) -> bool {
         match event {
-            WindowEvent::Focused(false) => self.files.pending = None,
+            WindowEvent::Focused(false) => {
+                self.files.pending = None;
+                self.files.cancel_scan();
+                if !self.files.retiring {
+                    self.files.quit = false;
+                }
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                if !self.files.retiring =>
+            {
+                self.files.quit = false;
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -299,6 +419,16 @@ impl Host {
                 let command = shortcut(&event.logical_key, keys, event.repeat);
                 if command == Some(Key::CloseTab) {
                     self.begin_close(ui);
+                    if matches!(&event.logical_key,Logical::Character(c) if c.eq_ignore_ascii_case("w"))
+                    {
+                        self.files.quit = false;
+                    }
+                    return true;
+                }
+                if self.files.scan.is_some()
+                    && event.logical_key == Logical::Named(NamedKey::Escape)
+                {
+                    self.files.cancel_scan();
                     return true;
                 }
                 let plain = !keys.control_key() && !keys.alt_key() && !keys.super_key();
@@ -409,7 +539,7 @@ impl Host {
     pub(super) fn drive_files(&mut self, ui: &mut Workbench<'_>) -> Result<bool, &'static str> {
         if self.files.request.is_none() {
             let result = if let Some((key, text)) = &self.files.pending {
-                if matches!(key, Key::Find | Key::ShowPalette) {
+                if matches!(key, Key::Find | Key::FindInFiles | Key::ShowPalette) {
                     ui.open_editor_filter(*key, text)
                 } else {
                     self.files.dispatch(ui, Input::Key(*key))

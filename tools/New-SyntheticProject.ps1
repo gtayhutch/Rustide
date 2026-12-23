@@ -20,4 +20,28 @@ function Write-SyntheticFile([string] $Path, [string] $Text) {
 }
 Write-SyntheticFile ([IO.Path]::Combine($project.FullName, 'practice.txt')) "Synthetic document`r`nSecond line`r`n"
 Write-SyntheticFile ([IO.Path]::Combine($root.FullName, 'fixture')) 'Rustide synthetic project v1'
+$source = New-Item -ItemType Directory -Path ([IO.Path]::Combine($project.FullName, 'src'))
+$config = New-Item -ItemType Directory -Path ([IO.Path]::Combine($project.FullName, 'config'))
+Write-SyntheticFile ([IO.Path]::Combine($source.FullName, 'main.rs')) @'
+// A small offline sample
+fn main() {
+    let harbor = "North Pier";
+    let ships = 12;
+    println!("{harbor} has {ships} ships");
+}
+'@
+Write-SyntheticFile ([IO.Path]::Combine($config.FullName, 'demo.yaml')) @'
+# Local sample
+harbor:
+  name: "North Pier"
+  ships: 12
+  open: true
+'@
+Write-SyntheticFile ([IO.Path]::Combine($project.FullName, 'demo.toml')) @'
+# Local sample
+[harbor]
+name = "North Pier"
+ships = 12
+open = true
+'@
 $project.FullName

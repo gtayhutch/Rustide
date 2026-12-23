@@ -29,6 +29,14 @@ impl Session {
         &mut self,
         destination: Destination<'_>,
     ) -> Result<CommandResult, FileError> {
+        self.navigate_checked(destination, |_, _| true)
+    }
+
+    pub(in crate::workspace::session) fn navigate_checked(
+        &mut self,
+        destination: Destination<'_>,
+        selectable: impl FnOnce(&str, std::ops::Range<usize>) -> bool,
+    ) -> Result<CommandResult, FileError> {
         let worker = self.search.as_ref().ok_or(FileError::StaleSearch)?;
         let request = worker.current.clone().ok_or(FileError::StaleSearch)?;
         let matches = request.matches()?;
@@ -60,6 +68,13 @@ impl Session {
             }
         };
 
+        let file = match &target {
+            Target::Existing(i) => &self.open[*i].file,
+            Target::New(file) => file.as_ref(),
+        };
+        if !selectable(file.document().text(), hit.range.clone()) {
+            return Err(FileError::Find(crate::FindError::InvalidSelection));
+        }
         // Cancellation can race the disk read. Serialize only this in-memory
         // commit with cancel, never the read itself. No fallible work remains.
         #[cfg(test)]

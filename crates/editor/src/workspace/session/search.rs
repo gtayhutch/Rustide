@@ -272,6 +272,24 @@ impl Drop for Worker {
 }
 
 impl Session {
+    pub(super) fn current_results(&self) -> Result<SearchResults, FileError> {
+        let request = self
+            .search
+            .as_ref()
+            .and_then(|s| s.current.clone())
+            .ok_or(FileError::StaleSearch)?;
+        let page = request.matches()?.page.clone();
+        Ok(SearchResults { request, page })
+    }
+
+    pub(super) fn is_current_search(&self, page: &SearchResults) -> bool {
+        self.search
+            .as_ref()
+            .and_then(|s| s.current.as_ref())
+            .is_some_and(|r| Arc::ptr_eq(r, &page.request))
+            && page.page().is_ok()
+    }
+
     pub(super) fn invalidate_search(&mut self) {
         if let Some(search) = &mut self.search {
             search.cancel();

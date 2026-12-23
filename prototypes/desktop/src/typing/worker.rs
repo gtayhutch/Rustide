@@ -21,6 +21,14 @@ use winit::event_loop::EventLoopProxy;
 pub(super) type Job = JoinHandle<Result<(), &'static str>>;
 pub(super) const NAME: &str = "practice.txt";
 
+fn sample_name(profile: Profile) -> &'static str {
+    // Exercise the visible-line tokenizer in every release latency fixture.
+    match profile {
+        Profile::Small | Profile::Lines | Profile::Large => "practice.rs",
+        _ => NAME,
+    }
+}
+
 // Concurrent fixtures can observe the same Windows clock tick. Still
 // require exclusive creation, including across process restarts.
 pub(super) fn nonce() -> io::Result<u128> {
@@ -47,7 +55,7 @@ impl PracticeFiles {
         let project = files.0.join("project");
         fs::create_dir(&project)?;
         fs::create_dir(files.0.join("home"))?;
-        let mut file = File::create_new(project.join(NAME))?;
+        let mut file = File::create_new(project.join(sample_name(profile)))?;
         let sample = match profile {
             Profile::Practice | Profile::Compose => concat!(
                 "\r\nType on the first line or select text to replace it.\r\n\r\n",
@@ -157,8 +165,8 @@ fn serve(
     let mut worker = RecoveryWorker::start(files.0.join("project"), files.0.join("home"))
         .map_err(|_| "practice storage unavailable")?;
     let (id, input) = worker
-        .submit(|s| {
-            let id = s.open_tab(NAME)?;
+        .submit(move |s| {
+            let id = s.open_tab(sample_name(profile))?;
             Ok::<_, FileError>((id, s.typing_input()?))
         })
         .map_err(|_| "worker unavailable")?

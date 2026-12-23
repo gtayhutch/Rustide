@@ -38,6 +38,12 @@ impl SourcePosition {
 /// No disk contents, raw errors or absolute paths enter the frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceNotice {
+    SearchCancelled,
+    SearchFailed,
+    StaleResult,
+    TabLimit,
+    WorkspaceHit(usize),
+    OpenFailed,
     Found { wrapped: bool },
     NotFound,
     MatchUnavailable,
@@ -63,6 +69,8 @@ pub struct SourceInput {
 }
 
 pub struct SourcePage {
+    #[cfg(feature = "local-files")]
+    listing: Option<Box<super::palette::Palette>>,
     center: Option<super::recovery::Center>,
     reveal: bool,
     strip: TabStrip,
@@ -142,11 +150,40 @@ impl SourceInput {
             None
         };
         Ok(SourcePage {
+            #[cfg(feature = "local-files")]
+            listing: self
+                .strip
+                .binding
+                .as_ref()
+                .and_then(|b| b.listing.as_deref())
+                .and_then(super::palette::Palette::listing)
+                .map(Box::new),
             center: self.center,
             reveal: self.reveal,
             strip: self.strip,
             pane,
         })
+    }
+}
+
+#[cfg(feature = "local-files")]
+impl SourcePage {
+    /// Close the delivery race between preparing results and presenting them.
+    pub fn cancel_search(&mut self) {
+        self.listing = None;
+        if let Some(binding) = &mut self.strip.binding {
+            binding.listing = None;
+            binding.edits.retain(|e| {
+                !matches!(
+                    e.action(),
+                    crate::workspace::controls::Action::NextResult
+                        | crate::workspace::controls::Action::PreviousResult
+                )
+            });
+        }
+        if let Some(pane) = &mut self.pane {
+            pane.notice = Some(SourceNotice::SearchCancelled);
+        }
     }
 }
 
@@ -188,6 +225,10 @@ impl Workbench<'_> {
         self.set_tabs(page.strip);
         self.center = page.center;
         self.source = page.pane;
+        #[cfg(feature = "local-files")]
+        if self.active && !self.suspended && self.source.as_ref().is_some_and(|s| s.editor()) {
+            self.palette = page.listing.map(|p| *p);
+        }
         if let Some(source) = &mut self.source {
             let size = self.frame.size();
             let selection = source.position.selection();
@@ -206,6 +247,11 @@ impl Workbench<'_> {
 
     pub fn source_position(&self) -> Option<SourcePosition> {
         Some(self.source.as_ref()?.position)
+    }
+
+    /// A display hint only. Never use this shortened label for file access.
+    pub fn source_name(&self) -> Option<&str> {
+        Some(&self.source.as_ref()?.path)
     }
 
     /// A host exit cancels other prompts. Never interpret a highlighted
@@ -251,6 +297,14 @@ pub(super) struct SourcePane {
 }
 
 impl SourcePane {
+    pub(super) fn searching(&self) -> bool {
+        #[cfg(feature = "local-files")]
+        if let Some(binding) = &self.typing {
+            return binding.searching();
+        }
+        false
+    }
+
     pub(super) fn saving(&self) -> bool {
         #[cfg(feature = "local-files")]
         if let Some(binding) = &self.typing {

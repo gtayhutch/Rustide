@@ -17,16 +17,20 @@ impl SourcePane {
         }
         let (w, h) = f.size();
         f.fill(Rect::new(0, 0, w, h), 0, PAPER);
-        if self.saving() {
+        if self.saving() || self.searching() {
             f.fill(Rect::new(0, 0, w, 56), 0, INK);
             f.label(
                 Rect::new(18, 0, w - 36, 56),
                 Font::Body,
                 PAPER,
-                "Saving…   Further typing will apply after the save.",
+                if self.searching() {
+                    "Searching workspace…   Esc  Cancel"
+                } else {
+                    "Saving…   Further typing will apply after the save."
+                },
             );
         } else {
-            if tabs.draw_header(f, self.file_controls) && self.editor() {
+            if tabs.draw_header(f, self.file_controls, self.editor()) && self.editor() {
                 self.menus(f);
             }
         }
@@ -55,7 +59,28 @@ impl SourcePane {
                 format!("Line {}   ·   Byte {}", at.row + 1, at.at - at.start + 1)
             },
         );
-        if w >= 986 {
+        if self.editor() && !self.searching() && w >= 986 {
+            for (x, width, label, key) in [
+                (235, 106, "Explorer", Key::Explorer),
+                (349, 124, "Find in files", Key::FindInFiles),
+                (481, 102, "Results", Key::Results),
+            ] {
+                let b = Rect::new(x, y + 4, width, 28);
+                f.fill(b, 5, 0x2c4f52);
+                f.label(
+                    Rect::new(x + 14, b.y, width - 16, 28),
+                    Font::Body,
+                    PAPER,
+                    label,
+                );
+                f.items.push(Item {
+                    bounds: b,
+                    target: Target::Command(key),
+                    name: label.into(),
+                    selected: false,
+                });
+            }
+        } else if w >= 986 {
             f.label(
                 Rect::new(240, y, w - 604, 36),
                 Font::Caption,
@@ -201,6 +226,30 @@ impl SourcePane {
         let Some(notice) = self.notice else { return };
         use SourceNotice::*;
         let (title, detail) = match notice {
+            SearchCancelled => (
+                "Search cancelled".into(),
+                "The editor stayed on this document.",
+            ),
+            SearchFailed => (
+                "Search unavailable".into(),
+                "Run Find in files again to refresh the results.",
+            ),
+            StaleResult => (
+                "Results changed".into(),
+                "The file could not be verified. Repeat the search.",
+            ),
+            TabLimit => (
+                "Four tabs open".into(),
+                "Close a tab before opening another document.",
+            ),
+            WorkspaceHit(n) => (
+                format!("Workspace match   ·   {n}"),
+                "F4  Next    ·    Shift+F4  Previous    ·    Ctrl+Shift+H  Results",
+            ),
+            OpenFailed => (
+                "Could not open entry".into(),
+                "Check its identity, type and size. Refresh the explorer.",
+            ),
             Found { wrapped } => (
                 if wrapped {
                     "Match found   ·   Wrapped"
@@ -259,7 +308,10 @@ impl SourcePane {
                 "Check the file and recovery state before trying again.",
             ),
         };
-        let (bg, fg) = if matches!(notice, Saved | Copied | Found { .. }) {
+        let (bg, fg) = if matches!(
+            notice,
+            Saved | Copied | Found { .. } | WorkspaceHit(_) | SearchCancelled
+        ) {
             (0xd8eee5, GREEN)
         } else {
             (0xffe7d5, ORANGE)

@@ -347,6 +347,8 @@ impl Text {
             cache.scroll = cache.scroll.clamp((x - span).max(0), x);
         }
         let scroll = cache.scroll;
+        let language = syntax::Language::for_path(ui.source_name().unwrap_or_default());
+        let mut inks = [Color(0xff182e33); rustide_editor::workbench::MAX_LINE_BYTES];
         for n in visible.start.saturating_sub(1)..=visible.end {
             let Some(row) = ui.source_row(n) else {
                 continue;
@@ -396,7 +398,20 @@ impl Text {
             } else {
                 0xff182e33
             };
-            self.draw_buffer(&shaped.buffer, clip, scroll, Color(ink), stride, pixels);
+            let colored = if let (Some(lang), Some(line)) = (language, row.text) {
+                lang.paint(line, &mut inks);
+                &inks[..line.len()]
+            } else {
+                &[]
+            };
+            self.draw_buffer(
+                &shaped.buffer,
+                clip,
+                scroll,
+                |i| colored.get(i).copied().unwrap_or(Color(ink)),
+                stride,
+                pixels,
+            );
             if n == current && matches!(frame.focus(), Some(Target::SourceLine(_))) {
                 let x = shaped.x(caret).round() as i32;
                 let mut area = Rect {
@@ -478,7 +493,7 @@ impl Text {
             &shaped.buffer,
             area,
             offset as i32,
-            Color(0xff182e33),
+            |_| Color(0xff182e33),
             stride,
             pixels,
         );

@@ -28,7 +28,7 @@ pub struct Entry {
     pub kind: EntryKind,
     /// Only regular files and directories receive an identity.
     pub id: Option<FileId>,
-    pub(super) multiple_links: bool,
+    pub(crate) multiple_links: bool,
 }
 
 /// Result of an explicit search for the open file within this root.

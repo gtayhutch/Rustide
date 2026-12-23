@@ -1,4 +1,16 @@
 use super::*;
+mod workspace;
+
+#[test]
+fn workspace_shortcuts_are_explicit_and_do_not_consume_altgr() {
+    let keys = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    for name in ["e", "f"] {
+        let key = Logical::Character(name.into());
+        assert!(shortcut(&key, keys, false).is_some());
+        assert_eq!(shortcut(&key, keys | ModifiersState::ALT, false), None);
+        assert_eq!(shortcut(&key, keys, true), None);
+    }
+}
 
 #[test]
 fn project_find_is_available_from_the_keyboard() {
@@ -91,7 +103,10 @@ impl View {
             .any(|label| label.text.contains(message))
     }
     fn send(&mut self, request: Request) -> bool {
-        match resolve(&self.worker, request).unwrap() {
+        match self
+            .commands
+            .complete_search(resolve(&self.worker, request).unwrap())
+        {
             Reply::Page(page) => self.ui.set_source(*page),
             Reply::Closed => {
                 self.worker.shutdown().unwrap();

@@ -217,7 +217,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
     // A slow save must not replace the document with a blank waiting page.
     // No old approval targets remain actionable during the transaction.
     if let Some(source) = &ui.source
-        && source.saving()
+        && (source.saving() || source.searching())
     {
         source.draw(f, &ui.tabs);
         f.items.clear();

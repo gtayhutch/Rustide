@@ -33,7 +33,7 @@ impl Palette {
     fn panel(&self, (w, h): (u32, u32)) -> Rect {
         let width = (w - 32).min(672);
         let rows = self.picker.rows().len().clamp(3, 9) as u32;
-        let height = if self.finding {
+        let height = if self.field.is_some() {
             144
         } else {
             144 + ROW * rows.min((h - 176) / ROW)
@@ -93,7 +93,7 @@ impl Palette {
         );
         f.items.push(Item {
             bounds: close,
-            name: if self.finding {
+            name: if self.field.is_some() {
                 "Cancel find, Escape"
             } else {
                 "Dismiss command palette, Escape"
@@ -127,8 +127,10 @@ impl Palette {
                     Rect::new(x + 64, y + 46, w - 96, 44),
                     Font::Body,
                     MUTED,
-                    if self.finding {
+                    if self.field.is_some() {
                         "Type literal text"
+                    } else if self.summary.is_some() {
+                        "Filter paths"
                     } else {
                         "Search commands"
                     },
@@ -151,15 +153,17 @@ impl Palette {
         }
         f.items.push(Item {
             target: Target::Filter,
-            name: if self.finding {
+            name: if self.field.is_some() {
                 "Find text".into()
+            } else if self.summary.is_some() {
+                "Filter paths".into()
             } else {
                 format!("Filter commands, {}", self.filter)
             },
             bounds: search,
             selected: false,
         });
-        if self.finding {
+        if let Some(key) = self.field {
             f.label(
                 Rect::new(x + 20, y + 94, w - 174, 44),
                 Font::Caption,
@@ -178,8 +182,8 @@ impl Palette {
             if ready {
                 f.items.push(Item {
                     bounds: b,
-                    target: Target::Command(super::Key::Find),
-                    name: "Find in document, Enter".into(),
+                    target: Target::Command(key),
+                    name: format!("{}, Enter", self.title),
                     selected: false,
                 });
             }
@@ -194,6 +198,8 @@ impl Palette {
                 MUTED,
                 if self.invalid {
                     "Commands paused"
+                } else if self.summary.is_some() {
+                    "No matching entries"
                 } else {
                     "No matching commands"
                 },
@@ -269,7 +275,9 @@ impl Palette {
             Rect::new(x + 23, bottom, w - 149, 34),
             Font::Caption,
             MUTED,
-            "↑ ↓  Move   ·   Enter  Run   ·   Esc  Dismiss",
+            self.summary
+                .as_deref()
+                .unwrap_or("↑ ↓  Move   ·   Enter  Run   ·   Esc  Dismiss"),
         );
         let total = self.picker.rows().len();
         let counter = if total == 0 {

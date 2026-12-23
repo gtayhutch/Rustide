@@ -34,7 +34,7 @@ pub(crate) use source::{CopyDestination, CopyPlan, FileViewInput};
 pub use source::{SourceInput, SourceNotice, SourcePage, SourcePosition};
 pub use surface::{PaintAttempt, PaintResult, PaintWatch};
 #[cfg(feature = "local-files")]
-pub(crate) use tabs::StripBinding;
+pub(crate) use tabs::{Listing, StripBinding};
 pub use tabs::{TabAction, TabDecision, TabRequest, TabStrip};
 
 use crate::compose::{Analysis, Evidence};
@@ -106,6 +106,12 @@ pub enum Key {
     FileMenu,
     EditMenu,
     FindMenu,
+    Explorer,
+    FindInFiles,
+    Results,
+    NextResult,
+    PreviousResult,
+    Entry(usize),
     Find,
     FindNext,
     FindPrevious,
@@ -532,7 +538,14 @@ impl<'a> Workbench<'a> {
         let evidence = match id {
             Target::Recovery(_) => return self.key(Key::Recovery),
             Target::Palette => return self.key(Key::ShowPalette),
-            Target::Command(key @ (Key::FileMenu | Key::EditMenu | Key::FindMenu)) => {
+            Target::Command(
+                key @ (Key::FileMenu
+                | Key::EditMenu
+                | Key::FindMenu
+                | Key::Explorer
+                | Key::FindInFiles
+                | Key::Results),
+            ) => {
                 return self.key(key);
             }
             Target::Filter | Target::Command(_) | Target::DismissPalette => return None,
@@ -572,7 +585,10 @@ impl<'a> Workbench<'a> {
 
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
-        if matches!(key, ShowPalette | FileMenu | EditMenu | FindMenu | Find) {
+        if matches!(
+            key,
+            ShowPalette | FileMenu | EditMenu | FindMenu | Find | FindInFiles
+        ) {
             self.open_palette(key);
             return None;
         }
@@ -587,6 +603,15 @@ impl<'a> Workbench<'a> {
             return None;
         }
         if self.tabs.handle_key(key) {
+            return None;
+        }
+        #[cfg(feature = "local-files")]
+        if self.source.as_ref().is_some_and(|s| s.editor()) && matches!(key, Explorer | Results) {
+            self.tabs.submit(if key == Explorer {
+                TabAction::Explore
+            } else {
+                TabAction::Results
+            });
             return None;
         }
         #[cfg(feature = "local-files")]
@@ -613,7 +638,8 @@ impl<'a> Workbench<'a> {
         }
         let facts = self.facts?;
         match key {
-            FileMenu | EditMenu | FindMenu | Find | FindNext | FindPrevious | ClearFind
+            Explorer | FindInFiles | Results | NextResult | PreviousResult | Entry(_)
+            | FileMenu | EditMenu | FindMenu | Find | FindNext | FindPrevious | ClearFind
             | Recovery | ShowPalette | Backspace | Undo | Redo | SelectAll | NextTab
             | PreviousTab | CloseTab | Save | Left | Right | Compare | SaveCopy | NextChange
             | PreviousChange => {
