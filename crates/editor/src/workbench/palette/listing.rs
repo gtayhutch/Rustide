@@ -96,6 +96,10 @@ impl Palette {
         };
         let mut picker = Picker::new(rows);
         picker.edge(false);
+        if matches!(listing, Listing::Folder(path, _) if !path.as_os_str().is_empty()) {
+            // Prefer the first usable child. With none, wrap back to Up.
+            picker.step(true);
+        }
         Some(Self {
             title,
             context,

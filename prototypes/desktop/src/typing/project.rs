@@ -349,7 +349,7 @@ fn shortcut(key: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
         ("p" | "P", true) => Some(Key::ShowPalette),
         ("f" | "F", false) => Some(Key::Find),
         ("f" | "F", true) => Some(Key::FindInFiles),
-        ("e" | "E", true) => Some(Key::Explorer),
+        ("o" | "O", false) | ("e" | "E", true) => Some(Key::Explorer),
         ("h" | "H", true) => Some(Key::Results),
         ("a" | "A", false) => Some(Key::SelectAll),
         ("s" | "S", false) => Some(Key::Save),

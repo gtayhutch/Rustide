@@ -478,6 +478,44 @@ fn send(s: &mut Session, ui: &mut Workbench<'_>, key: Typing) {
 }
 
 #[test]
+fn typed_replacement_keeps_the_original_selection_across_batches() {
+    use crate::workbench::CaretCommand::{End, Left};
+    let (root, project, home) = workspace_fixture("typed-replacement");
+    fs::write(project.join("a"), "x old\r\nend").unwrap();
+    let mut s = Session::new(&project, &home).unwrap();
+    let id = s.open_tab("a").unwrap();
+    let mut ui = view(&s);
+    ui.navigate_source(End, false, &mut Ascii).unwrap();
+    for _ in 0..3 {
+        ui.navigate_source(Left, true, &mut Ascii).unwrap();
+    }
+    let before = ui.source_position().unwrap();
+    for (ms, text) in [(0, "n"), (50, "ew"), (100, "_name"), (850, "!")] {
+        let req = ui
+            .typing_request(
+                &Typing::Insert(text.into()),
+                Duration::from_millis(ms),
+                &mut Ascii,
+            )
+            .unwrap();
+        ui.set_source(s.apply_typing(req).unwrap().prepare().unwrap());
+    }
+    let doc = s.file(id).unwrap().document();
+    assert_eq!(doc.undo_depth(), 2);
+    assert_eq!(doc.history_bytes, "old".len() + "new_name!".len());
+    send(&mut s, &mut ui, Typing::Undo);
+    assert_eq!(s.file(id).unwrap().document().text(), "x new_name\r\nend");
+    send(&mut s, &mut ui, Typing::Undo);
+    assert_eq!(ui.source_position().unwrap(), before);
+    assert!(!s.tab(id).unwrap().is_dirty());
+    send(&mut s, &mut ui, Typing::Redo);
+    assert_eq!(ui.source_position().unwrap().selection(), 10..10);
+    assert_eq!(s.file(id).unwrap().document().text(), "x new_name\r\nend");
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pauses_survive_batching_and_branching_never_extends_an_old_run() {
     let (root, project, home) = workspace_fixture("typing-times");
     fs::write(project.join("a"), "").unwrap();

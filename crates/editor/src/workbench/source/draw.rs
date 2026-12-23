@@ -232,7 +232,7 @@ impl SourcePane {
             ),
             SearchFailed => (
                 "Search unavailable".into(),
-                "Run Find in files again to refresh the results.",
+                "Ctrl+Shift+F   Find in files to refresh results.",
             ),
             StaleResult => (
                 "Results changed".into(),

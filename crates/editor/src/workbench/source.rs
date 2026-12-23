@@ -227,7 +227,10 @@ impl Workbench<'_> {
         self.source = page.pane;
         #[cfg(feature = "local-files")]
         if self.active && !self.suspended && self.source.as_ref().is_some_and(|s| s.editor()) {
-            self.palette = page.listing.map(|p| *p);
+            self.palette = page.listing.map(|mut p| {
+                p.reveal_selected(self.frame.size());
+                *p
+            });
         }
         if let Some(source) = &mut self.source {
             let size = self.frame.size();
@@ -430,6 +433,14 @@ impl SourcePane {
             if key == Key::Escape {
                 self.notice = None;
                 self.fit(size);
+            } else if matches!(key, Key::NextResult | Key::PreviousResult)
+                && self.editor()
+                && self.notice.is_none()
+            {
+                // Enabled result keys have already gone to the worker.
+                // Explain an expired search without reusing its positions.
+                self.notice = Some(SourceNotice::SearchFailed);
+                self.reveal(size);
             }
             return false;
         }

@@ -4,10 +4,18 @@ mod workspace;
 
 #[test]
 fn workspace_shortcuts_are_explicit_and_do_not_consume_altgr() {
-    let keys = ModifiersState::CONTROL | ModifiersState::SHIFT;
-    for name in ["e", "f"] {
+    let ctrl = ModifiersState::CONTROL;
+    for name in ["o", "O"] {
         let key = Logical::Character(name.into());
-        assert!(shortcut(&key, keys, false).is_some());
+        assert_eq!(shortcut(&key, ctrl, false), Some(Key::Explorer));
+        assert_eq!(shortcut(&key, ctrl | ModifiersState::ALT, false), None);
+        assert_eq!(shortcut(&key, ctrl | ModifiersState::SHIFT, false), None);
+        assert_eq!(shortcut(&key, ctrl, true), None);
+    }
+    let keys = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    for (name, command) in [("e", Key::Explorer), ("f", Key::FindInFiles)] {
+        let key = Logical::Character(name.into());
+        assert_eq!(shortcut(&key, keys, false), Some(command));
         assert_eq!(shortcut(&key, keys | ModifiersState::ALT, false), None);
         assert_eq!(shortcut(&key, keys, true), None);
     }

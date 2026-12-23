@@ -131,7 +131,7 @@ impl Workbench<'_> {
         }
         if let Some(source) = &self.source {
             if source.editor() {
-                add("File", Explorer, "Folder Explorer", "Ctrl+Shift+E", None);
+                add("File", Explorer, "Folder Explorer", "Ctrl+O", None);
                 #[cfg(feature = "local-files")]
                 if self
                     .tabs
@@ -353,6 +353,9 @@ impl Palette {
     fn refilter(&mut self, size: (u32, u32)) {
         self.picker.filter(&self.filter);
         self.top = 0;
+        self.reveal_selected(size);
+    }
+    pub(super) fn reveal_selected(&mut self, size: (u32, u32)) {
         if let Some(i) = self.picker.selected() {
             let mut pane = self.viewport(size);
             pane.reveal(i);
@@ -370,21 +373,17 @@ impl Palette {
         if self.field.is_some() {
             return;
         }
-        let mut pane = self.viewport(size);
         match key {
             Up | Down | Tab | BackTab => self.picker.step(matches!(key, Down | Tab)),
             Home | End => self.picker.edge(key == End),
             PageUp | PageDown => {
                 let down = key == PageDown;
-                if let Some(n) = pane.page(self.picker.selected(), down) {
+                if let Some(n) = self.viewport(size).page(self.picker.selected(), down) {
                     self.picker.near(n, down);
                 }
             }
             _ => return,
         }
-        if let Some(i) = self.picker.selected() {
-            pane.reveal(i);
-            self.top = pane.visible().start;
-        }
+        self.reveal_selected(size);
     }
 }

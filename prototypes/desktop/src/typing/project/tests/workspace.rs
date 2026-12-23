@@ -141,7 +141,7 @@ fn folder_lazily_opens_files_and_persists_live_positions_and_unsaved_tabs() {
     v.command(Key::Entry(0));
     v.input_text("src");
     v.key(Key::Enter);
-    v.input_text("main");
+    // Enter in a nonempty subfolder should descend, not bounce back up.
     v.key(Key::Enter);
     assert!(v.ui.source_name().unwrap().ends_with("main.rs"));
     v.ui.navigate_source(
@@ -161,6 +161,20 @@ fn folder_lazily_opens_files_and_persists_live_positions_and_unsaved_tabs() {
 }
 
 #[test]
+fn empty_folder_keeps_parent_navigation_available() {
+    let (files, mut v) = fixture();
+    fs::create_dir(files.0.join("project/empty")).unwrap();
+    v.key(Key::Explorer);
+    v.input_text("empty");
+    v.key(Key::Enter);
+    assert!(v.shows("0 entries") && v.shows("Parent folder"));
+    v.key(Key::Enter);
+    assert!(v.shows("Project root"));
+    v.key(Key::Escape);
+    assert!(v.dispatch(Input::Key(Key::CloseTab)));
+}
+
+#[test]
 fn stale_folder_identity_or_unsupported_contents_never_open() {
     let (files, mut v) = fixture();
     let root = files.0.join("project");
@@ -176,6 +190,26 @@ fn stale_folder_identity_or_unsupported_contents_never_open() {
     v.key(Key::Enter);
     assert!(v.shows("Could not open entry") && v.ui.source_name() == Some(NAME));
     assert!(v.dispatch(Input::Key(Key::CloseTab)));
+}
+
+#[test]
+fn result_shortcuts_explain_invalidated_search_without_moving_the_caret() {
+    let (_files, mut v) = fixture();
+    v.insert("dock dock");
+    search(&mut v, "dock");
+    v.key(Key::Enter);
+    v.insert("pier");
+    let before = v.ui.source_position().unwrap();
+    for key in [Key::NextResult, Key::PreviousResult] {
+        v.key(key);
+        assert!(v.shows("Search unavailable") && v.shows("Find in files"));
+        assert_eq!(v.ui.source_position().unwrap(), before);
+        v.key(Key::Escape);
+    }
+    search(&mut v, "dock");
+    v.key(Key::Enter);
+    assert_eq!(v.ui.source_position().unwrap().selection(), 5..9);
+    v.discard();
 }
 
 #[test]

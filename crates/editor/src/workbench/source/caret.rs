@@ -260,6 +260,12 @@ impl SourcePane {
             trailing: stop.trailing,
             desired_x,
         });
+        // Move the viewport with the caret, even on the first page key.
+        // Reveal below still handles an off-screen caret and file edges.
+        if matches!(cmd, PageUp | PageDown) && pane.visible().contains(&at.row) {
+            let offset = at.row - pane.visible().start;
+            self.first = self.selected().row.saturating_sub(offset);
+        }
         self.reveal(size);
         Ok(())
     }

@@ -69,10 +69,10 @@ impl Group {
             return false;
         };
         match keys.run {
+            // Typing over a selection starts a new run. Only a plain
+            // insertion may extend it, preserving the original selection.
             Some(Run::Insert)
-                if left.before.is_empty()
-                    && right.before.is_empty()
-                    && left.gap + left.after.len() == right.gap =>
+                if right.before.is_empty() && left.gap + left.after.len() == right.gap =>
             {
                 left.after = [left.after.as_ref(), right.after.as_ref()]
                     .concat()

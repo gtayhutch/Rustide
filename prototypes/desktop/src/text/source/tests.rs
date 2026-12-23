@@ -95,7 +95,9 @@ fn visual_column_survives_short_lines_tabs_and_pages() {
     let page = ui.source_lines().unwrap().len();
     ui.navigate_source(PageDown, true, &mut text).unwrap();
     assert_eq!(ui.source_position().unwrap().selection(), 3..14 + page * 8);
+    assert_eq!(ui.source_lines().unwrap().start, page);
     ui.navigate_source(PageUp, true, &mut text).unwrap();
+    assert_eq!(ui.source_lines().unwrap().start, 0);
     assert_eq!(ui.source_position().unwrap().cursor, 14);
     ui.navigate_source(Up, true, &mut text).unwrap();
     ui.navigate_source(Up, true, &mut text).unwrap();

@@ -555,9 +555,7 @@ impl SourcePane {
             Typing::Insert(s) => {
                 validate(s)?;
                 r.text = s.clone();
-                if r.range.is_empty() {
-                    r.keys.run = Some(Run::Insert);
-                }
+                r.keys.run = Some(Run::Insert);
             }
             Typing::Move(..)
             | Typing::Undo
