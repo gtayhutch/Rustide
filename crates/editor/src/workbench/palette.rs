@@ -25,6 +25,8 @@ impl Choice for Row {
 }
 
 pub(super) struct Palette {
+    title: &'static str,
+    finding: bool,
     picker: Picker<Row>,
     filter: String,
     invalid: bool,
@@ -33,6 +35,24 @@ pub(super) struct Palette {
 }
 
 impl Workbench<'_> {
+    /// Preserve bounded filter text typed while an earlier edit or save
+    /// finished. No navigation, execution or source input can be replayed.
+    #[cfg(feature = "local-files")]
+    pub fn open_editor_filter(&mut self, key: Key, text: &str) -> Result<(), super::Error> {
+        if !matches!(key, Key::Find | Key::ShowPalette) || !self.is_typing_view() {
+            return Err(super::Error::Hidden);
+        }
+        let pending = self.capture(Input::Key(key))?;
+        self.dispatch(pending)?;
+        if let Some(palette) = self.palette.as_mut() {
+            for c in text.chars().take(MAX_FILTER_BYTES + 1) {
+                palette.text(c, self.frame.size());
+            }
+            self.refresh();
+        }
+        Ok(())
+    }
+
     fn palette_rows(&self) -> Option<(String, Vec<Row>)> {
         use Key::*;
         let mut rows = Vec::new();
@@ -77,12 +97,18 @@ impl Workbench<'_> {
                 },
                 (!source.dirty).then_some("All changes are saved."),
             );
-            add("File", SaveCopy, "Save a Copy…", "", None);
+            add(
+                "File",
+                SaveCopy,
+                "Save a Copy…",
+                if source.editor() { "Ctrl+Shift+S" } else { "" },
+                None,
+            );
             add(
                 "File",
                 Compare,
                 &format!("Compare Tab {} with Disk", source.compare_tab() + 1),
-                "",
+                if source.editor() { "Ctrl+D" } else { "" },
                 None,
             );
         }
@@ -99,9 +125,12 @@ impl Workbench<'_> {
                 None,
             );
         }
-        if self.source.is_some() {
+        if let Some(source) = &self.source {
             #[cfg(feature = "local-files")]
             for (key, item) in self.tabs.editor_items() {
+                if !source.editor() && matches!(key, Find | FindNext | FindPrevious | ClearFind) {
+                    continue;
+                }
                 add(
                     item.menu().label(),
                     key,
@@ -110,11 +139,13 @@ impl Workbench<'_> {
                     item.disabled().map(|reason| reason.reason()),
                 );
             }
-            add("Source", Enter, "Go to Selected Line", "Enter", None);
-            add("Source", Home, "First Line", "Home", None);
-            add("Source", End, "Last Line", "End", None);
-            add("Source", PageUp, "Page Up", "PgUp", None);
-            add("Source", PageDown, "Page Down", "PgDn", None);
+            if !source.editor() {
+                add("Source", Enter, "Go to Selected Line", "Enter", None);
+                add("Source", Home, "First Line", "Home", None);
+                add("Source", End, "Last Line", "End", None);
+                add("Source", PageUp, "Page Up", "PgUp", None);
+                add("Source", PageDown, "Page Down", "PgDn", None);
+            }
         } else if self.facts.is_some() {
             context = "Compose explorer".into();
             let split = self.frame.divider();
@@ -144,7 +175,11 @@ impl Workbench<'_> {
             add("Diagram", End, "Last Item", "End", None);
         }
         if self.can_recover() {
-            add("Workspace", Recovery, "Recovery Center", "", None);
+            if self.source.as_ref().is_some_and(|s| s.editor()) {
+                add("File", Recovery, "Recovery Center", "Ctrl+R", None);
+            } else {
+                add("Workspace", Recovery, "Recovery Center", "", None);
+            }
         }
         if count > 0 {
             let single = (count == 1).then_some("Open another tab first.");
@@ -160,11 +195,30 @@ impl Workbench<'_> {
         (!rows.is_empty()).then_some((context, rows))
     }
 
-    pub(super) fn open_palette(&mut self) {
+    pub(super) fn open_palette(&mut self, key: Key) {
         if !self.tabs.has_prompt()
-            && let Some((context, rows)) = self.palette_rows()
+            && (key == Key::ShowPalette || self.source.as_ref().is_some_and(|s| s.editor()))
+            && let Some((context, mut rows)) = self.palette_rows()
         {
+            let title = match key {
+                Key::FileMenu => "File",
+                Key::EditMenu => "Edit",
+                Key::FindMenu => "Find",
+                Key::Find => "Find in document",
+                _ => "Command palette",
+            };
+            let finding = key == Key::Find;
+            if finding {
+                if !rows.iter().any(|r| r.key == key && r.enabled()) {
+                    return;
+                }
+                rows.clear();
+            } else if key != Key::ShowPalette {
+                rows.retain(|r| r.group == title);
+            }
             self.palette = Some(Palette {
+                title,
+                finding,
                 picker: Picker::new(rows),
                 filter: String::new(),
                 invalid: false,
@@ -195,6 +249,9 @@ impl Workbench<'_> {
                 None
             }
             Input::Scroll { x, y, rows } => {
+                if palette.finding {
+                    return None;
+                }
                 let mut pane = palette.viewport(size);
                 if pane.bounds().contains(x, y) {
                     pane.scroll(rows);
@@ -210,6 +267,7 @@ impl Workbench<'_> {
                 None
             }
             Input::Cancel | Input::Key(Key::Escape) => Some(Target::DismissPalette),
+            Input::Key(Key::Enter) if palette.finding => Some(Target::Command(Key::Find)),
             Input::Key(Key::Enter) => self.frame.focus(),
             Input::Key(key) => {
                 palette.key(key, size);
@@ -218,6 +276,15 @@ impl Workbench<'_> {
             Input::SourceWheel { .. } => None,
         };
         let result = match choice {
+            #[cfg(feature = "local-files")]
+            Some(Target::Command(Key::Find)) if palette.finding && !palette.invalid => {
+                if let Ok(query) = crate::FindQuery::new(&palette.filter)
+                    && self.tabs.editor_key(Key::Find, Some(query))
+                {
+                    self.palette = None;
+                }
+                None
+            }
             Some(Target::Command(key))
                 if palette
                     .picker
@@ -271,6 +338,15 @@ impl Palette {
     }
     fn key(&mut self, key: Key, size: (u32, u32)) {
         use Key::*;
+        if key == Backspace {
+            self.invalid = false;
+            self.filter.pop();
+            self.refilter(size);
+            return;
+        }
+        if self.finding {
+            return;
+        }
         let mut pane = self.viewport(size);
         match key {
             Up | Down | Tab | BackTab => self.picker.step(matches!(key, Down | Tab)),
@@ -280,12 +356,6 @@ impl Palette {
                 if let Some(n) = pane.page(self.picker.selected(), down) {
                     self.picker.near(n, down);
                 }
-            }
-            Backspace => {
-                self.invalid = false;
-                self.filter.pop();
-                self.refilter(size);
-                return;
             }
             _ => return,
         }

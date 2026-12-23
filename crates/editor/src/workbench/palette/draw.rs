@@ -33,7 +33,11 @@ impl Palette {
     fn panel(&self, (w, h): (u32, u32)) -> Rect {
         let width = (w - 32).min(672);
         let rows = self.picker.rows().len().clamp(3, 9) as u32;
-        let height = 144 + ROW * rows.min((h - 176) / ROW);
+        let height = if self.finding {
+            144
+        } else {
+            144 + ROW * rows.min((h - 176) / ROW)
+        };
         Rect::new((w - width) / 2, (h - height) / 3, width, height)
     }
 
@@ -71,7 +75,7 @@ impl Palette {
             Rect::new(x + 52, y + 5, 203, 38),
             Font::Heading,
             INK,
-            "Command palette",
+            self.title,
         );
         f.label(
             Rect::new(x + w - 183, y + 6, 133, 36),
@@ -89,7 +93,12 @@ impl Palette {
         );
         f.items.push(Item {
             bounds: close,
-            name: "Dismiss command palette, Escape".into(),
+            name: if self.finding {
+                "Cancel find, Escape"
+            } else {
+                "Dismiss command palette, Escape"
+            }
+            .into(),
             selected: false,
             target: Target::DismissPalette,
         });
@@ -118,7 +127,11 @@ impl Palette {
                     Rect::new(x + 64, y + 46, w - 96, 44),
                     Font::Body,
                     MUTED,
-                    "Search commands",
+                    if self.finding {
+                        "Type literal text"
+                    } else {
+                        "Search commands"
+                    },
                 );
             } else {
                 let columns = ((w - 84) / 10) as usize;
@@ -138,10 +151,40 @@ impl Palette {
         }
         f.items.push(Item {
             target: Target::Filter,
-            name: format!("Filter commands, {}", self.filter),
+            name: if self.finding {
+                "Find text".into()
+            } else {
+                format!("Filter commands, {}", self.filter)
+            },
             bounds: search,
             selected: false,
         });
+        if self.finding {
+            f.label(
+                Rect::new(x + 20, y + 94, w - 174, 44),
+                Font::Caption,
+                MUTED,
+                "Case sensitive   ·   Enter  Find   ·   Esc  Cancel",
+            );
+            let b = Rect::new(x + w - 126, y + 100, 110, 32);
+            let ready = !self.invalid && !self.filter.is_empty();
+            f.fill(b, 6, if ready { GREEN } else { 0xe7eeeb });
+            f.label(
+                Rect::new(b.x + 37, b.y, 70, 32),
+                Font::Body,
+                if ready { PAPER } else { MUTED },
+                "Find",
+            );
+            if ready {
+                f.items.push(Item {
+                    bounds: b,
+                    target: Target::Command(super::Key::Find),
+                    name: "Find in document, Enter".into(),
+                    selected: false,
+                });
+            }
+            return;
+        }
         let pane = self.viewport(size);
         let visible = pane.visible();
         if visible.is_empty() {

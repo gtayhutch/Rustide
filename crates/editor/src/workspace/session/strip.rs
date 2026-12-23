@@ -1,6 +1,7 @@
 //! Graphical commands enter through the same serialized session as edits,
 //! checkpoints, conflicts and review cancellation. No path-based lookup.
 mod copies;
+mod find;
 mod recovery;
 use super::controls::{Action, Invocation, Menu, Platform};
 use super::{CloseChoice, FileError, Session, ViewState};
@@ -19,7 +20,7 @@ impl Session {
             .iter()
             .position(|item| Some(item.file.document().id()) == self.active);
         // Capture only the ordinary editing actions supported by this page.
-        // Never expose review, approval or search prompts through the strip.
+        // Review, approval and workspace search have separate lifetimes.
         let mut edits = Vec::new();
         if source && active.is_some() {
             let platform = if cfg!(target_os = "macos") {
@@ -33,10 +34,17 @@ impl Session {
                 edits.extend(
                     controls
                         .menu(Menu::Edit)
+                        .chain(controls.menu(Menu::Find))
                         .filter(|item| {
                             matches!(
                                 item.action(),
-                                Action::Undo | Action::Redo | Action::SelectAll
+                                Action::Undo
+                                    | Action::Redo
+                                    | Action::SelectAll
+                                    | Action::Find
+                                    | Action::Next
+                                    | Action::Previous
+                                    | Action::ClearFind
                             )
                         })
                         .cloned(),
@@ -78,6 +86,9 @@ impl Session {
         let binding = request.binding.ok_or(FileError::StaleView)?;
         match request.action {
             TabAction::Edit(i, action) => {
+                if !matches!(action, Action::Undo | Action::Redo | Action::SelectAll) {
+                    return Err(FileError::StaleView);
+                }
                 if self.active != Some(binding.rows.get(i).ok_or(FileError::StaleView)?.id())
                     || request.position.is_none()
                 {

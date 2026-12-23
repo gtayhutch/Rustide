@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn project_find_is_available_from_the_keyboard() {
+    let find = Logical::Character("f".into());
+    let ctrl = ModifiersState::CONTROL;
+    assert!(shortcut(&find, ctrl, false).is_some());
+    assert_eq!(shortcut(&find, ctrl, true), None);
+    assert_eq!(shortcut(&find, ctrl | ModifiersState::ALT, false), None);
+    let f3 = Logical::Named(NamedKey::F3);
+    let next = shortcut(&f3, ModifiersState::empty(), false);
+    assert!(next.is_some());
+    assert_ne!(next, shortcut(&f3, ModifiersState::SHIFT, false));
+    assert_eq!(shortcut(&f3, ctrl, false), None);
+}
+
+#[test]
 fn file_shortcuts_do_not_consume_altgr_or_repeats() {
     let ctrl = ModifiersState::CONTROL;
     let s = Logical::Character("s".into());
@@ -36,6 +50,16 @@ struct View {
 }
 
 impl View {
+    fn input_text(&mut self, text: &str) {
+        for c in text.chars() {
+            assert!(!self.dispatch(Input::Text(c)));
+        }
+    }
+
+    fn command(&mut self, key: Key) {
+        assert!(!self.dispatch(Input::Activate(Target::Command(key))));
+    }
+
     fn new(worker: RecoveryWorker) -> Self {
         let Reply::Page(page) = open(&worker, true).unwrap() else {
             panic!()
@@ -135,6 +159,175 @@ impl View {
         );
         assert!(self.dispatch(Input::Key(Key::Enter)));
     }
+}
+
+#[test]
+fn find_uses_live_caret_and_same_selection_from_menu_palette_and_keys() {
+    use rustide_editor::workbench::CaretCommand;
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let project = files.0.join("project");
+    let disk = project.join(NAME);
+    fs::write(&disk, "one one\r\ncafe\u{301}").unwrap();
+    let mut view = View::new(RecoveryWorker::start(&project, files.0.join("home")).unwrap());
+    view.ui
+        .navigate_source(CaretCommand::Right, false, &mut view.text)
+        .unwrap();
+    view.paint();
+    view.command(Key::FindMenu);
+    assert!(view.shows("Find Next"));
+    assert!(
+        !view
+            .ui
+            .frame()
+            .items()
+            .iter()
+            .any(|i| i.target == Target::Command(Key::FindNext))
+    );
+    view.command(Key::Find);
+    assert!(!view.ui.is_typing_view());
+    view.input_text("one");
+    view.command(Key::Find);
+    let selection = |v: &View| v.ui.source_position().unwrap().selection();
+    assert_eq!(selection(&view), 4..7);
+    view.key(Key::FindNext);
+    assert!(view.shows("Wrapped"));
+    assert_eq!(selection(&view), 0..3);
+    view.key(Key::ShowPalette);
+    view.input_text("previous");
+    view.key(Key::Enter);
+    assert_eq!(selection(&view), 4..7);
+    view.key(Key::Find);
+    view.input_text("ONE");
+    view.key(Key::Enter);
+    assert!(view.shows("No match"));
+    assert_eq!(selection(&view), 4..7);
+    view.key(Key::Find);
+    view.input_text("cafe");
+    view.key(Key::Enter);
+    assert!(view.shows("Cannot select"));
+    assert_eq!(selection(&view), 4..7);
+    view.key(Key::Find);
+    view.input_text("cafe\u{301}");
+    view.key(Key::Enter);
+    assert_eq!(selection(&view), 9..15);
+    view.key(Key::Escape);
+    view.key(Key::Escape);
+    view.key(Key::FindMenu);
+    assert!(
+        !view
+            .ui
+            .frame()
+            .items()
+            .iter()
+            .any(|i| i.target == Target::Command(Key::FindNext))
+    );
+    view.key(Key::Escape);
+    view.insert("two");
+    assert_eq!(view.ui.source_row(1).unwrap().text, Some("two"));
+    view.command(Key::EditMenu);
+    view.command(Key::Undo);
+    assert_eq!(view.ui.source_row(1).unwrap().text, Some("cafe\u{301}"));
+    view.command(Key::FileMenu);
+    assert!(view.shows("Save a Copy"));
+    view.key(Key::Escape);
+    assert!(view.dispatch(Input::Key(Key::CloseTab)));
+    assert_eq!(fs::read_to_string(disk).unwrap(), "one one\r\ncafe\u{301}");
+}
+
+#[test]
+fn pending_find_cannot_override_newer_worker_selection() {
+    use rustide_editor::workspace::Command;
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let project = files.0.join("project");
+    let mut view = View::new(RecoveryWorker::start(&project, files.0.join("home")).unwrap());
+    view.insert("draft");
+    view.key(Key::Find);
+    view.input_text("raf");
+    view.commands
+        .dispatch(&mut view.ui, Input::Key(Key::Enter))
+        .unwrap();
+    view.worker
+        .submit(|s| {
+            let tab = s.tab(s.active_tab().unwrap()).unwrap();
+            let _ = s.dispatch(&tab, Command::SelectAll).unwrap();
+        })
+        .unwrap()
+        .recv()
+        .unwrap();
+    assert!(!view.complete());
+    assert!(view.shows("View changed"));
+    assert_eq!(view.ui.source_position().unwrap().selection(), 0..5);
+    view.discard();
+}
+
+#[test]
+fn project_menus_fit_minimum_window_and_hold_no_authority_after_resize() {
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let project = files.0.join("project");
+    let mut view = View::new(RecoveryWorker::start(&project, files.0.join("home")).unwrap());
+    view.ui.resize(480, 320).unwrap();
+    for key in [Key::FileMenu, Key::EditMenu, Key::FindMenu] {
+        assert!(
+            view.ui
+                .frame()
+                .items()
+                .iter()
+                .any(|i| i.target == Target::Command(key))
+        );
+    }
+    view.ui.resize(1040, 610).unwrap();
+    view.paint();
+    view.key(Key::Find);
+    view.input_text("x");
+    let old = view.ui.capture(Input::Key(Key::Enter)).unwrap();
+    view.ui.resize(480, 320).unwrap();
+    assert_eq!(view.ui.dispatch(old).err(), Some(Error::Stale));
+    assert!(view.ui.is_typing_view());
+    view.ui.resize(1040, 610).unwrap();
+    view.paint();
+    assert!(view.dispatch(Input::Key(Key::CloseTab)));
+}
+
+#[test]
+fn find_rejects_partial_emoji_and_summary_rows() {
+    use crate::text::selectable;
+    let family = "👨‍👩‍👧";
+    assert!(!selectable(family, 0..4));
+    assert!(!selectable(family, 7..family.len()));
+    assert!(selectable(family, 0..family.len()));
+    assert!(!selectable(&"x".repeat(1025), 0..1));
+    assert!(selectable(
+        &format!("{}\r\nx", "x".repeat(1025)),
+        1027..1028
+    ));
+}
+
+#[test]
+fn invalid_find_and_close_cannot_turn_search_text_into_an_edit() {
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let project = files.0.join("project");
+    let mut view = View::new(RecoveryWorker::start(&project, files.0.join("home")).unwrap());
+    view.insert("draft");
+    view.key(Key::Find);
+    view.key(Key::Enter);
+    assert!(!view.ui.is_typing_view());
+    view.input_text(&"界".repeat(43));
+    view.key(Key::Enter);
+    assert!(view.shows("128 bytes"));
+    view.key(Key::Backspace);
+    view.input_text("draft");
+    let old = view.ui.capture(Input::Key(Key::Enter)).unwrap();
+    view.ui.set_active(false);
+    view.ui.set_active(true);
+    view.paint();
+    assert_eq!(view.ui.dispatch(old).err(), Some(Error::Stale));
+    assert!(view.ui.is_typing_view());
+    view.key(Key::Find);
+    view.input_text("cancel");
+    view.close();
+    view.key(Key::Escape);
+    assert_eq!(view.ui.source_row(0).unwrap().text, Some("draft"));
+    view.discard();
 }
 
 #[test]
@@ -451,6 +644,53 @@ fn changed_original_allows_explicit_rescue_and_keeps_journal() {
     drop(view);
     fs::write(folder.join(NAME), "changed").unwrap();
     rescue(&folder, open(), EDIT);
+}
+
+#[test]
+fn delayed_save_keeps_early_find_text_out_of_the_source_queue() {
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let folder = files.0.join("project");
+    let mut view = View::new(RecoveryWorker::start(&folder, files.0.join("home")).unwrap());
+    view.insert("before");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut host = Host::new(Profile::Project, tx, None);
+    host.busy = false;
+    host.queue.push(Typing::Save, Duration::ZERO).unwrap();
+    assert!(host.drive_save(&mut view.ui).unwrap());
+    view.paint();
+    assert!(host.files.saving && view.ui.is_typing_view());
+    let f = Logical::Character("f".into());
+    let find = shortcut(&f, ModifiersState::CONTROL, false);
+    assert!(host.files.filter_input(find, &f, false, None));
+    for c in ["f", "o", "r"] {
+        assert!(
+            host.files
+                .filter_input(None, &Logical::Character(c.into()), true, Some(c))
+        );
+    }
+    assert!(
+        host.files
+            .filter_input(None, &Logical::Named(NamedKey::Enter), true, None)
+    );
+    let saved = resolve(&view.worker, rx.try_recv().unwrap()).unwrap();
+    host.receive(saved, &mut view.ui, &mut view.text).unwrap();
+    view.paint();
+    assert!(host.drive_files(&mut view.ui).unwrap());
+    view.paint();
+    assert!(host.queue.front().is_none() && rx.try_recv().is_err());
+    assert!(view.shows("Find in document") && view.shows("for"));
+    view.key(Key::Enter);
+    assert_eq!(view.ui.source_position().unwrap().selection(), 2..5);
+    assert_eq!(view.ui.source_row(0).unwrap().text, Some("before"));
+    assert_eq!(fs::read(folder.join(NAME)).unwrap(), b"before");
+    // The verified pre-save checkpoint still needs an explicit decision.
+    view.close();
+    view.key(Key::Down);
+    assert_eq!(
+        view.ui.frame().focus(),
+        Some(Target::Decision(TabDecision::KeepRecovery))
+    );
+    assert!(view.dispatch(Input::Key(Key::Enter)));
 }
 
 #[test]

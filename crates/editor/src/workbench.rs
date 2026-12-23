@@ -103,6 +103,13 @@ pub enum Target {
 pub enum Key {
     /// F1 or Primary+Shift+P. Send only the initial press, as for Enter.
     ShowPalette,
+    FileMenu,
+    EditMenu,
+    FindMenu,
+    Find,
+    FindNext,
+    FindPrevious,
+    ClearFind,
     Recovery,
     Backspace,
     Undo,
@@ -525,6 +532,9 @@ impl<'a> Workbench<'a> {
         let evidence = match id {
             Target::Recovery(_) => return self.key(Key::Recovery),
             Target::Palette => return self.key(Key::ShowPalette),
+            Target::Command(key @ (Key::FileMenu | Key::EditMenu | Key::FindMenu)) => {
+                return self.key(key);
+            }
             Target::Filter | Target::Command(_) | Target::DismissPalette => return None,
             Target::Service(i) => {
                 self.select(i);
@@ -562,8 +572,8 @@ impl<'a> Workbench<'a> {
 
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
-        if key == ShowPalette {
-            self.open_palette();
+        if matches!(key, ShowPalette | FileMenu | EditMenu | FindMenu | Find) {
+            self.open_palette(key);
             return None;
         }
         if self.can_recover() && (key == Recovery || (key == Enter && self.tabs.count() == 0)) {
@@ -579,9 +589,19 @@ impl<'a> Workbench<'a> {
         if self.tabs.handle_key(key) {
             return None;
         }
+        #[cfg(feature = "local-files")]
+        if key == Escape
+            && self.source_notice().is_none()
+            && self.source.as_ref().is_some_and(|s| s.editor())
+            && self.tabs.editor_key(ClearFind, None)
+        {
+            return None;
+        }
         if let Some(source) = &mut self.source {
             #[cfg(feature = "local-files")]
-            if self.tabs.editor_key(key) {
+            if (source.editor() || matches!(key, Undo | Redo | SelectAll))
+                && self.tabs.editor_key(key, None)
+            {
                 return None;
             }
             if key == Save && source.dirty {
@@ -593,7 +613,8 @@ impl<'a> Workbench<'a> {
         }
         let facts = self.facts?;
         match key {
-            Recovery | ShowPalette | Backspace | Undo | Redo | SelectAll | NextTab
+            FileMenu | EditMenu | FindMenu | Find | FindNext | FindPrevious | ClearFind
+            | Recovery | ShowPalette | Backspace | Undo | Redo | SelectAll | NextTab
             | PreviousTab | CloseTab | Save | Left | Right | Compare | SaveCopy | NextChange
             | PreviousChange => {
                 return None;

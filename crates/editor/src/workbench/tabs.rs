@@ -41,6 +41,8 @@ pub enum TabAction {
 #[must_use]
 pub struct TabRequest {
     #[cfg(feature = "local-files")]
+    pub(crate) query: Option<crate::FindQuery>,
+    #[cfg(feature = "local-files")]
     pub(crate) recovery: Option<Box<super::recovery::Center>>,
     pub(crate) copy: Option<super::source::CopyPlan>,
     pub(crate) action: TabAction,
@@ -251,6 +253,10 @@ impl Tabs {
                     Action::Undo => Key::Undo,
                     Action::Redo => Key::Redo,
                     Action::SelectAll => Key::SelectAll,
+                    Action::Find => Key::Find,
+                    Action::Next => Key::FindNext,
+                    Action::Previous => Key::FindPrevious,
+                    Action::ClearFind => Key::ClearFind,
                     _ => return None,
                 },
                 item,
@@ -259,7 +265,10 @@ impl Tabs {
     }
 
     #[cfg(feature = "local-files")]
-    pub(super) fn editor_key(&mut self, key: Key) -> bool {
+    pub(super) fn editor_key(&mut self, key: Key, query: Option<crate::FindQuery>) -> bool {
+        if (key == Key::Find) != query.is_some() {
+            return false;
+        }
         let Some(action) = self
             .editor_items()
             .find_map(|(k, item)| (k == key && item.disabled().is_none()).then(|| item.action()))
@@ -273,6 +282,9 @@ impl Tabs {
             && let Some(i) = strip.active
         {
             self.submit(TabAction::Edit(i, action));
+            if let Self::Waiting(Some(request)) = self {
+                request.query = query;
+            }
         }
         true
     }
@@ -364,6 +376,8 @@ impl Tabs {
             return;
         };
         *self = Self::Waiting(Some(TabRequest {
+            #[cfg(feature = "local-files")]
+            query: None,
             #[cfg(feature = "local-files")]
             recovery: None,
             copy,

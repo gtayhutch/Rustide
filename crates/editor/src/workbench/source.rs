@@ -38,6 +38,9 @@ impl SourcePosition {
 /// No disk contents, raw errors or absolute paths enter the frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceNotice {
+    Found { wrapped: bool },
+    NotFound,
+    MatchUnavailable,
     Conflict { tab: usize, missing: bool },
     Saved,
     Stale,
@@ -254,6 +257,14 @@ impl SourcePane {
             return binding.saving();
         }
         false
+    }
+
+    pub(super) fn editor(&self) -> bool {
+        self.file_controls
+            && self.input_label().is_some()
+            && self.extra.is_none()
+            && !self.saving()
+            && !self.typing_blocked()
     }
 
     fn typing_blocked(&self) -> bool {

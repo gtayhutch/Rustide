@@ -58,7 +58,7 @@ fn resolve(worker: &RecoveryWorker, request: Request) -> Result<Reply, &'static 
             let (closed, review, input) = worker
                 .submit(move |s| {
                     let close = matches!(req.action(), TabAction::Close(..));
-                    let (result, input) = s.apply_editor_request(*req);
+                    let (result, input) = s.apply_editor_command(*req, crate::text::selectable);
                     (
                         close && result.is_ok() && s.active_tab().is_none(),
                         close && matches!(result, Err(FileError::StaleClose)),
@@ -129,7 +129,7 @@ pub(super) fn serve(
 
 #[derive(Default)]
 pub(super) struct Commands {
-    pub(super) pending: Option<Key>,
+    pub(super) pending: Option<(Key, String)>,
     request: Option<Request>,
     in_flight: bool,
     pub(super) saving: bool,
@@ -137,6 +137,50 @@ pub(super) struct Commands {
 }
 
 impl Commands {
+    // File verification can still be running when Ctrl+F arrives. Once a
+    // filter is requested, subsequent text must never join the source queue.
+    // Enter has no authority until the new field has actually been presented.
+    fn filter_input(
+        &mut self,
+        command: Option<Key>,
+        key: &Logical,
+        plain: bool,
+        text: Option<&str>,
+    ) -> bool {
+        use rustide_editor::workbench::MAX_FILTER_BYTES;
+        if let Some((Key::Find | Key::ShowPalette, value)) = &mut self.pending {
+            if plain {
+                match key {
+                    Logical::Named(NamedKey::Escape) => self.pending = None,
+                    Logical::Named(NamedKey::Backspace) => {
+                        if value.len() > MAX_FILTER_BYTES {
+                            value.clear();
+                        } else {
+                            value.pop();
+                        }
+                    }
+                    _ if value.len() <= MAX_FILTER_BYTES => {
+                        if let Some(c) = field_char(text) {
+                            // Keep one excess scalar so the field shows its
+                            // normal error instead of silently truncating.
+                            value.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return true;
+        }
+        if let Some(key @ (Key::Find | Key::ShowPalette)) = command
+            && self.pending.is_none()
+            && (!self.locked() || self.saving)
+        {
+            self.pending = Some((key, String::new()));
+            return true;
+        }
+        false
+    }
+
     pub(super) fn ready(&self) -> bool {
         self.request.is_some()
     }
@@ -174,14 +218,31 @@ impl Commands {
     }
 }
 
+fn field_char(text: Option<&str>) -> Option<char> {
+    let mut chars = text?.chars();
+    let c = chars.next()?;
+    (!c.is_control() && chars.next().is_none()).then_some(c)
+}
+
 fn shortcut(key: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
-    if repeat || !keys.control_key() || keys.alt_key() || keys.super_key() {
+    if repeat || keys.alt_key() || keys.super_key() {
         return None;
+    }
+    if !keys.control_key() {
+        return match (key, keys.shift_key()) {
+            (Logical::Named(NamedKey::F1), false) => Some(Key::ShowPalette),
+            (Logical::Named(NamedKey::F3), false) => Some(Key::FindNext),
+            (Logical::Named(NamedKey::F3), true) => Some(Key::FindPrevious),
+            _ => None,
+        };
     }
     let Logical::Character(c) = key else {
         return None;
     };
     match (c.as_str(), keys.shift_key()) {
+        ("p" | "P", true) => Some(Key::ShowPalette),
+        ("f" | "F", false) => Some(Key::Find),
+        ("a" | "A", false) => Some(Key::SelectAll),
         ("s" | "S", false) => Some(Key::Save),
         ("s" | "S", true) => Some(Key::SaveCopy),
         ("d" | "D", false) => Some(Key::Compare),
@@ -240,6 +301,19 @@ impl Host {
                     self.begin_close(ui);
                     return true;
                 }
+                let plain = !keys.control_key() && !keys.alt_key() && !keys.super_key();
+                if ui.is_typing_view()
+                    && self.files.filter_input(
+                        command,
+                        &event.logical_key,
+                        plain,
+                        event.text.as_deref(),
+                    )
+                {
+                    controls.cancel_gesture();
+                    self.queue.end_run();
+                    return true;
+                }
                 if command == Some(Key::Save)
                     && ui.is_typing_view()
                     && (!self.files.locked() || self.files.saving)
@@ -264,7 +338,7 @@ impl Host {
                     if let Some(key) = command {
                         controls.cancel_gesture();
                         self.queue.end_run();
-                        self.files.pending = Some(key);
+                        self.files.pending = Some((key, String::new()));
                         return true;
                     }
                     if event.logical_key == Logical::Named(NamedKey::Escape) && !self.waiting() {
@@ -273,18 +347,13 @@ impl Host {
                     }
                     return false;
                 }
-                let plain = !keys.control_key() && !keys.alt_key() && !keys.super_key();
                 if let Some(key) = command.or_else(|| {
                     plain
                         .then(|| modal(&event.logical_key, keys.shift_key(), event.repeat))
                         .flatten()
                 }) {
                     let _ = self.files.dispatch(ui, Input::Key(key));
-                } else if plain
-                    && let Some(value) = event.text.as_deref()
-                    && value.chars().count() == 1
-                    && let Some(c) = value.chars().next().filter(|c| !c.is_control())
-                {
+                } else if plain && let Some(c) = field_char(event.text.as_deref()) {
                     let _ = self.files.dispatch(ui, Input::Text(c));
                 }
                 return true;
@@ -339,8 +408,12 @@ impl Host {
 
     pub(super) fn drive_files(&mut self, ui: &mut Workbench<'_>) -> Result<bool, &'static str> {
         if self.files.request.is_none() {
-            let result = if let Some(key) = self.files.pending {
-                self.files.dispatch(ui, Input::Key(key))
+            let result = if let Some((key, text)) = &self.files.pending {
+                if matches!(key, Key::Find | Key::ShowPalette) {
+                    ui.open_editor_filter(*key, text)
+                } else {
+                    self.files.dispatch(ui, Input::Key(*key))
+                }
             } else if self.closing {
                 if ui.source_position().is_none() {
                     self.files.request = Some(Request::Finish);

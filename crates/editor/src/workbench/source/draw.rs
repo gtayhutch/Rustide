@@ -1,6 +1,6 @@
 use super::{CELL, CODE_X, SourceNotice, SourcePane};
 use crate::workbench::{
-    Font, Frame, Item, Rect, Target,
+    Font, Frame, Item, Key, Rect, Target,
     tabs::{Tabs, shorten},
 };
 
@@ -26,7 +26,9 @@ impl SourcePane {
                 "Saving…   Further typing will apply after the save.",
             );
         } else {
-            tabs.draw_header(f, self.file_controls);
+            if tabs.draw_header(f, self.file_controls) && self.editor() {
+                self.menus(f);
+            }
         }
         self.heading(f);
         let pane = self.viewport(f.size());
@@ -59,7 +61,7 @@ impl SourcePane {
                 Font::Caption,
                 PAPER,
                 if self.file_controls && self.input_label().is_some() {
-                    "Ctrl+S  Save    ·    Ctrl+R  Recovery    ·    Ctrl+Q  Quit"
+                    "Ctrl+F  Find    ·    Ctrl+S  Save    ·    Ctrl+Q  Quit"
                 } else if self.input_label().is_some() {
                     "Ctrl+C  Copy    ·    Ctrl+X  Cut    ·    Ctrl+V  Paste"
                 } else if self.caret.is_some() {
@@ -98,6 +100,55 @@ impl SourcePane {
                 )
             },
         );
+    }
+
+    // Use the free end of the tab strip. Keep every tab hit target intact
+    // when horizontal space is tight. F1 is always available.
+    fn menus(&self, f: &mut Frame) {
+        let end = f
+            .items
+            .iter()
+            .map(|i| i.bounds.x + i.bounds.width)
+            .max()
+            .unwrap_or(0);
+        let mut x = f.width - 10;
+        let commands = if x.saturating_sub(end) < 282 {
+            ("F1", 46)
+        } else {
+            ("Commands  F1", 118)
+        };
+        for (key, label, width) in [
+            (Key::ShowPalette, commands.0, commands.1),
+            (Key::FindMenu, "Find", 56),
+            (Key::EditMenu, "Edit", 52),
+            (Key::FileMenu, "File", 50),
+        ] {
+            if x < end + width + 6 {
+                break;
+            }
+            x -= width;
+            let b = Rect::new(x, 11, width, 34);
+            let palette = key == Key::ShowPalette;
+            if palette {
+                f.fill(b, 6, 0x2c4f52);
+            }
+            f.label(
+                Rect::new(x + 11, 11, width - 12, 34),
+                Font::Body,
+                PAPER,
+                label,
+            );
+            f.items.push(Item {
+                bounds: b,
+                target: if palette {
+                    Target::Palette
+                } else {
+                    Target::Command(key)
+                },
+                name: label.into(),
+                selected: false,
+            });
+        }
     }
 
     fn heading(&self, f: &mut Frame) {
@@ -150,6 +201,23 @@ impl SourcePane {
         let Some(notice) = self.notice else { return };
         use SourceNotice::*;
         let (title, detail) = match notice {
+            Found { wrapped } => (
+                if wrapped {
+                    "Match found   ·   Wrapped"
+                } else {
+                    "Match found"
+                }
+                .into(),
+                "F3  Next    ·    Shift+F3  Previous    ·    Ctrl+F  New search",
+            ),
+            NotFound => (
+                "No match".into(),
+                "Case-sensitive search. Selection unchanged.",
+            ),
+            MatchUnavailable => (
+                "Cannot select this match".into(),
+                "Check for a partial character or a long line. Selection unchanged.",
+            ),
             Copied => (
                 "Copy created".into(),
                 "The original tab and its saved version are unchanged.",
@@ -191,7 +259,7 @@ impl SourcePane {
                 "Check the file and recovery state before trying again.",
             ),
         };
-        let (bg, fg) = if matches!(notice, Saved | Copied) {
+        let (bg, fg) = if matches!(notice, Saved | Copied | Found { .. }) {
             (0xd8eee5, GREEN)
         } else {
             (0xffe7d5, ORANGE)

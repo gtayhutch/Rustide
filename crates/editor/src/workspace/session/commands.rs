@@ -64,12 +64,26 @@ pub struct FindCompletion {
 impl FindTask {
     /// Scan the captured snapshot. No filesystem or session access.
     pub fn run(self) -> Result<FindCompletion, FindError> {
+        self.run_checked(|_, _| true)
+    }
+
+    /// The graphical host has stricter caret boundaries than a UTF-8
+    /// document. Reject an unrepresentable hit before publishing it.
+    pub(super) fn run_checked(
+        self,
+        selectable: impl FnOnce(&str, std::ops::Range<usize>) -> bool,
+    ) -> Result<FindCompletion, FindError> {
         let view = self.request.tab.view();
         let bounds = view.anchor.min(view.cursor)..view.anchor.max(view.cursor);
         let hit = self
             .request
             .query
             .search(&self.snapshot, bounds, self.direction)?;
+        if let Some(found) = &hit
+            && !selectable(self.snapshot.text(), found.range.clone())
+        {
+            return Err(FindError::InvalidSelection);
+        }
         Ok(FindCompletion {
             request: self.request,
             hit,

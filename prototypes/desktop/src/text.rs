@@ -16,6 +16,46 @@ const MAX_LABEL_BYTES: usize = 4096;
 const MAX_GLYPHS: usize = 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Find returns UTF-8 ranges. Require the same whole graphemes as pointer
+/// and arrow navigation before the worker changes the editable selection.
+pub(crate) fn selectable(text: &str, hit: std::ops::Range<usize>) -> bool {
+    let Some(needle) = text.get(hit.clone()) else {
+        return false;
+    };
+    if needle.is_empty() || needle.contains(['\r', '\n']) {
+        return false;
+    }
+    let start = text[..hit.start].rfind(['\r', '\n']).map_or(0, |i| i + 1);
+    let end = text[hit.end..]
+        .find(['\r', '\n'])
+        .map_or(text.len(), |i| i + hit.end);
+    let row = &text[start..end];
+    if row.len() > rustide_editor::workbench::MAX_LINE_BYTES {
+        return false;
+    }
+    if row.is_ascii() {
+        return true;
+    }
+    // Motion::Next advances only from an exact grapheme boundary. This
+    // operation needs neither glyph shaping nor installed font access.
+    let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+    let mut buffer = Buffer::new_empty(Metrics::new(18., 26.));
+    buffer.set_text(row, &Attrs::new(), Shaping::Advanced, None);
+    [hit.start - start, hit.end - start]
+        .into_iter()
+        .all(|byte| {
+            byte == row.len()
+                || buffer
+                    .cursor_motion(
+                        &mut fonts,
+                        Cursor::new(0, byte),
+                        None,
+                        cosmic_text::Motion::Next,
+                    )
+                    .is_some_and(|(next, _)| next.line == 0 && next.index > byte)
+        })
+}
+
 pub struct Text {
     pub candidate: Option<Rect>,
     source: source::Cache,
