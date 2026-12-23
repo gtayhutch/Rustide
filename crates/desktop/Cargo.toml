@@ -1,20 +1,15 @@
-[workspace]
-resolver = "3"
-
-[workspace.lints.rust]
-unsafe_code = "forbid"
-
 [package]
 name = "rustide-desktop"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.100.0"
 publish = false
 
 [lints]
 workspace = true
 
 [dependencies]
-rustide-editor = { path = "../../crates/editor", default-features = false, features = ["local-files"] }
+rustide-editor = { path = "../editor", default-features = false, features = ["local-files"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }

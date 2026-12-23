@@ -6,6 +6,10 @@ on:
     branches: [main]
     paths:
       - .github/workflows/desktop-replay.yml
+      - Cargo.lock
+      - Cargo.toml
+      - crates/editor/Cargo.toml
+      - tools/check-workspace.py
       - crates/editor/examples/desktop/**
       - crates/editor/src/lib.rs
       - crates/editor/src/transaction.rs
@@ -40,27 +44,10 @@ jobs:
           cargo -V
           python_cmd=python3
           if [ "$RUNNER_OS" = Windows ]; then python_cmd=python; fi
-          "$python_cmd" - <<'PY'
-          import json, os, platform, subprocess
-          print(platform.platform(), platform.machine())
-          host = os.environ["EXPECTED_HOST"]
-          compiler = subprocess.check_output(["rustc", "-vV"], text=True)
-          if f"host: {host}" not in compiler.splitlines():
-              raise SystemExit("Unexpected compiler host")
-          graph = json.loads(subprocess.check_output([
-              "cargo", "metadata", "--format-version", "1", "--locked",
-              "--no-default-features", "--filter-platform", host
-          ]))
-          packages = graph["packages"]
-          if len(packages) != 1 or packages[0]["name"] != "rustide-editor" or packages[0]["source"] is not None:
-              raise SystemExit("Review the changed editor graph before compilation")
-          if any(set(t["kind"]) - {"lib", "example", "test"} for t in packages[0]["targets"]):
-              raise SystemExit("Review the changed targets before compilation")
-          PY
-          cargo tree --locked --offline --no-default-features --edges normal,build,dev,features
+          "$python_cmd" -I -S tools/check-workspace.py "$EXPECTED_HOST"
       - name: Exercise the desktop model under streaming load
         run: |
-          flags=(--locked --offline --release --no-default-features --example desktop)
+          flags=(-p rustide-editor --locked --offline --release --no-default-features --example desktop)
           cargo test "${flags[@]}"
           cargo run "${flags[@]}" -- --measure
           cargo run "${flags[@]}" -- --paced

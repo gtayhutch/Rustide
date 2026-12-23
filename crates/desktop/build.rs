@@ -8,7 +8,7 @@ fn main() {
         Ok("x86_64-pc-windows-msvc"),
         "This prototype has only been reviewed for Windows x64 MSVC"
     );
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../gpui/windows.manifest");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("windows.manifest");
     let input = manifest.to_str().expect("manifest path must be Unicode");
     assert!(!input.contains(['\r', '\n']), "invalid manifest path");
     println!("cargo:rerun-if-changed={input}");

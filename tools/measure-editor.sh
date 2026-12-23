@@ -2,7 +2,7 @@
 # Run after inventorying the locked graph. Do not overlap with other tests.
 set -euo pipefail
 export RUSTIDE_EDITOR_BUDGETS=${RUSTIDE_EDITOR_BUDGETS:-report}
-flags=(--release --locked --offline)
+flags=(-p rustide-editor --release --locked --offline)
 serial=(--nocapture --test-threads=1)
 rounds=${RUSTIDE_EDITOR_ROUNDS:-1}
 [[ $rounds == 1 || $rounds == 3 ]] || { echo 'Choose one or three rounds.' >&2; exit 1; }

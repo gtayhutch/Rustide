@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/editor"]
+members = ["crates/editor", "crates/desktop"]
+# The desktop build requires the reviewed Windows x64 MSVC environment.
+default-members = ["crates/editor"]
 resolver = "3"
 
 # Every package must explicitly inherit this rule, including its test targets.

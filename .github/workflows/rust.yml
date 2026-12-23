@@ -9,23 +9,55 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   build:
-
     runs-on: ubuntu-latest
-
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Verify the Linux editor graph before compilation
+        run: python3 -I -S tools/check-workspace.py x86_64-unknown-linux-gnu
+      - name: Build and test the editor alone
+        run: |
+          cargo build --locked --offline -p rustide-editor
+          cargo test --locked --offline -p rustide-editor
+          cargo test --locked --offline -p rustide-editor --no-default-features
+
+  windows-desktop:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the reviewed Windows toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Verify the Windows desktop graph before compilation
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+        run: python -I -S tools/check-workspace.py x86_64-pc-windows-msvc --desktop
+      - name: Check the desktop and run synthetic tests
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.0"
+          CARGO_NET_OFFLINE: "true"
+          RUSTIDE_TEST_PREFLIGHT: "1"
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt -p rustide-desktop -- --check
+          cargo check --locked --offline -p rustide-desktop --all-targets
+          cargo clippy --locked --offline -p rustide-desktop --all-targets -- -D warnings
+          cargo test --locked --offline -p rustide-desktop
+          cargo test --locked --offline -p rustide-desktop --release
+          cargo build --locked --offline -p rustide-desktop --release
 
   windows-editor:
     runs-on: windows-2025
     timeout-minutes: 15
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -33,37 +65,11 @@ jobs:
       - name: Verify the Windows file graph before compilation
         shell: pwsh
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $target = 'x86_64-pc-windows-msvc'
-          $compiler = rustc -vV
-          $compiler
+          rustc -vV
           cargo -V
-          if ($compiler -notcontains "host: $target") { throw 'Unexpected Rust host' }
-          if ((Get-FileHash Cargo.lock).Hash -ne 'EA5745A962B8909B7868238C2B2361F8BE173A33D53167BF5C9E17E98DFA120D') {
-              throw 'Review the changed Windows lockfile'
-          }
-          $graph = cargo metadata --format-version 1 --filter-platform $target --locked | ConvertFrom-Json
-          $expected = @{
-              'rustide-editor' = 'default,local-files'
-              'winapi-util' = ''
-              'windows-link' = ''
-              'windows-sys' = 'Win32,Win32_Foundation,Win32_Storage,Win32_Storage_FileSystem,Win32_System,Win32_System_Console,Win32_System_SystemInformation,default'
-          }
-          foreach ($package in $graph.packages) {
-              $node = $graph.resolve.nodes | Where-Object id -CEQ $package.id
-              $local = $package.name -ceq 'rustide-editor'
-              if (!$expected.ContainsKey($package.name) -or !$node -or
-                  $local -ne ($null -eq $package.source) -or
-                  ($node.features -join ',') -cne $expected[$package.name] -or
-                  ($package.targets.kind | Where-Object { $_ -notin 'lib','example','test' })) {
-                  throw 'Review the changed Windows package graph'
-              }
-              $expected.Remove($package.name)
-          }
-          if ($expected.Count) { throw 'Incomplete Windows graph' }
-          cargo tree --locked --offline --workspace --edges normal,build,dev,features
+          python -I -S tools/check-workspace.py x86_64-pc-windows-msvc
       - name: Replay the offline Windows editor
-        run: cargo test --locked --offline --release --test walkthrough --test search --test session
+        run: cargo test --locked --offline -p rustide-editor --release --test walkthrough --test search --test session
       - name: Compare release timings with editor budgets
         shell: bash
         run: RUSTIDE_EDITOR_ROUNDS=3 bash tools/measure-editor.sh
@@ -71,8 +77,6 @@ jobs:
   macos-editor:
     runs-on: macos-15
     timeout-minutes: 15
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -88,47 +92,32 @@ jobs:
           test "$(uname -m)" = arm64
           rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
       - name: Verify the macOS editor graph before compiling
-        shell: bash
-        run: |
-          for mode in "" "--no-default-features"; do
-            cargo metadata --locked --format-version 1 --filter-platform aarch64-apple-darwin $mode > "$RUNNER_TEMP/editor.json"
-            python3 - "$RUNNER_TEMP/editor.json" <<'PY'
-          import json, sys
-          with open(sys.argv[1]) as stream:
-              packages = json.load(stream)["packages"]
-          if len(packages) != 1 or packages[0]["name"] != "rustide-editor":
-              sys.exit("Review the changed macOS dependency graph before building")
-          for target in packages[0]["targets"]:
-              if set(target["kind"]) - {"lib", "test", "example"}:
-                  sys.exit("Review the new target before building")
-          PY
-            cargo tree --locked --offline --workspace --edges normal,build,dev,features $mode
-          done
+        run: python3 -I -S tools/check-workspace.py aarch64-apple-darwin
       - name: Check private APFS recovery and file replacement
         shell: bash
         run: |
           /bin/bash -p tools/test-recovery-home-macos.sh
           /bin/bash -p tools/test-replacement-file-macos.sh
-          RUSTIDE_TEST_PREFLIGHT=1 cargo test --locked --offline --test session -- --exact native::failed_save_restart_and_rescue
+          RUSTIDE_TEST_PREFLIGHT=1 cargo test --locked --offline -p rustide-editor --test session -- --exact native::failed_save_restart_and_rescue
       - name: Check and replay the offline editor
         shell: bash
         run: |
-          cargo fmt --all -- --check
+          cargo fmt -p rustide-editor -- --check
           for mode in "" "--no-default-features"; do
-            cargo check --locked --offline --workspace --all-targets $mode
-            cargo clippy --locked --offline --workspace --all-targets $mode -- -D warnings
-            cargo test --locked --offline --workspace --all-targets $mode
-            cargo test --locked --offline --workspace --all-targets --release $mode
+            cargo check --locked --offline -p rustide-editor --all-targets $mode
+            cargo clippy --locked --offline -p rustide-editor --all-targets $mode -- -D warnings
+            cargo test --locked --offline -p rustide-editor --all-targets $mode
+            cargo test --locked --offline -p rustide-editor --all-targets --release $mode
           done
       - name: Compare release timings with editor budgets
         shell: bash
         run: RUSTIDE_EDITOR_ROUNDS=3 bash tools/measure-editor.sh
       - name: Record additional checkpoint and offline workload timings
         run: |
-          cargo test --locked --offline --release --lib large_checkpoint_stages -- --nocapture
-          cargo test --locked --offline --release --test search -- --exact --nocapture --test-threads=1 four_dirty_tabs_at_idle
-          cargo test --locked --offline --release --lib navigation_during_active_checkpoint -- --nocapture --test-threads=1
-          cargo test --locked --offline --release --lib navigation_during_parallel_validation -- --nocapture --test-threads=1
-          cargo test --locked --offline --release --lib four_busy_tabs_ -- --skip four_busy_tabs_navigation_profile --nocapture --test-threads=1
-          cargo test --locked --offline --release --lib slow_bank_ -- --nocapture --test-threads=1
-          cargo test --locked --offline --release --test workloads -- --nocapture --test-threads=1
+          cargo test --locked --offline -p rustide-editor --release --lib large_checkpoint_stages -- --nocapture
+          cargo test --locked --offline -p rustide-editor --release --test search -- --exact --nocapture --test-threads=1 four_dirty_tabs_at_idle
+          cargo test --locked --offline -p rustide-editor --release --lib navigation_during_active_checkpoint -- --nocapture --test-threads=1
+          cargo test --locked --offline -p rustide-editor --release --lib navigation_during_parallel_validation -- --nocapture --test-threads=1
+          cargo test --locked --offline -p rustide-editor --release --lib four_busy_tabs_ -- --skip four_busy_tabs_navigation_profile --nocapture --test-threads=1
+          cargo test --locked --offline -p rustide-editor --release --lib slow_bank_ -- --nocapture --test-threads=1
+          cargo test --locked --offline -p rustide-editor --release --test workloads -- --nocapture --test-threads=1

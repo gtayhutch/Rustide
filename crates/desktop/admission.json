@@ -1,5 +1,5 @@
 {
-  "scope": "Local Windows prototype with a fixed set of installed fonts, synthetic samples, caret navigation and disposable typing, Unicode clipboard, save and recovery tests. No deployment or distribution.",
+  "scope": "Windows x64 MSVC prototype and CI with a fixed set of installed fonts, synthetic samples, caret navigation and disposable typing, Unicode clipboard, save and recovery tests. No deployment or distribution.",
   "reviewed": "2026-12-23",
   "target": "x86_64-pc-windows-msvc",
   "rust": "1.100.0",
@@ -43,12 +43,13 @@
     "review": "Read b312 win32/src/win32apimodule.cpp PyOpenProcess and win32/src/win32process.i PyGetGuiResources. Compared the wheel digest with PyPI and the three pinned binaries with RECORD. No installer, post-install script or additional package. Limit to local profiling. Recheck source, hashes and scope on change."
   },
   "checks": [
+    "The workspace uses the reviewed desktop lockfile unchanged. Build rustide-editor independently by default. Select rustide-desktop explicitly for Windows tests.",
     "The Windows storage check adds 12 active packages, one build script and one derive macro. The 74 active registry packages use seven dependency scripts and four procedural macros.",
     "Compared all active registry archives to Cargo.lock and unpacked sources to archive contents.",
     "Cached cargo audit reported the ttf-parser maintenance warning. Frozen vet lacks deployment evidence for 71 active packages."
   ],
   "build_scripts_read": {
-    "rustide-desktop": "build.rs checks the target and emits MSVC linker flags for ../gpui/windows.manifest.",
+    "rustide-desktop": "build.rs checks the target and emits MSVC linker flags for windows.manifest in the desktop package.",
     "winit 0.30.13": "build.rs and cfg_aliases 0.2.2 src/lib.rs use Cargo environment variables and emit platform configuration.",
     "windows_x86_64_msvc 0.52.6": "build.rs emits the bundled import library search path.",
     "libm 0.2.16": "build.rs and configure.rs inspect Cargo feature, target and optimization settings and emit compiler settings.",

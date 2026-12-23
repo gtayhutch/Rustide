@@ -9,7 +9,7 @@ use rustide_editor::{
 };
 use winit::dpi::PhysicalSize;
 
-const COMPOSE: &str = include_str!("../../../crates/editor/examples/fixtures/services.yaml");
+const COMPOSE: &str = include_str!("../../editor/examples/fixtures/services.yaml");
 
 const SAMPLE: &str = concat!(
     "Accents     café   cafe\u{301}   naïve\r\n",
