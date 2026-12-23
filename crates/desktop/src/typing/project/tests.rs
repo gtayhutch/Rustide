@@ -54,7 +54,7 @@ use crate::{
     typing::{Profile, worker::PracticeFiles},
 };
 use rustide_editor::{
-    workbench::{FileControl, RecoveryDecision, TabDecision, Typing},
+    workbench::{FileControl, RecoveryDecision, SourceNotice, TabDecision, Typing},
     workspace::FileHost,
 };
 use std::{
@@ -112,18 +112,32 @@ impl View {
             .any(|label| label.text.contains(message))
     }
     fn send(&mut self, request: Request) -> bool {
-        match self
+        let reply = self
             .commands
-            .complete_search(resolve(&self.worker, request).unwrap())
-        {
+            .complete_search(resolve(&self.worker, request).unwrap());
+        self.commands.received();
+        match reply {
             Reply::Page(page) => self.ui.set_source(*page),
             Reply::Closed => {
                 self.worker.shutdown().unwrap();
                 return true;
             }
+            Reply::ReviewClose(page) => {
+                // Mirror the host's fresh prompt. A checkpoint changed the
+                // available choices, so the previous Enter has no authority.
+                self.ui.set_source(*page);
+                assert_eq!(self.ui.source_notice(), Some(SourceNotice::Stale));
+                self.paint();
+                self.ui.request_editor_close().unwrap();
+                self.commands.collect(&mut self.ui);
+                assert!(!self.commands.ready());
+                assert_eq!(
+                    self.ui.frame().focus(),
+                    Some(Target::Decision(TabDecision::Cancel))
+                );
+            }
             _ => panic!("worker refused request"),
         }
-        self.commands.received();
         self.paint();
         false
     }
@@ -176,12 +190,22 @@ impl View {
     }
     fn discard(&mut self) {
         self.close();
+        if !self.choose_discard() {
+            assert_eq!(self.ui.source_notice(), Some(SourceNotice::Stale));
+            assert!(self.choose_discard());
+        }
+    }
+    fn choose_discard(&mut self) -> bool {
+        assert_eq!(
+            self.ui.frame().focus(),
+            Some(Target::Decision(TabDecision::Cancel))
+        );
         self.key(Key::Up);
         assert_eq!(
             self.ui.frame().focus(),
             Some(Target::Decision(TabDecision::Discard))
         );
-        assert!(self.dispatch(Input::Key(Key::Enter)));
+        self.dispatch(Input::Key(Key::Enter))
     }
 }
 
@@ -352,6 +376,50 @@ fn invalid_find_and_close_cannot_turn_search_text_into_an_edit() {
     view.key(Key::Escape);
     assert_eq!(view.ui.source_row(0).unwrap().text, Some("draft"));
     view.discard();
+}
+
+#[test]
+fn first_checkpoint_during_close_requires_a_new_discard_choice() {
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let project = files.0.join("project");
+    let mut view = View::new(RecoveryWorker::start(&project, files.0.join("home")).unwrap());
+    view.insert("draft");
+    view.close();
+    // Wait for the worker's actual checkpoint, independent of drawing speed.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !view
+        .worker
+        .submit(|s| {
+            s.request_close(s.active_tab().unwrap())
+                .unwrap()
+                .has_recovery()
+        })
+        .unwrap()
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap()
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!view.choose_discard());
+    assert_eq!(
+        view.ui.frame().focus(),
+        Some(Target::Decision(TabDecision::Cancel))
+    );
+    assert!(
+        view.worker
+            .submit(|s| {
+                s.active_tab().is_some()
+                    && s.inspect(0)
+                        .unwrap()
+                        .is_some_and(|draft| draft.text() == "draft")
+            })
+            .unwrap()
+            .recv()
+            .unwrap()
+    );
+    assert!(view.choose_discard());
+    assert_eq!(fs::read(project.join(NAME)).unwrap(), b"");
 }
 
 #[test]
