@@ -44,15 +44,14 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: "1.100.0"
           CARGO_NET_OFFLINE: "true"
-          RUSTIDE_TEST_PREFLIGHT: "1"
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt -p rustide-desktop -- --check
           cargo check --locked --offline -p rustide-desktop --all-targets
           cargo clippy --locked --offline -p rustide-desktop --all-targets -- -D warnings
-          cargo test --locked --offline -p rustide-desktop
-          cargo test --locked --offline -p rustide-desktop --release
+          ./tools/Test-Desktop.ps1
+          ./tools/Test-Desktop.ps1 -Release
           cargo build --locked --offline -p rustide-desktop --release
 
   windows-editor:
