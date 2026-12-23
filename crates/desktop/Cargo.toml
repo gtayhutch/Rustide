@@ -21,3 +21,5 @@ win-authorization-sys = { version = "=0.1.0", default-features = false }
 windows-namespace-request-sys = { version = "=0.5.4", default-features = false }
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
 seaworthy-fsguard = { version = "=1.0.0", default-features = false }
+
+accesskit = { version = "=0.25.2", default-features = false }

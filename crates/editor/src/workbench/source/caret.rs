@@ -239,6 +239,25 @@ impl SourcePane {
         };
         let cursor = dest.checked_add(stop.byte).ok_or(Error::InvalidSelection)?;
         let anchor = anchor.unwrap_or(cursor);
+        self.select(
+            anchor,
+            cursor,
+            State {
+                trailing: stop.trailing,
+                desired_x,
+            },
+        )?;
+        // Move the viewport with the caret, even on the first page key.
+        // Reveal below still handles an off-screen caret and file edges.
+        if matches!(cmd, PageUp | PageDown) && pane.visible().contains(&at.row) {
+            let offset = at.row - pane.visible().start;
+            self.first = self.selected().row.saturating_sub(offset);
+        }
+        self.reveal(size);
+        Ok(())
+    }
+
+    fn select(&mut self, anchor: usize, cursor: usize, caret: State) -> Result<(), Error> {
         let text = self.index.text();
         for n in [anchor, cursor] {
             if !text.is_char_boundary(n)
@@ -256,22 +275,89 @@ impl SourcePane {
         }
         self.position.anchor = anchor;
         self.position.cursor = cursor;
-        self.caret = Some(State {
-            trailing: stop.trailing,
-            desired_x,
-        });
-        // Move the viewport with the caret, even on the first page key.
-        // Reveal below still handles an off-screen caret and file edges.
-        if matches!(cmd, PageUp | PageDown) && pane.visible().contains(&at.row) {
-            let offset = at.row - pane.visible().start;
-            self.first = self.selected().row.saturating_sub(offset);
-        }
-        self.reveal(size);
+        self.caret = Some(caret);
         Ok(())
     }
 }
 
 impl Workbench<'_> {
+    pub fn source_document(&self) -> Option<crate::DocumentId> {
+        Some(self.caret_pane()?.document)
+    }
+
+    /// Keep the text window common to the presenter and selection validation.
+    pub fn source_window(&self) -> Option<Range<usize>> {
+        let pane = self.caret_pane()?;
+        let rows = pane.viewport(self.frame.size()).visible();
+        Some(rows.start.saturating_sub(1)..(rows.end + 1).min(pane.index.rows))
+    }
+
+    fn selection_pane(&self) -> Result<&SourcePane, Error> {
+        if self.drag.is_some() {
+            return Err(Error::Dragging);
+        }
+        if !self.frame.source_focused() {
+            return Err(Error::Hidden);
+        }
+        #[cfg(feature = "local-files")]
+        if self.composition().is_some() {
+            return Err(Error::Hidden);
+        }
+        self.caret_pane().ok_or(Error::Hidden)
+    }
+
+    /// Capture a directed selection, never a replacement or a change of focus.
+    pub fn capture_source_selection(
+        &self,
+        anchor: usize,
+        cursor: usize,
+        metrics: &mut impl SourceMetrics,
+    ) -> Result<super::super::Pending, Error> {
+        let stamp = self.frame.stamp()?;
+        let pane = self.selection_pane()?;
+        let window = self.source_window().ok_or(Error::Hidden)?;
+        for byte in [anchor, cursor] {
+            if !pane.index.text().is_char_boundary(byte) {
+                return Err(Error::InvalidSelection);
+            }
+            let line = pane.index.locate(byte).row;
+            if !window.contains(&line) {
+                return Err(Error::Hidden);
+            }
+            let row = pane.row(line);
+            if row.text.is_none() || byte > row.end {
+                return Err(Error::InvalidSelection);
+            }
+            let offset = byte - row.start;
+            if offset > 0 {
+                let prev = metrics.step(row, offset, false, false).byte;
+                if prev >= offset || metrics.step(row, prev, true, false).byte != offset {
+                    return Err(Error::InvalidSelection);
+                }
+            }
+        }
+        Ok(super::super::Pending {
+            epoch: stamp.0,
+            event: super::super::Event::Selection { anchor, cursor },
+        })
+    }
+
+    pub(in crate::workbench) fn apply_source_selection(
+        &mut self,
+        anchor: usize,
+        cursor: usize,
+    ) -> Result<(), Error> {
+        self.frame.stamp()?;
+        self.selection_pane()?;
+        let pane = self.source.as_mut().ok_or(Error::Hidden)?;
+        pane.select(anchor, cursor, State::default())?;
+        pane.reveal(self.frame.size());
+        self.pressed = None;
+        self.reset_wheel();
+        self.refresh();
+        Ok(())
+    }
+
     pub(super) fn caret_pane(&self) -> Option<&SourcePane> {
         let pane = self.source.as_ref()?;
         (pane.caret.is_some()

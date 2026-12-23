@@ -261,6 +261,9 @@ fn japanese_preedit_tracks_the_caret_and_only_commit_reaches_the_worker() {
         ui.resize_scaled(w, (360. * scale) as u32, scale).unwrap();
         let clean = paint(&mut ui, &mut text);
         let at = text.candidate.unwrap();
+        assert_eq!(ui.tab_document(0), Some(id));
+        assert_eq!(ui.source_document(), Some(id));
+        let waiting = ui.capture_source_selection(0, 0, &mut text).unwrap();
         ime(Ime::Enabled, &mut host, &mut ui, &mut text);
         ime(
             Ime::Preedit("にほ".into(), Some((6, 6))),
@@ -269,6 +272,11 @@ fn japanese_preedit_tracks_the_caret_and_only_commit_reaches_the_worker() {
             &mut text,
         );
         let pixels = paint(&mut ui, &mut text);
+        // Beginning a composition need not replace the frame. A selection
+        // that passed capture before preedit must still leave it intact.
+        assert!(ui.dispatch(waiting).is_err());
+        assert!(ui.capture_source_selection(0, 0, &mut text).is_err());
+        assert_eq!(ui.composition().unwrap().text(), "にほ");
         let after = text.candidate.unwrap();
         assert!(after.x > at.x && after.y == at.y);
         let line = ((at.y + at.height - 1) * w + at.x) as usize;

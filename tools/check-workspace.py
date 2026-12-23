@@ -8,7 +8,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "crates/desktop"
-LOCK = "4bc43513ef18d0ca8237e080e5675241f64fe7e3fc6df68e37111da4b3d83826"
+LOCK = "eccfd8813a7204de71a29335869056e35f0bb6c8febdb25a1499c61d38bdf5b1"
 WINDOWS = "x86_64-pc-windows-msvc"
 EDITOR = "rustide-editor 0.1.0"
 APP = "rustide-desktop 0.0.0"

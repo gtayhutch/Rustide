@@ -17,7 +17,7 @@ mod tabs;
 #[cfg(feature = "local-files")]
 pub use crate::transaction::typing::KeyTime;
 pub use divider::Divider;
-pub use frame::{Font, Frame, Item, Label, Rect, Tile, Viewport};
+pub use frame::{Font, Frame, FrameStamp, Item, Label, Rect, Tile, Viewport};
 pub use pane::{Pane, PaneLayout};
 pub use picker::MAX_FILTER_BYTES;
 pub use source::FileControl;
@@ -195,7 +195,12 @@ pub enum Input {
 #[must_use]
 pub struct Pending {
     epoch: Arc<()>,
-    input: Input,
+    event: Event,
+}
+
+enum Event {
+    Input(Input),
+    Selection { anchor: usize, cursor: usize },
 }
 
 /// An exact source request. The session rechecks the original view, disk
@@ -311,7 +316,7 @@ impl<'a> Workbench<'a> {
             }
             return Ok(Pending {
                 epoch: drag.epoch.clone(),
-                input,
+                event: Event::Input(input),
             });
         }
         self.frame.capture(input)
@@ -445,30 +450,37 @@ impl<'a> Workbench<'a> {
     /// Only that gesture can span redraws. A second press cancels it.
     pub fn dispatch(&mut self, pending: Pending) -> Result<Option<Reveal>, Error> {
         if let Some(drag) = &self.drag {
-            if !Self::drag_input(pending.input) || !Arc::ptr_eq(&drag.epoch, &pending.epoch) {
+            let Event::Input(input) = pending.event else {
+                return Err(Error::Stale);
+            };
+            if !Self::drag_input(input) || !Arc::ptr_eq(&drag.epoch, &pending.epoch) {
                 return Err(Error::Stale);
             }
-            self.drag_event(pending.input);
+            self.drag_event(input);
             return Ok(None);
         }
         if !Arc::ptr_eq(&self.frame.epoch, &pending.epoch) {
             return Err(Error::Stale);
         }
+        let input = match pending.event {
+            Event::Selection { anchor, cursor } => {
+                self.apply_source_selection(anchor, cursor)?;
+                return Ok(None);
+            }
+            Event::Input(input) => input,
+        };
         let held = self.pressed.take();
-        if !matches!(
-            pending.input,
-            Input::SourceWheel { .. } | Input::Move { .. }
-        ) {
+        if !matches!(input, Input::SourceWheel { .. } | Input::Move { .. }) {
             self.reset_wheel();
         }
         if self.center.is_some() {
-            self.recovery_input(pending.input, held);
+            self.recovery_input(input, held);
             return Ok(None);
         }
         if self.palette.is_some() {
-            return Ok(self.palette_input(pending.input, held));
+            return Ok(self.palette_input(input, held));
         }
-        let reveal = match pending.input {
+        let reveal = match input {
             Input::Text(_) => return Err(Error::Hidden),
             Input::Move { .. } => {
                 self.pressed = held;

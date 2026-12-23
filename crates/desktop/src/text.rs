@@ -1,5 +1,5 @@
 //! Single-line layout and clipping for the fixed-font Windows preview.
-mod source;
+pub(crate) mod source;
 mod syntax;
 #[cfg(test)]
 mod tests;

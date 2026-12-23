@@ -3,14 +3,15 @@
   "reviewed": "2026-12-23",
   "target": "x86_64-pc-windows-msvc",
   "rust": "1.100.0",
-  "lockfile_sha256": "4bc43513ef18d0ca8237e080e5675241f64fe7e3fc6df68e37111da4b3d83826",
+  "lockfile_sha256": "eccfd8813a7204de71a29335869056e35f0bb6c8febdb25a1499c61d38bdf5b1",
   "conditions": [
     "Only isolated, explicitly selected synthetic projects may persist across runs. Use native storage checks in a trusted local profile on fixed NTFS. Require stable directories and a non-impersonating process.",
     "Synthetic data only. Limit file access to the fixed installed fonts and isolated, newly created practice files and recovery storage. No real projects, credentials, network activity or external services.",
     "Create the window as the first COM user on a fresh main thread. Disable drag and drop to avoid the OLE path.",
     "Recheck admission before changing the target, dependencies, features, build inputs or scope.",
     "Use winapi-util only for file::information on an open standard file through the reviewed editor identity code. No console, process or system information helpers.",
-    "Synthetic Windows clipboard exercise only. Use the safe clipboard-win byte API with a live window and a dedicated thread per operation. Only a developer paste command can read text. Never inspect, back up or restore unrelated clipboard contents."
+    "Synthetic Windows clipboard exercise only. Use the safe clipboard-win byte API with a live window and a dedicated thread per operation. Only a developer paste command can read text. Never inspect, back up or restore unrelated clipboard contents.",
+    "The accessibility model is limited to synthetic Windows tests. No native accessibility adapter or provider callbacks."
   ],
   "local_packages": [
     "rustide-desktop 0.0.0",
@@ -31,7 +32,8 @@
     "windows-namespace-request-sys": [],
     "winsafe": [
       "kernel"
-    ]
+    ],
+    "accesskit": []
   },
   "default_features_on_direct_dependencies": false,
   "measurement": {
@@ -44,9 +46,10 @@
   },
   "checks": [
     "The workspace uses the reviewed desktop lockfile unchanged. Build rustide-editor independently by default. Select rustide-desktop explicitly for Windows tests.",
-    "The Windows storage check adds 12 active packages, one build script and one derive macro. The 74 active registry packages use seven dependency scripts and four procedural macros.",
+    "The Windows storage check adds 12 active packages, one build script and one derive macro. The 76 active registry packages use seven dependency scripts and four procedural macros.",
     "Compared all active registry archives to Cargo.lock and unpacked sources to archive contents.",
-    "Cached cargo audit reported the ttf-parser maintenance warning. Frozen vet lacks deployment evidence for 71 active packages."
+    "Cached cargo audit reported the ttf-parser maintenance warning. Frozen vet lacks deployment evidence for 73 active packages.",
+    "AccessKit 0.25.2 with transitive uuid 1.30.0 adds no enabled features, build scripts or procedural macros. The model uses only the root tree. Verified both archives and source revisions."
   ],
   "build_scripts_read": {
     "rustide-desktop": "build.rs checks the target and emits MSVC linker flags for windows.manifest in the desktop package.",
@@ -62,11 +65,16 @@
     "winit Windows taskbar code ignores CoInitializeEx failure and later calls CoUninitialize. Initializing first is a precondition, not proof of success. Taskbar object ownership needs review.",
     "softbuffer Win32 bitmap selection, deletion on resize and unchecked presentation failures need native resource tests and resolution.",
     "RUSTSEC-2026-0192: ttf-parser 0.25.1 via fontdb 0.23.0 is unmaintained. Only the fixed installed font set is in scope. Recheck cosmic-text for migration to a maintained parser before release.",
-    "Deployment review remains incomplete for 71 of 74 active packages according to frozen cargo vet. Only winapi-util 0.1.11, windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted. Review transitive unsafe code, generated trait invariants, provenance, resource bounds and licenses before release.",
+    "Deployment review remains incomplete for 73 of 76 active packages according to frozen cargo vet. Only winapi-util 0.1.11, windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted. Review transitive unsafe code, generated trait invariants, provenance, resource bounds and licenses before release.",
     "Clipboard close does not expose token impersonation or restoration failures. Global unlock and free failures are hidden. Reassess cleanup, delayed rendering, clipboard retention and trust before release.",
     "File verification requires a trusted, stable, unsynced local tree. No support for opaque metadata, custom audit policy, impersonation or concurrent permission changes. Reassess ownership, ACLs and native dependencies before any wider use."
   ],
   "registry_packages": [
+    {
+      "name": "accesskit",
+      "version": "0.25.2",
+      "license": "MIT OR Apache-2.0"
+    },
     {
       "name": "bitflags",
       "version": "2.13.2",
@@ -435,6 +443,11 @@
       "name": "unicode-segmentation",
       "version": "1.14.0",
       "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "uuid",
+      "version": "1.30.0",
+      "license": "Apache-2.0 OR MIT"
     },
     {
       "name": "version_check",

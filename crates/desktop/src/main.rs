@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![windows_subsystem = "windows"]
 
+mod accessibility;
 mod controls;
 mod measure;
 mod preview;
@@ -36,6 +37,9 @@ fn main() -> Result<(), &'static str> {
     };
     let arg = std::env::args_os().nth(1);
     let option = arg.as_deref().and_then(|v| v.to_str());
+    if option == Some("--accessibility") {
+        return accessibility::check(&mut app.workbench, &mut app.text);
+    }
     if option == Some("--caret") {
         app.workbench
             .set_source(preview::source(0).map_err(|_| "could not open sample")?);

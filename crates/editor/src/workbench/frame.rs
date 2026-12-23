@@ -175,7 +175,29 @@ pub struct Frame {
     labels: Vec<Label>,
 }
 
+/// Opaque identity of a view. Retain it alongside any derived control map.
+pub struct FrameStamp(pub(super) Arc<()>);
+
 impl Frame {
+    pub fn stamp(&self) -> Result<FrameStamp, Error> {
+        if self.focus.is_none() {
+            return Err(Error::Inactive);
+        }
+        if !self.display.ready() {
+            return Err(Error::Unpresented);
+        }
+        Ok(FrameStamp(self.epoch.clone()))
+    }
+
+    pub fn is_current(&self, stamp: &FrameStamp) -> bool {
+        Arc::ptr_eq(&self.epoch, &stamp.0) && self.display.ready() && self.focus.is_some()
+    }
+
+    /// The focused document can retain focus while its caret is scrolled off screen.
+    pub fn source_focused(&self) -> bool {
+        matches!(self.focus, Some(Target::SourceLine(_)))
+    }
+
     pub(super) fn new(width: u32, height: u32) -> Result<Self, Error> {
         let viewport = Viewport::new(width, height, 1.0)?;
         let divider = Divider::new(width, height, None);
@@ -290,12 +312,7 @@ impl Frame {
     }
 
     pub(super) fn capture(&self, input: Input) -> Result<Pending, Error> {
-        if self.focus.is_none() {
-            return Err(Error::Inactive);
-        }
-        if !self.display.ready() {
-            return Err(Error::Unpresented);
-        }
+        let stamp = self.stamp()?;
         if matches!(input, Input::Text(_))
             && !matches!(
                 self.focus,
@@ -314,8 +331,8 @@ impl Frame {
             return Err(Error::Hidden);
         }
         Ok(Pending {
-            epoch: self.epoch.clone(),
-            input,
+            epoch: stamp.0,
+            event: super::Event::Input(input),
         })
     }
 

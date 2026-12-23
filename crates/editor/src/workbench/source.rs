@@ -129,9 +129,11 @@ impl SourceInput {
                 return Err(Error::InvalidSelection);
             }
             let (path, dirty) = self.strip.active_file().ok_or(Error::InvalidTabs)?;
+            let document = snapshot.id();
             let index = index(snapshot);
             let first = index.locate(position.top_byte).row;
             Some(SourcePane {
+                document,
                 active: self.strip.active().ok_or(Error::InvalidTabs)?,
                 extra: self.extra.map(|v| v.prepare(&self.strip)).transpose()?,
                 wheel_units: 0,
@@ -284,6 +286,7 @@ impl Workbench<'_> {
 }
 
 pub(super) struct SourcePane {
+    document: crate::DocumentId,
     #[cfg(feature = "local-files")]
     typing: Option<typing::Binding>,
     caret: Option<caret::State>,

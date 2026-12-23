@@ -193,6 +193,15 @@ pub(super) enum Tabs {
 }
 
 impl Workbench<'_> {
+    /// Stable across reordering for a bound strip. Samples have no session.
+    #[cfg(feature = "local-files")]
+    pub fn tab_document(&self, index: usize) -> Option<crate::DocumentId> {
+        let Tabs::Open { strip, .. } = &self.tabs else {
+            return None;
+        };
+        Some(strip.binding.as_ref()?.rows.get(index)?.id())
+    }
+
     /// Display files even when no Compose diagram is open.
     pub fn from_tabs(strip: TabStrip, width: u32, height: u32) -> Result<Self, Error> {
         let mut ui = Self::open(None, 0, width, height)?;

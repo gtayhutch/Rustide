@@ -6,11 +6,18 @@ use cosmic_text::Motion;
 use rustide_editor::workbench::{CaretStop, SourceMetrics, SourceRow, Target, Workbench};
 use std::{collections::VecDeque, ops::Range};
 
-struct Cluster {
-    bytes: Range<usize>,
-    left: f32,
-    right: f32,
-    rtl: bool,
+pub(crate) struct Cluster {
+    pub bytes: Range<usize>,
+    pub left: f32,
+    pub right: f32,
+    pub rtl: bool,
+}
+
+pub(crate) struct AccessibleLine<'a> {
+    pub value: &'a str,
+    pub clusters: &'a [Cluster],
+    pub words: Vec<usize>,
+    pub scroll: f32,
 }
 
 impl Cluster {
@@ -296,6 +303,34 @@ impl SourceMetrics for Text {
 }
 
 impl Text {
+    /// Borrow the displayed text and geometry, including substitutions and
+    /// horizontal scroll. Word starts use the same motion as Ctrl+Left.
+    pub(crate) fn accessible_line(&mut self, row: SourceRow<'_>) -> Option<AccessibleLine<'_>> {
+        let mut byte = row.text?.len();
+        let scroll = self.source.scroll as f32;
+        let line = self.source.line(&mut self.fonts, row);
+        if line.clusters.last().map_or(0, |c| c.bytes.end) != byte {
+            return None;
+        }
+        let mut words = Vec::new();
+        while byte > 0 {
+            let start = line.step(&mut self.fonts, byte, false, true).byte;
+            if start >= byte {
+                return None;
+            }
+            words.push(start);
+            byte = start;
+        }
+        words.reverse();
+        let value = line.buffer.lines.first()?.text();
+        (value.len() == row.end - row.start).then_some(AccessibleLine {
+            value,
+            clusters: &line.clusters,
+            words,
+            scroll,
+        })
+    }
+
     pub fn source_point(&self, ui: &Workbench<'_>, x: f64, y: f64) -> Option<(usize, f32)> {
         let view = ui.frame().viewport();
         let (_, ly) = view.logical_point(x, y)?;
@@ -349,7 +384,7 @@ impl Text {
         let scroll = cache.scroll;
         let language = syntax::Language::for_path(ui.source_name().unwrap_or_default());
         let mut inks = [Color(0xff182e33); rustide_editor::workbench::MAX_LINE_BYTES];
-        for n in visible.start.saturating_sub(1)..=visible.end {
+        for n in ui.source_window().unwrap_or_default() {
             let Some(row) = ui.source_row(n) else {
                 continue;
             };
