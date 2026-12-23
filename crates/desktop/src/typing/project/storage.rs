@@ -215,6 +215,10 @@ fn replacement(path: &Path) -> io::Result<()> {
     let file = inspect(path, false)?;
     let original = Policy::read(&file)?;
     original.inherited()?;
+    check_sibling(parent, &original)
+}
+
+fn check_sibling(parent: &Path, original: &Policy) -> io::Result<()> {
     // A move can preserve old inherited permissions. Compare the actual
     // owner, group and ACL with inheritance in this directory today.
     let sibling = parent.join(format!(".rustide-check-{:032x}", super::worker::nonce()?));
@@ -227,7 +231,7 @@ fn replacement(path: &Path) -> io::Result<()> {
         .open(&sibling)?;
     let fresh = Policy::read(&probe)?;
     drop(probe);
-    ensure(!sibling.try_exists()? && original == fresh)
+    ensure(!sibling.try_exists()? && original == &fresh)
 }
 
 impl Storage {

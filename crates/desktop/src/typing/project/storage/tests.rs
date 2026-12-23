@@ -155,18 +155,29 @@ fn reject_writable_ancestors_and_never_repair_existing_trees() {
 fn inherited_rules_from_a_different_folder_fail_the_sibling_check() {
     let fixture = Fixture::new();
     let user = process_user().unwrap().unwrap();
+    // Make the two inheritance policies distinct even on a private test profile.
+    // The additional grant to the null SID cannot grant access to an account.
+    let source = fixture.0.join("source");
+    let source_sd = SecurityDescriptor::from_sddl(&format!(
+        "O:{user}D:PAI(A;OICI;FA;;;{user})(A;OICI;FR;;;S-1-0-0)"
+    ))
+    .unwrap();
+    create_directory(&source, &source_sd).unwrap();
     let dir = fixture.0.join("private");
-    let sd = SecurityDescriptor::from_sddl(&format!("O:{user}D:P(A;OICI;FA;;;{user})")).unwrap();
+    let sd = SecurityDescriptor::from_sddl(&format!("O:{user}D:PAI(A;OICI;FA;;;{user})")).unwrap();
     create_directory(&dir, &sd).unwrap();
-    let path = fixture.0.join("sample");
+    let path = source.join("sample");
     fs::write(&path, b"before").unwrap();
     replacement(&path).unwrap();
+    // Windows can reclassify rules as explicit during a move. Exercise the
+    // sibling comparison while the source rules are still known to be inherited.
+    let original = Policy::read(&inspect(&path, false).unwrap()).unwrap();
+    original.inherited().unwrap();
+    check_sibling(&source, &original).unwrap();
+    assert!(check_sibling(&dir, &original).is_err());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     let moved = dir.join("moved");
     fs::rename(&path, &moved).unwrap();
-    Policy::read(&inspect(&moved, false).unwrap())
-        .unwrap()
-        .inherited()
-        .unwrap();
     assert!(replacement(&moved).is_err());
     assert_eq!(fs::read(&moved).unwrap(), b"before");
     fs::rename(&moved, &path).unwrap();

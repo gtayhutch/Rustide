@@ -163,7 +163,38 @@ impl Policy {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{inspect, process_user, recovery};
     use super::*;
+    use crate::typing::project::tests::Fixture;
+    use std::fs;
+
+    #[test]
+    fn new_recovery_children_are_owned_by_the_user_and_inherit_only_their_grant() {
+        let fixture = Fixture::new();
+        let user = process_user().unwrap().unwrap();
+        let home = recovery(&fixture.0).unwrap();
+        let store = home.join(format!("workspace-{:032x}", 0));
+        fs::create_dir(&store).unwrap();
+        let journal = store.join("journal");
+        fs::write(&journal, b"sample").unwrap();
+        for (path, directory) in [(&store, true), (&journal, false)] {
+            let policy = Policy::read(&inspect(path, directory).unwrap()).unwrap();
+            // Report only policy properties, never paths, principals or file contents.
+            assert!(
+                policy.private(&user, false, directory).is_ok(),
+                "directory={directory} user_owned={} protected={} rules={} inherited={} user_grant={}",
+                policy.owner == user,
+                policy.control & PROTECTED != 0,
+                policy.rules.len(),
+                policy.inherited().is_ok(),
+                policy
+                    .rules
+                    .iter()
+                    .all(|r| r.sid == user && r.allow && r.mask == FULL_CONTROL),
+            );
+        }
+    }
+
     // Owner and group share the same test SID. One protected, inheritable
     // allow entry grants that principal full access.
     fn descriptor() -> Vec<u8> {
