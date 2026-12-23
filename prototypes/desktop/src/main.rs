@@ -185,6 +185,9 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
                 &mut self.workbench,
                 &mut self.text,
             ) {
+                if self.workbench.awaiting_release() {
+                    return;
+                }
                 if host.project() && !host.waiting() {
                     if let Err(e) = client.paint(&mut self.workbench, &mut self.text) {
                         self.failure = Some(e);

@@ -134,7 +134,6 @@ pub(super) struct Commands {
     in_flight: bool,
     pub(super) saving: bool,
     pub(super) closed: bool,
-    pressed: bool,
 }
 
 impl Commands {
@@ -222,14 +221,7 @@ impl Host {
         ui: &mut Workbench<'_>,
     ) -> bool {
         match event {
-            WindowEvent::Focused(false)
-            | WindowEvent::Resized(_)
-            | WindowEvent::ScaleFactorChanged { .. } => {
-                self.files.pressed = false;
-                if matches!(event, WindowEvent::Focused(false)) {
-                    self.files.pending = None;
-                }
-            }
+            WindowEvent::Focused(false) => self.files.pending = None,
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -317,9 +309,9 @@ impl Host {
                         return !ui.is_typing_view();
                     }
                     controls.cancel_gesture();
-                    self.files.pressed = self.files.dispatch(ui, Input::Press { x, y }).is_ok();
+                    let _ = self.files.dispatch(ui, Input::Press { x, y });
                     return true;
-                } else if std::mem::take(&mut self.files.pressed) {
+                } else if ui.awaiting_release() {
                     let (x, y) = point.unwrap_or((u32::MAX, u32::MAX));
                     let _ = self.files.dispatch(ui, Input::Release { x, y });
                     return true;

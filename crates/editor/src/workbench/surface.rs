@@ -46,6 +46,12 @@ pub enum PaintResult {
 }
 
 impl Workbench<'_> {
+    /// A button press has no visual change. A needless repaint before its
+    /// release would retire the target. Real surface changes still cancel it.
+    pub fn awaiting_release(&self) -> bool {
+        self.pressed.is_some()
+    }
+
     /// Require a successful repaint before accepting input, permanently
     /// enabling this check for subsequent frames. Call also on surface loss,
     /// uncertain paint order, failed input delivery or an unexpected repaint.

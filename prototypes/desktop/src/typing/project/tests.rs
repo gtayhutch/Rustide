@@ -185,6 +185,49 @@ fn changed_file_is_compared_and_copied_without_overwrite() {
 }
 
 #[test]
+fn restore_click_survives_only_on_the_presented_frame() {
+    let files = PracticeFiles::create(Profile::Small).unwrap();
+    let folder = files.0.join("project");
+    fs::write(folder.join(NAME), BEFORE).unwrap();
+    let start = || RecoveryWorker::start(&folder, files.0.join("home")).unwrap();
+    let mut view = View::new(start());
+    view.insert("new ");
+    view.close();
+    view.key(Key::Down);
+    view.key(Key::Down);
+    assert!(view.dispatch(Input::Key(Key::Enter)));
+    drop(view);
+    let mut view = View::new(start());
+    assert!(view.shows("new first") && !view.shows("�"));
+    let restore = Target::Recovery(RecoveryControl::Choose(RecoveryDecision::Restore));
+    let b = view
+        .ui
+        .frame()
+        .items()
+        .iter()
+        .find(|item| item.target == restore)
+        .unwrap()
+        .bounds;
+    let (x, y) = (b.x + b.width / 2, b.y + b.height / 2);
+    for repaint in [true, false] {
+        view.commands
+            .dispatch(&mut view.ui, Input::Press { x, y })
+            .unwrap();
+        assert!(view.ui.awaiting_release());
+        if repaint {
+            view.paint();
+        }
+        assert_eq!(view.ui.awaiting_release(), !repaint);
+        assert!(!view.dispatch(Input::Release { x, y }));
+        assert_eq!(
+            view.ui.frame().focus() == Some(Target::Recovery(RecoveryControl::Path)),
+            !repaint
+        );
+    }
+    assert!(view.send(Request::Finish));
+}
+
+#[test]
 fn keep_recovery_dismiss_and_explicit_restore() {
     let files = PracticeFiles::create(Profile::Burst).unwrap();
     let project = files.0.join("project");

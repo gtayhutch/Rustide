@@ -153,10 +153,17 @@ impl Entry {
             if from != start {
                 out.push('…');
             }
-            let mut chars = s[from..].chars().take_while(|&c| c != '\n');
-            out.extend(chars.by_ref().take(100).map(display_char));
-            if chars.next().is_some() {
-                out.push('…');
+            let mut chars = s[from..].chars().peekable();
+            for i in 0..=100 {
+                let Some(c) = chars.next() else { break };
+                if c == '\n' || (c == '\r' && chars.peek() == Some(&'\n')) {
+                    break;
+                }
+                if i == 100 {
+                    out.push('…');
+                    break;
+                }
+                out.push(display_char(c));
             }
             out
         };
