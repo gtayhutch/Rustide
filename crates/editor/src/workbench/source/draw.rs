@@ -1,14 +1,11 @@
 use super::{CELL, CODE_X, SourceNotice, SourcePane};
+use crate::workbench::theme::{CHROME_BUTTON, GREEN, INK, MUTED, ON_DARK, PAPER, Swatch};
 use crate::workbench::{
     Font, Frame, Item, Key, Rect, Target,
     tabs::{Tabs, shorten},
 };
 
-const INK: u32 = 0x182e33;
-const PAPER: u32 = 0xf9faf7;
-const MUTED: u32 = 0x526965;
-const GREEN: u32 = 0x09675f;
-const ORANGE: u32 = 0xa63c19;
+const ORANGE: Swatch = Swatch(0xa63c19, 0x790e00);
 
 impl SourcePane {
     pub(in crate::workbench) fn draw(&self, f: &mut Frame, tabs: &Tabs) {
@@ -37,8 +34,16 @@ impl SourcePane {
         self.heading(f);
         let pane = self.viewport(f.size());
         let top = pane.bounds().y;
-        f.fill(Rect::new(0, top, 88, h - 36 - top), 0, 0xeff3f0);
-        f.fill(Rect::new(88, top, 1, h - 36 - top), 0, 0xd7e1dc);
+        f.fill(
+            Rect::new(0, top, 88, h - 36 - top),
+            0,
+            Swatch(0xeff3f0, 0xf1f4fa),
+        );
+        f.fill(
+            Rect::new(88, top, 1, h - 36 - top),
+            0,
+            Swatch(0xd7e1dc, 0x364257),
+        );
         let at = self.selected();
         for (n, row) in pane.visible().enumerate() {
             self.line(f, row, pane.row_y(n, false), at.row == row);
@@ -52,7 +57,7 @@ impl SourcePane {
         f.label(
             Rect::new(16, y, if compact { 153 } else { 224 }, 36),
             Font::Caption,
-            0xa4e1c8,
+            ON_DARK,
             if compact {
                 format!("L{} · B{}", at.row + 1, at.at - at.start + 1)
             } else {
@@ -66,7 +71,7 @@ impl SourcePane {
                 (481, 102, "Results", Key::Results),
             ] {
                 let b = Rect::new(x, y + 4, width, 28);
-                f.fill(b, 5, 0x2c4f52);
+                f.fill(b, 5, CHROME_BUTTON);
                 f.label(
                     Rect::new(x + 14, b.y, width - 16, 28),
                     Font::Body,
@@ -155,7 +160,7 @@ impl SourcePane {
             let b = Rect::new(x, 11, width, 34);
             let palette = key == Key::ShowPalette;
             if palette {
-                f.fill(b, 6, 0x2c4f52);
+                f.fill(b, 6, CHROME_BUTTON);
             }
             f.label(
                 Rect::new(x + 11, 11, width - 12, 34),
@@ -178,7 +183,7 @@ impl SourcePane {
 
     fn heading(&self, f: &mut Frame) {
         let w = f.width;
-        f.fill(Rect::new(0, 56, w, 52), 0, 0xe7efeb);
+        f.fill(Rect::new(0, 56, w, 52), 0, Swatch(0xe7efeb, 0xe5ecf8));
         let x = if w >= 720 {
             f.label(Rect::new(16, 56, 74, 52), Font::Caption, GREEN, "SOURCE");
             96
@@ -312,9 +317,9 @@ impl SourcePane {
             notice,
             Saved | Copied | Found { .. } | WorkspaceHit(_) | SearchCancelled
         ) {
-            (0xd8eee5, GREEN)
+            (Swatch(0xd8eee5, 0xc1f6df), GREEN)
         } else {
-            (0xffe7d5, ORANGE)
+            (Swatch(0xffe7d5, 0xffdaca), ORANGE)
         };
         f.fill(Rect::new(0, 108, w, 50), 0, bg);
         f.fill(Rect::new(0, 108, 5, 50), 0, fg);
@@ -336,7 +341,7 @@ impl SourcePane {
         let target = Target::SourceLine(self.index.start(row));
         let number = (row + 1).to_string();
         if active {
-            f.fill(b, 0, 0xe0f1e9);
+            f.fill(b, 0, Swatch(0xe0f1e9, 0xd8edff));
             if f.focus == Some(target) {
                 f.fill(Rect::new(0, y, 4, 26), 0, GREEN);
             }
@@ -399,13 +404,21 @@ impl SourcePane {
             }
             let width = CELL * run.chars().count() as u32;
             if i == 1 {
-                f.fill(Rect::new(x, y + 2, width, 22), 3, 0xffcb9f);
+                f.fill(
+                    Rect::new(x, y + 2, width, 22),
+                    3,
+                    Swatch(0xffcb9f, 0xffdb50),
+                );
                 f.fill(Rect::new(x, y + 23, width, 2), 1, ORANGE);
             }
             f.label(
                 Rect::new(x, y, width, 26),
                 Font::Source,
-                if i == 1 { 0x67280e } else { INK },
+                if i == 1 {
+                    Swatch(0x67280e, 0x000000)
+                } else {
+                    INK
+                },
                 run,
             );
             x += width;

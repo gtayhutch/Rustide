@@ -1,24 +1,25 @@
 use super::{Choice, Palette};
+use crate::workbench::theme::{CHROME_BUTTON, GREEN, INK, MUTED, PAPER, Swatch};
 use crate::workbench::{Font, Frame, Item, PaneLayout, Rect, Target};
 
-const INK: u32 = 0x182e33;
-const GREEN: u32 = 0x09675f;
-const PAPER: u32 = 0xf9faf7;
-const MUTED: u32 = 0x526965;
 const ROW: u32 = 44;
 
 impl Frame {
     pub(in crate::workbench) fn launcher(&mut self) {
         let (w, h) = self.size();
         let b = Rect::new(w - 141, h - 32, 125, 28);
-        self.fill(b, 5, 0x2c4f52);
+        self.fill(b, 5, CHROME_BUTTON);
         self.label(
             Rect::new(b.x + 9, b.y, 83, 28),
             Font::Caption,
             PAPER,
             "Commands",
         );
-        self.fill(Rect::new(b.x + 88, b.y + 4, 29, 20), 4, 0xd7eee5);
+        self.fill(
+            Rect::new(b.x + 88, b.y + 4, 29, 20),
+            4,
+            Swatch(0xd7eee5, 0xe5ecf8),
+        );
         self.label(Rect::new(b.x + 96, b.y, 20, 28), Font::Caption, INK, "F1");
         self.items.push(Item {
             bounds: b,
@@ -62,13 +63,17 @@ impl Palette {
             height: h,
         } = self.panel(size);
         f.fill(Rect::new(0, 0, size.0, size.1), 0, INK);
-        f.fill(Rect::new(x, y + 6, w, h), 14, 0x102326);
+        f.fill(Rect::new(x, y + 6, w, h), 14, Swatch(0x102326, 0x000000));
         f.fill(Rect::new(x, y, w, h), 14, PAPER);
         for (i, height) in [21, 14, 9].into_iter().enumerate() {
             f.fill(
                 Rect::new(x + 21 + i as u32 * 7, y + 14, 5, height),
                 2,
-                if i == 2 { 0xcd572c } else { GREEN },
+                if i == 2 {
+                    Swatch(0xcd572c, 0x790e00)
+                } else {
+                    GREEN
+                },
             );
         }
         f.label(
@@ -84,7 +89,7 @@ impl Palette {
             self.context.clone(),
         );
         let close = Rect::new(x + w - 46, y + 7, 34, 34);
-        f.fill(close, 7, 0xe7eeeb);
+        f.fill(close, 7, Swatch(0xe7eeeb, 0xe5ecf8));
         f.label(
             Rect::new(close.x + 10, close.y, 22, 34),
             Font::Heading,
@@ -104,9 +109,13 @@ impl Palette {
         });
 
         let search = Rect::new(x + 16, y + 46, w - 32, 44);
-        let accent = if self.invalid { 0xad391e } else { GREEN };
+        let accent = if self.invalid {
+            Swatch(0xad391e, 0x790e00)
+        } else {
+            GREEN
+        };
         f.fill(search, 8, accent);
-        f.fill(search.inset(2), 6, 0xffffff);
+        f.fill(search.inset(2), 6, Swatch(0xffffff, 0xffffff));
         f.label(
             Rect::new(x + 32, y + 46, 23, 44),
             Font::Heading,
@@ -172,7 +181,15 @@ impl Palette {
             );
             let b = Rect::new(x + w - 126, y + 100, 110, 32);
             let ready = !self.invalid && !self.filter.is_empty();
-            f.fill(b, 6, if ready { GREEN } else { 0xe7eeeb });
+            f.fill(
+                b,
+                6,
+                if ready {
+                    GREEN
+                } else {
+                    Swatch(0xe7eeeb, 0xe5ecf8)
+                },
+            );
             f.label(
                 Rect::new(b.x + 37, b.y, 70, 32),
                 Font::Body,
@@ -222,7 +239,11 @@ impl Palette {
             } else {
                 MUTED
             };
-            let sub = if selected { 0xc5eede } else { MUTED };
+            let sub = if selected {
+                Swatch(0xc5eede, 0xffffff)
+            } else {
+                MUTED
+            };
             if selected {
                 f.fill(b, 7, GREEN);
             }
@@ -241,7 +262,11 @@ impl Palette {
                     f.fill(
                         Rect::new(right, top + 9, width, 24),
                         5,
-                        if selected { 0x18514e } else { 0xe7eeeb },
+                        if selected {
+                            Swatch(0x18514e, 0x001c52)
+                        } else {
+                            Swatch(0xe7eeeb, 0xe5ecf8)
+                        },
                     );
                 }
                 f.label(
@@ -267,10 +292,14 @@ impl Palette {
             }
         }
         if let Some(thumb) = pane.thumb() {
-            f.fill(thumb, 2, 0x789893);
+            f.fill(thumb, 2, Swatch(0x789893, 0x364257));
         }
         let bottom = y + h - 36;
-        f.fill(Rect::new(x + 16, bottom - 1, w - 32, 1), 0, 0xd1ddd9);
+        f.fill(
+            Rect::new(x + 16, bottom - 1, w - 32, 1),
+            0,
+            Swatch(0xd1ddd9, 0x364257),
+        );
         f.label(
             Rect::new(x + 23, bottom, w - 149, 34),
             Font::Caption,

@@ -1,12 +1,10 @@
 use super::{Entry, TabDecision, Tabs};
+use crate::workbench::theme::{GREEN, INK, PEACH, SELECTED, Swatch};
 use crate::workbench::{Font, Frame, Item, Rect, Target};
 
-const INK: u32 = 0x182e33;
-const PAPER: u32 = 0xf8f9f6;
-const MUTED: u32 = 0x4e6468;
-const GREEN: u32 = 0x09675f;
-const ORANGE: u32 = 0xb04421;
-const PEACH: u32 = 0xffac7e;
+const PAPER: Swatch = Swatch(0xf8f9f6, 0xffffff);
+const MUTED: Swatch = Swatch(0x4e6468, 0x000000);
+const ORANGE: Swatch = Swatch(0xb04421, 0x790e00);
 
 pub(in crate::workbench) fn shorten(name: &str, limit: usize) -> String {
     if name.chars().count() <= limit {
@@ -59,11 +57,19 @@ impl Tabs {
             let width = step - 4;
             let active = Some(i) == strip.active;
             let color = if active { INK } else { PAPER };
-            let bg = if active { PAPER } else { 0x2c464b };
+            let bg = if active {
+                PAPER
+            } else {
+                Swatch(0x2c464b, 0x14213b)
+            };
             f.fill(Rect::new(x, 8, width, 44), 7, bg);
             if active {
                 f.fill(Rect::new(x, 39, width, 17), 0, bg);
-                f.fill(Rect::new(x + 8, 8, width - 16, 3), 1, 0x70c5a5);
+                f.fill(
+                    Rect::new(x + 8, 8, width - 16, 3),
+                    1,
+                    Swatch(0x70c5a5, 0x002c8c),
+                );
             }
             let status = if entry.dirty {
                 "unsaved changes"
@@ -86,7 +92,11 @@ impl Tabs {
             f.label(
                 Rect::new(x + 12, 12, 12, 36),
                 Font::Caption,
-                if active { GREEN } else { 0xbad5cf },
+                if active {
+                    GREEN
+                } else {
+                    Swatch(0xbad5cf, 0xffffff)
+                },
                 (i + 1).to_string(),
             );
             let space = select.width - 32 - u32::from(entry.dirty) * 14;
@@ -110,7 +120,11 @@ impl Tabs {
             f.label(
                 Rect::new(right + 8, 12, 22, 36),
                 Font::Heading,
-                if active { MUTED } else { 0xc0d7d1 },
+                if active {
+                    MUTED
+                } else {
+                    Swatch(0xc0d7d1, 0xffffff)
+                },
                 "×",
             );
             f.items.push(Item {
@@ -125,7 +139,7 @@ impl Tabs {
 
     pub(in crate::workbench) fn empty_body(&self, f: &mut Frame) {
         let (w, h) = f.size();
-        f.fill(Rect::new(0, 0, w, h), 0, 0xeff3f0);
+        f.fill(Rect::new(0, 0, w, h), 0, Swatch(0xeff3f0, 0xf1f4fa));
         self.header(f);
         let entry = match self {
             Self::Open { strip, .. } => strip.active.map(|i| &strip.entries[i]),
@@ -145,7 +159,7 @@ impl Tabs {
                 "Saved"
             };
             f.label(Rect::new(24, 130, w - 48, 30), Font::Body, MUTED, status);
-            f.fill(Rect::new(0, h - 36, w, 36), 0, 0xe0e9e5);
+            f.fill(Rect::new(0, h - 36, w, 36), 0, Swatch(0xe0e9e5, 0xe5ecf8));
             f.label(
                 Rect::new(16, h - 34, w - 162, 32),
                 Font::Caption,
@@ -237,10 +251,15 @@ fn dialog(f: &mut Frame, index: usize, entry: &Entry) {
         };
         let b = Rect::new(x + 16, y + 80 + row as u32 * 47, width - 32, 42);
         let focus = f.focus == Some(target);
-        if focus {
-            f.fill(b, 8, GREEN);
-        }
-        f.fill(b.inset(2), 6, if focus { 0xd9efe7 } else { 0xe9eeec });
+        f.fill(
+            b.inset(2),
+            6,
+            if focus {
+                SELECTED
+            } else {
+                Swatch(0xe9eeec, 0xe5ecf8)
+            },
+        );
         f.label(
             Rect::new(b.x + 12, b.y, 130, 42),
             Font::Body,

@@ -343,7 +343,7 @@ impl SourcePane {
         None
     }
 
-    fn viewport(&self, (w, h): (u32, u32)) -> PaneLayout {
+    pub(super) fn viewport(&self, (w, h): (u32, u32)) -> PaneLayout {
         let y = if self.notice.is_some() { 158 } else { 108 };
         let mut pane = PaneLayout::new(Rect::new(0, y, w, h - y - 36), y + 6, 26, 0);
         pane.fit(self.index.rows, self.first);

@@ -10,6 +10,18 @@ const STRING: Color = Color(0xff00644f);
 const VALUE: Color = Color(0xff934215);
 const KEY: Color = Color(0xff15558b);
 
+// Keep the lexical categories, but use deep inks on both the page and current row.
+pub(super) fn high_contrast(ink: Color) -> Color {
+    match ink {
+        KEYWORD => Color(0xff570052),
+        COMMENT => Color(0xff213220),
+        STRING => Color(0xff003d26),
+        VALUE => Color(0xff661700),
+        KEY => Color(0xff002565),
+        _ => Color(0xff000000),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Language {
     Rust,

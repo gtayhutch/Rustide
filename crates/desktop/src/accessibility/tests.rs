@@ -335,6 +335,38 @@ fn unrepresentable_rows_are_explicit_and_cannot_be_selected_or_bridged() {
 }
 
 #[test]
+fn contrast_change_retires_prior_approvals_and_preserves_stable_focus() {
+    let strip = TabStrip::preview(&[("sample", true)], 0).unwrap();
+    let mut ui = Workbench::from_tabs(strip, 680, 360).unwrap();
+    let mut text = Text::load().unwrap();
+    let mut model = Model::default();
+    ui.dispatch(ui.capture(Input::Key(workbench::Key::CloseTab)).unwrap())
+        .unwrap();
+    ui.dispatch(ui.capture(Input::Key(workbench::Key::Tab)).unwrap())
+        .unwrap();
+    let old = model.project(&ui, &mut text, false).unwrap();
+    let save = old.control(Target::Decision(TabDecision::Save));
+    assert_eq!(old.update.focus, save);
+    let pending = old
+        .capture(&ui, &mut text, action(save, Action::Click))
+        .unwrap();
+    ui.set_high_contrast(true);
+    assert!(matches!(ui.dispatch(pending), Err(Error::Stale)));
+    assert!(
+        old.capture(&ui, &mut text, action(save, Action::Click))
+            .is_err()
+    );
+    let current = model.project(&ui, &mut text, false).unwrap();
+    assert_eq!(current.update.focus, save);
+    assert_eq!(current.node(save).bounds(), old.node(save).bounds());
+    assert!(ui.take_tab_request().is_none());
+    ui.dispatch(ui.capture(Input::Key(workbench::Key::Escape)).unwrap())
+        .unwrap();
+    assert_eq!(ui.frame().focus(), Some(Target::Tab(0)));
+    assert!(ui.frame().high_contrast());
+}
+
+#[test]
 fn dirty_close_exposes_only_the_prompt_and_defaults_to_cancel() {
     let strip = TabStrip::preview(&[("sample", true)], 0).unwrap();
     let mut ui = Workbench::from_tabs(strip, 1040, 610).unwrap();

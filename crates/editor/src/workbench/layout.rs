@@ -1,15 +1,14 @@
 //! One bounded page per pane. Only visible rows generate paint or hit targets.
 use super::{Font, Frame, Item, Pane, PaneLayout, Rect, Target, Workbench};
 use crate::compose::Condition;
+use crate::workbench::theme::{GREEN, INK, PEACH, SELECTED, Swatch};
 use std::ops::Range;
 
-const INK: u32 = 0x182e33;
-const LIGHT: u32 = 0xf8f9f6;
-const MUTED: u32 = 0x4e6468;
-const LINE: u32 = 0xcbd5d2;
-const TEAL: u32 = 0x09675f;
-const FOCUS: u32 = 0xc3491f;
-const WIRE: u32 = 0x72938f;
+const LIGHT: Swatch = Swatch(0xf8f9f6, 0xffffff);
+const MUTED: Swatch = Swatch(0x4e6468, 0x000000);
+const LINE: Swatch = Swatch(0xcbd5d2, 0x364257);
+const FOCUS: Swatch = Swatch(0xc3491f, 0x790e00);
+const WIRE: Swatch = Swatch(0x72938f, 0x364257);
 
 const WIDE_CANVAS: u32 = 630;
 
@@ -45,7 +44,7 @@ fn heading(f: &mut Frame, x: u32, width: u32, title: &str, count: String) {
             title,
         );
     }
-    f.fill(Rect::new(left, 74, w, 22), 7, 0xdce8e4);
+    f.fill(Rect::new(left, 74, w, 22), 7, Swatch(0xdce8e4, 0xe5ecf8));
     f.label(
         Rect::new(left + 8, 74, w - 12, 22),
         Font::Caption,
@@ -56,15 +55,15 @@ fn heading(f: &mut Frame, x: u32, width: u32, title: &str, count: String) {
 
 fn chrome(f: &mut Frame, split: u32, dragging: bool, tabs: &super::tabs::Tabs) {
     let (w, h) = f.size();
-    f.fill(Rect::new(0, 0, w, h), 0, 0xeff3f0);
+    f.fill(Rect::new(0, 0, w, h), 0, Swatch(0xeff3f0, 0xf1f4fa));
     f.fill(Rect::new(0, 0, w, 56), 0, INK);
     if !tabs.header(f) {
         // Three staggered bars form the workbench mark.
         for (i, len) in [22, 15, 9].into_iter().enumerate() {
-            f.fill(Rect::new(20 + i as u32 * 7, 17, 5, len), 2, 0xffac7e);
+            f.fill(Rect::new(20 + i as u32 * 7, 17, 5, len), 2, PEACH);
         }
         f.label(Rect::new(54, 10, 100, 36), Font::Heading, LIGHT, "Rustide");
-        f.fill(Rect::new(154, 16, 1, 24), 0, 0x466065);
+        f.fill(Rect::new(154, 16, 1, 24), 0, Swatch(0x466065, 0x000000));
         f.label(
             Rect::new(176, 10, 190, 36),
             Font::Body,
@@ -74,7 +73,7 @@ fn chrome(f: &mut Frame, split: u32, dragging: bool, tabs: &super::tabs::Tabs) {
         f.label(
             Rect::new(w - 102, 12, 90, 32),
             Font::Caption,
-            0x9bdbbf,
+            Swatch(0x9bdbbf, 0xffffff),
             "OFFLINE",
         );
     }
@@ -94,7 +93,7 @@ fn chrome(f: &mut Frame, split: u32, dragging: bool, tabs: &super::tabs::Tabs) {
     for y in [center - 6, center, center + 6] {
         f.fill(Rect::new(split - 2, y, 5, 2), 1, LIGHT);
     }
-    f.fill(Rect::new(0, h - 36, w, 36), 0, 0xe0e9e5);
+    f.fill(Rect::new(0, h - 36, w, 36), 0, Swatch(0xe0e9e5, 0xe5ecf8));
 }
 
 fn footer(f: &mut Frame, dragging: bool) {
@@ -118,7 +117,7 @@ fn footer(f: &mut Frame, dragging: bool) {
             f.label(
                 Rect::new(w - 256, h - 33, 136, 30),
                 Font::Caption,
-                0xa9dcd0,
+                Swatch(0xa9dcd0, 0xffffff),
                 "Release to set width",
             );
         }
@@ -178,21 +177,24 @@ fn footer(f: &mut Frame, dragging: bool) {
     }
 }
 
-fn control(f: &mut Frame, item: Item, fill: u32, stroke: u32) {
+fn control(f: &mut Frame, item: Item, fill: Swatch, stroke: Swatch) {
     let b = item.bounds;
-    let focused = f.focus == Some(item.target);
-    f.fill(b, 10, if focused { FOCUS } else { stroke });
-    f.fill(b.inset(if focused { 2 } else { 1 }), 9, fill);
+    if f.focus == Some(item.target) || f.high_contrast() {
+        f.fill(b, 0, fill);
+    } else {
+        f.fill(b, 10, stroke);
+        f.fill(b.inset(1), 9, fill);
+    }
     f.items.push(item);
 }
 
-fn card(f: &mut Frame, item: Item, title: &str, caption: &str, accent: u32) {
+fn card(f: &mut Frame, item: Item, title: &str, caption: &str, accent: Swatch) {
     let b = item.bounds;
     let root = item.target == Target::Declaration;
     let (fill, stroke, fg, sub) = if root {
-        (INK, INK, LIGHT, 0xa9dcd0)
+        (INK, INK, LIGHT, Swatch(0xa9dcd0, 0xffffff))
     } else {
-        (0xffffff, LINE, INK, MUTED)
+        (Swatch(0xffffff, 0xffffff), LINE, INK, MUTED)
     };
     control(f, item, fill, stroke);
     f.fill(Rect::new(b.x + 13, b.y + 14, 4, b.height - 28), 2, accent);
@@ -251,7 +253,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
                 thumb,
                 2,
                 if f.keyboard_pane() == Some(pane) {
-                    TEAL
+                    GREEN
                 } else {
                     WIRE
                 },
@@ -276,7 +278,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
         let b = Rect::new(10, list.row_y(row, false), split - 20, list.row_height());
         let name = services[i].name();
         let selected = i == ui.selected;
-        let fill = if selected { 0xd9efe7 } else { LIGHT };
+        let fill = if selected { SELECTED } else { LIGHT };
         control(
             f,
             Item {
@@ -288,7 +290,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
             fill,
             fill,
         );
-        let color = if selected { TEAL } else { MUTED };
+        let color = if selected { GREEN } else { MUTED };
         f.fill(Rect::new(24, b.y + 15, 10, 10), 3, color);
         if !selected {
             f.fill(Rect::new(26, b.y + 17, 6, 6), 1, LIGHT)
@@ -346,7 +348,7 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
         },
         current.name(),
         &format!("Declaration  ·  Line {line}"),
-        0x8ad4bc,
+        Swatch(0x8ad4bc, 0x7affff),
     );
     if count == 0 {
         let (x, y) = if wide {
@@ -370,12 +372,14 @@ pub(super) fn draw(ui: &mut Workbench<'_>) {
         let from = if wide { mid } else { split + 32 };
         let cy = y + height / 2;
         f.fill(Rect::new(from, cy - 1, x - from, 2), 0, WIRE);
-        f.fill(Rect::new(x - 9, cy - 3, 6, 6), 3, TEAL);
+        f.fill(Rect::new(x - 9, cy - 3, 6, 6), 3, GREEN);
         let b = Rect::new(x, y, if wide { root.width } else { w - x - 16 }, height);
         let (condition, accent) = match link.condition() {
-            Condition::ServiceHealthy => ("After health check", TEAL),
-            Condition::ServiceStarted => ("After startup", 0x556ea8),
-            Condition::ServiceCompletedSuccessfully => ("After completion", 0x915896),
+            Condition::ServiceHealthy => ("After health check", GREEN),
+            Condition::ServiceStarted => ("After startup", Swatch(0x556ea8, 0x001c52)),
+            Condition::ServiceCompletedSuccessfully => {
+                ("After completion", Swatch(0x915896, 0x67005a))
+            }
         };
         let detail = if facts.service(link.target()).is_none() {
             format!("Missing target · Line {}", link.target_source().line())

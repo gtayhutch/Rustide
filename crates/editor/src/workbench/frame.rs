@@ -168,6 +168,7 @@ pub struct Frame {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) focus: Option<Target>,
+    pub(super) high_contrast: bool,
     pub(super) panes: [PaneLayout; 2],
     pub(super) divider: Divider,
     pub(super) items: Vec<Item>,
@@ -208,6 +209,7 @@ impl Frame {
             width,
             height,
             focus: None,
+            high_contrast: false,
             panes: layout::panes(width, height, divider.position),
             divider,
             items: Vec::new(),
@@ -336,25 +338,31 @@ impl Frame {
         })
     }
 
-    pub(super) fn fill(&mut self, bounds: Rect, radius: u32, rgb: u32) {
+    pub(super) fn fill(&mut self, bounds: Rect, radius: u32, color: super::theme::Swatch) {
         debug_assert!(
             bounds.x + bounds.width <= self.width && bounds.y + bounds.height <= self.height
         );
         self.tiles.push(Tile {
             bounds,
             radius: radius.min(bounds.width.min(bounds.height) / 2),
-            argb: 0xff000000 | rgb,
+            argb: color.argb(self.high_contrast),
         });
     }
 
-    pub(super) fn label(&mut self, bounds: Rect, font: Font, rgb: u32, text: impl Into<String>) {
+    pub(super) fn label(
+        &mut self,
+        bounds: Rect,
+        font: Font,
+        color: super::theme::Swatch,
+        text: impl Into<String>,
+    ) {
         debug_assert!(
             bounds.x + bounds.width <= self.width && bounds.y + bounds.height <= self.height
         );
         self.labels.push(Label {
             bounds,
             font,
-            argb: 0xff000000 | rgb,
+            argb: color.argb(self.high_contrast),
             text: text.into(),
         });
     }

@@ -1,4 +1,4 @@
-//! Translate Windows events for the read-only source demonstration.
+//! Translate Windows events for presentation, diagram navigation and the caret.
 use super::{Text, Workbench, preview};
 use rustide_editor::workbench::{CaretCommand, Input, PointAction, Target};
 use std::time::{Duration, Instant};
@@ -44,6 +44,57 @@ fn close(a: Point, b: Point, scale: f64) -> bool {
 }
 
 impl Controls {
+    /// Wheel scrolling can hide the caret while the document still has focus.
+    /// Only navigation gets this exception, never an edit or confirmation.
+    pub(super) fn reveal_key(&self, ui: &Workbench<'_>, key: &Key) -> bool {
+        ui.frame().source_focused()
+            && ui.frame().focus().is_none()
+            && !self.keys.alt_key()
+            && !self.keys.super_key()
+            && movement(key, self.keys.control_key()).is_some()
+    }
+
+    /// Presentation shortcuts never enqueue text, file commands or approvals.
+    pub(super) fn view_key(&mut self, ui: &mut Workbench<'_>, key: &Key, repeat: bool) -> bool {
+        use NamedKey as N;
+        use rustide_editor::workbench::Key as Command;
+        let Key::Named(key) = key else { return false };
+        if self.keys.control_key() || self.keys.alt_key() || self.keys.super_key() {
+            return false;
+        }
+        let shift = self.keys.shift_key();
+        if *key == N::F8 {
+            if !repeat && !shift && ui.frame().stamp().is_ok() && ui.composition().is_none() {
+                self.cancel_gesture();
+                ui.set_high_contrast(!ui.frame().high_contrast());
+                return true;
+            }
+            return false;
+        }
+        // Leave Tab, arrows and Escape to typing and modal controls elsewhere.
+        if ui.frame().keyboard_pane().is_none() {
+            return false;
+        }
+        let command = match (key, shift) {
+            (N::Tab, false) if !repeat => Command::Tab,
+            (N::Tab, true) if !repeat => Command::BackTab,
+            (N::Escape, false) => Command::Escape,
+            (N::ArrowDown, false) => Command::Down,
+            (N::ArrowUp, false) => Command::Up,
+            (N::PageDown, false) => Command::PageDown,
+            (N::PageUp, false) => Command::PageUp,
+            (N::Home, false) => Command::Home,
+            (N::End, false) => Command::End,
+            (N::ArrowLeft, true) => Command::ResizeLeft,
+            (N::ArrowRight, true) => Command::ResizeRight,
+            (N::Home, true) => Command::ResetDivider,
+            _ => return false,
+        };
+        ui.capture(Input::Key(command))
+            .and_then(|p| ui.dispatch(p))
+            .is_ok()
+    }
+
     pub(super) fn point(&self, ui: &Workbench<'_>) -> Option<(u32, u32)> {
         let p = self.pointer?;
         ui.frame().viewport().logical_point(p.x, p.y)
@@ -213,6 +264,76 @@ mod tests {
     use super::*;
     use rustide_editor::workbench::SourceMetrics;
     use winit::event::DeviceId;
+
+    #[test]
+    fn contrast_requires_a_fresh_plain_key_and_preserves_keyboard_ownership() {
+        use NamedKey as N;
+        let facts = preview::analysis().unwrap();
+        let mut ui = Workbench::new(&facts, 900, 540).unwrap();
+        let mut controls = Controls::default();
+        let toggle = Key::Named(N::F8);
+        for modifier in [
+            ModifiersState::ALT,
+            ModifiersState::CONTROL,
+            ModifiersState::SHIFT,
+            ModifiersState::SUPER,
+        ] {
+            controls.keys = modifier;
+            assert!(!controls.view_key(&mut ui, &toggle, false));
+        }
+        controls.keys = ModifiersState::empty();
+        assert!(!controls.view_key(&mut ui, &toggle, true));
+        ui.set_active(false);
+        assert!(!controls.view_key(&mut ui, &toggle, false));
+        ui.set_active(true);
+        assert!(!ui.frame().high_contrast());
+        assert!(controls.view_key(&mut ui, &Key::Named(N::Tab), false));
+        assert!(controls.view_key(&mut ui, &toggle, false));
+        assert!(ui.frame().high_contrast());
+        assert_eq!(ui.frame().focus(), Some(Target::Declaration));
+        assert!(controls.view_key(&mut ui, &Key::Named(N::ArrowDown), false));
+        assert!(matches!(ui.frame().focus(), Some(Target::Dependency(_))));
+        controls.keys = ModifiersState::SHIFT;
+        assert!(controls.view_key(&mut ui, &Key::Named(N::Tab), false));
+        assert_eq!(ui.frame().focus(), Some(Target::Service(0)));
+        ui.invalidate_surface();
+        controls.keys = ModifiersState::empty();
+        assert!(!controls.view_key(&mut ui, &toggle, false));
+    }
+
+    #[test]
+    fn hidden_caret_keeps_document_focus_and_only_navigation_can_reveal_it() {
+        let mut ui = Workbench::from_source(preview::source(2).unwrap(), 680, 360).unwrap();
+        let mut text = Text::load().unwrap();
+        let mut controls = Controls::default();
+        let down = Key::Named(NamedKey::ArrowDown);
+        ui.set_high_contrast(true);
+        let wheel = ui
+            .capture(Input::SourceWheel {
+                x: 200,
+                y: 200,
+                units: 1200,
+            })
+            .unwrap();
+        ui.dispatch(wheel).unwrap();
+        assert!(ui.frame().focus().is_none());
+        assert!(ui.frame().source_focused());
+        assert!(controls.reveal_key(&ui, &down));
+        assert!(!controls.reveal_key(&ui, &Key::Named(NamedKey::Enter)));
+        assert!(!controls.reveal_key(&ui, &Key::Character("x".into())));
+        assert!(!controls.view_key(&mut ui, &Key::Named(NamedKey::Tab), false));
+        let mut pixels = vec![0; 680 * 360];
+        ui.frame().paint(&mut pixels).unwrap();
+        assert_eq!(pixels[110 * 680 + 190], 0xffffdc00);
+        ui.set_active(false);
+        ui.frame().paint(&mut pixels).unwrap();
+        assert!(!pixels.contains(&0xffffdc00));
+        assert!(!controls.reveal_key(&ui, &down));
+        ui.set_active(true);
+        ui.navigate_source(movement(&down, false).unwrap(), false, &mut text)
+            .unwrap();
+        assert!(matches!(ui.frame().focus(), Some(Target::SourceLine(_))));
+    }
 
     #[test]
     fn clicks_drag_and_focus_loss_have_separate_lifetimes() {

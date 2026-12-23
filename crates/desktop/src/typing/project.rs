@@ -462,7 +462,7 @@ impl Host {
                     return !self.files.saving;
                 }
                 if ui.frame().focus().is_none() {
-                    return true;
+                    return !controls.reveal_key(ui, &event.logical_key);
                 }
                 if ui.is_typing_view() {
                     if let Some(key) = command {

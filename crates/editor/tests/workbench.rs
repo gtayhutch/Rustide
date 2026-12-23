@@ -45,6 +45,116 @@ fn rect(ui: &Workbench<'_>, target: Target) -> Rect {
 }
 
 #[test]
+fn the_keyboard_target_has_a_continuous_outline_even_when_selection_stays_put() {
+    let (_, facts) = fixture(EXAMPLE);
+    let mut ui = Workbench::new(&facts, 900, 540).unwrap();
+    let mut pixels = vec![0; 900 * 540];
+    for target in [
+        Target::Service(0),
+        Target::Declaration,
+        Target::Dependency(0),
+    ] {
+        assert_eq!(ui.frame().focus(), Some(target));
+        let b = rect(&ui, target);
+        ui.frame().paint(&mut pixels).unwrap();
+        let top = (b.y * 900 + b.x) as usize;
+        assert!(
+            pixels[top..top + b.width as usize]
+                .iter()
+                .all(|&v| v == 0xff003bb5)
+        );
+        route(
+            &mut ui,
+            Input::Key(if target == Target::Service(0) {
+                Key::Tab
+            } else {
+                Key::Down
+            }),
+        );
+    }
+}
+
+#[test]
+fn high_contrast_keeps_controls_legible_and_marks_only_the_active_target() {
+    use rustide_editor::workbench::TabStrip;
+    fn luminance(rgb: u32) -> f64 {
+        let linear = |shift: u32| {
+            let v = f64::from((rgb >> shift) & 255) / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    }
+    let (_, facts) = fixture(EXAMPLE);
+    let mut ui = Workbench::new(&facts, 480, 320).unwrap();
+    ui.set_tabs(TabStrip::preview(&[("compose.yaml", true), ("test", false)], 0).unwrap());
+    ui.set_high_contrast(true);
+    for scale in [1., 1.25, 1.5, 2.] {
+        let (w, h) = ((480. * scale) as u32, (320. * scale) as u32);
+        ui.resize_scaled(w, h, scale).unwrap();
+        let mut pixels = vec![0; (w * h) as usize];
+        for key in [
+            Key::Tab,
+            Key::ShowPalette,
+            Key::Down,
+            Key::Escape,
+            Key::CloseTab,
+            Key::Tab,
+            Key::Escape,
+        ] {
+            press(&mut ui, key);
+            let frame = ui.frame();
+            if key == Key::Down {
+                assert!(matches!(frame.focus(), Some(Target::Command(_))));
+            }
+            if key == Key::CloseTab {
+                assert!(matches!(frame.focus(), Some(Target::Decision(_))));
+            }
+            let focus = rect(&ui, frame.focus().unwrap());
+            frame.paint(&mut pixels).unwrap();
+            let at = |x, y| pixels[(w * y + x) as usize];
+            let b = frame.viewport().physical_rect(focus);
+            let inner = frame.viewport().physical_rect(Rect {
+                x: focus.x + 2,
+                y: focus.y + 2,
+                width: focus.width - 4,
+                height: focus.height - 4,
+            });
+            for (r, color) in [(b, 0xff000000), (inner, 0xffffdc00)] {
+                let right = r.x + r.width - 1;
+                let bottom = r.y + r.height - 1;
+                for x in r.x..=right {
+                    assert_eq!(at(x, r.y), color);
+                    assert_eq!(at(x, bottom), color);
+                }
+                for y in r.y..=bottom {
+                    assert_eq!(at(r.x, y), color);
+                    assert_eq!(at(right, y), color);
+                }
+            }
+            // Sample the actual composited background before glyph blending.
+            for label in frame.labels() {
+                let r = frame.viewport().physical_rect(label.bounds);
+                let bg = at(r.x + r.width / 2, r.y + r.height / 2);
+                let (a, b) = (luminance(label.argb), luminance(bg));
+                assert!(
+                    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 7.,
+                    "{key:?} {:?} on {bg:x}",
+                    label.text
+                );
+            }
+        }
+        ui.set_active(false);
+        ui.frame().paint(&mut pixels).unwrap();
+        assert!(!pixels.contains(&0xffffdc00));
+        ui.set_active(true);
+    }
+}
+
+#[test]
 fn pointer_keys_and_accessibility_reach_the_same_reference_not_a_declaration() {
     let (source, facts) = fixture(EXAMPLE);
     let mut ui = Workbench::new(&facts, 1100, 660).unwrap();

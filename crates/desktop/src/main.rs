@@ -35,7 +35,12 @@ fn main() -> Result<(), &'static str> {
         client: None,
         failure: None,
     };
-    let arg = std::env::args_os().nth(1);
+    let mut args = std::env::args_os().skip(1);
+    let mut arg = args.next();
+    if arg.as_deref() == Some(std::ffi::OsStr::new("--high-contrast")) {
+        app.workbench.set_high_contrast(true);
+        arg = args.next();
+    }
     let option = arg.as_deref().and_then(|v| v.to_str());
     if option == Some("--accessibility") {
         return accessibility::check(&mut app.workbench, &mut app.text);
@@ -53,7 +58,6 @@ fn main() -> Result<(), &'static str> {
     let mut job = None;
     if let Some(profile) = typing::profile(option) {
         let folder = if profile == typing::Profile::Project {
-            let mut args = std::env::args_os().skip(2);
             let path = args
                 .next()
                 .filter(|_| args.next().is_none())
@@ -147,7 +151,7 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
             Ok(client) => {
                 if self.typing.as_ref().is_some_and(typing::Host::project) {
                     client.window.set_title(
-                        "Rustide · Synthetic project · Only completed checkpoints survive shutdown",
+                        "Rustide · Synthetic project · Only completed checkpoints survive shutdown · F8 High contrast",
                     );
                 }
                 self.client = Some(client);
@@ -164,6 +168,23 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
             return;
         };
         if client.window.id() != id {
+            return;
+        }
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } = &event
+            && event.state == winit::event::ElementState::Pressed
+            && !self.typing.as_ref().is_some_and(typing::Host::measuring)
+            && self
+                .controls
+                .view_key(&mut self.workbench, &event.logical_key, event.repeat)
+        {
+            if let Err(error) = client.paint(&mut self.workbench, &mut self.text) {
+                self.failure = Some(error);
+                self.shutdown(event_loop);
+            }
             return;
         }
         if let Some(host) = &mut self.typing {
@@ -210,6 +231,10 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
         }
         if self.workbench.source_caret().is_some()
             || self.typing.as_ref().is_some_and(typing::Host::project)
+            || matches!(
+                event,
+                WindowEvent::ModifiersChanged(_) | WindowEvent::Focused(_)
+            )
         {
             let changed = self
                 .controls
@@ -303,7 +328,7 @@ impl Client {
         activate: bool,
     ) -> Result<Self, &'static str> {
         let attributes = Window::default_attributes()
-            .with_title("Rustide")
+            .with_title("Rustide · F8 High contrast")
             .with_active(activate)
             .with_visible(false)
             .with_drag_and_drop(false)

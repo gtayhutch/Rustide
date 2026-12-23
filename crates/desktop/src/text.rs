@@ -17,6 +17,14 @@ const MAX_LABEL_BYTES: usize = 4096;
 const MAX_GLYPHS: usize = 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Default)]
+struct RowStyle<'a> {
+    scroll: i32,
+    // Physical columns relative to the clip. A single glyph can span
+    // several graphemes, only some of which may be selected.
+    reverse: &'a [bool],
+}
+
 /// Find returns UTF-8 ranges. Require the same whole graphemes as pointer
 /// and arrow navigation before the worker changes the editable selection.
 pub(crate) fn selectable(text: &str, hit: std::ops::Range<usize>) -> bool {
@@ -190,7 +198,7 @@ impl Text {
         self.draw_buffer(
             &line.buffer,
             line.clip,
-            0,
+            RowStyle::default(),
             |_| Color(label.argb),
             stride,
             pixels,
@@ -201,16 +209,22 @@ impl Text {
         &mut self,
         buffer: &Buffer,
         b: Rect,
-        scroll: i32,
+        style: RowStyle<'_>,
         ink: impl Fn(usize) -> Color,
         stride: usize,
         pixels: &mut [u32],
     ) -> usize {
         let mut missing = 0;
+        let scroll = style.scroll;
         let mut put = |x: i32, y: i32, color: Color| {
             if x >= 0 && y >= 0 && (x as u32) < b.width && (y as u32) < b.height {
                 let i = (b.y + y as u32) as usize * stride + (b.x + x as u32) as usize;
-                pixels[i] = blend(pixels[i], color.0);
+                let ink = if style.reverse.get(x as usize) == Some(&true) {
+                    color.0 | 0x00ff_ffff
+                } else {
+                    color.0
+                };
+                pixels[i] = blend(pixels[i], ink);
             }
         };
         for run in buffer.layout_runs() {

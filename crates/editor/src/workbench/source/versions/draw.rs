@@ -3,23 +3,25 @@ use super::{
     FileControl::{self, *},
     FileView, Index, Origin, SourcePane, Target, display_char,
 };
+use crate::workbench::theme::{GREEN, INK, ON_DARK, PAPER, PEACH, SELECTED, Swatch};
 use crate::workbench::{Font, Frame, Item, Rect, tabs::shorten};
 
-const INK: u32 = 0x182e33;
-const GREEN: u32 = 0x09675f;
-const MUTED: u32 = 0x4c6264;
-const PAPER: u32 = 0xf9faf7;
-const RUST: u32 = 0xa03d1c;
+const MUTED: Swatch = Swatch(0x4c6264, 0x000000);
+const RUST: Swatch = Swatch(0xa03d1c, 0x790e00);
 
 fn button(f: &mut Frame, b: Rect, id: FileControl, label: impl Into<String>) {
     let target = Target::File(id);
     let label = label.into();
-    let focus = f.focus == Some(target);
     let primary = matches!(id, SaveCopy | Create);
-    if focus {
-        f.fill(b, 7, 0xe38351);
-    }
-    f.fill(b.inset(2), 6, if primary { GREEN } else { 0xe9f0ed });
+    f.fill(
+        b.inset(2),
+        6,
+        if primary {
+            GREEN
+        } else {
+            Swatch(0xe9f0ed, 0xe5ecf8)
+        },
+    );
     f.label(
         Rect::new(b.x + 10, b.y, b.width - 16, b.height),
         Font::Body,
@@ -86,7 +88,7 @@ fn confirm(f: &mut Frame, plan: &CopyPlan, source: &str) {
     f.fill(
         Rect::new(x + 18, y + 78, width - 36, 8 + lines * 24),
         6,
-        0xe4efeb,
+        Swatch(0xe4efeb, 0xe5ecf8),
     );
     let mut chars = plan.destination.relative.chars();
     for row in 0..lines {
@@ -151,7 +153,7 @@ impl Comparison {
             f.label(
                 Rect::new(101, 9, 99, 40),
                 Font::Body,
-                0xa4e1c8,
+                ON_DARK,
                 "Recovery   /",
             );
             200
@@ -174,8 +176,8 @@ impl Comparison {
             );
             button(f, Rect::new(right - 73, 10, 73, 38), Next, "↓ Next");
         }
-        let added = (0xd9efe7, GREEN);
-        let removed = (0xf9e6d9, RUST);
+        let added = (SELECTED, GREEN);
+        let removed = (Swatch(0xf9e6d9, 0xffdaca), RUST);
         let (titles, colors) = match self.origin {
             Origin::File { tab, status } => {
                 button(f, Rect::new(w - 135, 10, 122, 38), SaveCopy, "Save a Copy");
@@ -230,7 +232,7 @@ impl Comparison {
                     if first.is_some() {
                         colors[0].0
                     } else {
-                        0xeef1ee
+                        Swatch(0xeef1ee, 0xf1f4fa)
                     },
                 );
                 f.fill(
@@ -239,7 +241,7 @@ impl Comparison {
                     if second.is_some() {
                         colors[1].0
                     } else {
-                        0xeef1ee
+                        Swatch(0xeef1ee, 0xf1f4fa)
                     },
                 );
                 if self.current == i {
@@ -262,7 +264,7 @@ impl Comparison {
                 "No disk text to display",
             );
         }
-        f.fill(Rect::new(mid, 58, 1, h - 94), 0, 0xb7cbc5);
+        f.fill(Rect::new(mid, 58, 1, h - 94), 0, Swatch(0xb7cbc5, 0x364257));
         if let Some(thumb) = pane.thumb() {
             f.fill(thumb, 2, MUTED);
         }
@@ -284,7 +286,7 @@ impl Comparison {
         f.label(
             Rect::new(16, h - 36, (w - 270).min(296), 36),
             Font::Caption,
-            0xa4e1c8,
+            ON_DARK,
             summary,
         );
         if w >= 940 {
@@ -297,9 +299,9 @@ impl Comparison {
         }
         if let Origin::Draft { damaged, .. } = self.origin {
             let (color, status) = if damaged {
-                (0xffac7e, "May be older")
+                (PEACH, "May be older")
             } else {
-                (0xa4e1c8, "Read only")
+                (ON_DARK, "Read only")
             };
             f.label(
                 Rect::new(w - 122, h - 36, 110, 36),

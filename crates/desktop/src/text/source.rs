@@ -363,6 +363,8 @@ impl Text {
         };
         let selected = position.selection();
         let frame = ui.frame();
+        let high = frame.high_contrast();
+        let highlight = if high { 0xff00347c } else { 0xffffcb9f };
         let view = frame.viewport();
         let scale = view.scale() as f32;
         let stride = view.physical_size().0 as usize;
@@ -384,6 +386,8 @@ impl Text {
         let scroll = cache.scroll;
         let language = syntax::Language::for_path(ui.source_name().unwrap_or_default());
         let mut inks = [Color(0xff182e33); rustide_editor::workbench::MAX_LINE_BYTES];
+        // At most one visible row of selection coverage, reused across lines.
+        let mut reverse = Vec::new();
         for n in ui.source_window().unwrap_or_default() {
             let Some(row) = ui.source_row(n) else {
                 continue;
@@ -393,29 +397,37 @@ impl Text {
                 continue;
             };
             let clip = view.physical_rect(bounds);
+            let columns = |x: i32, end: i32| {
+                let column = |p: i32| (p - scroll).clamp(0, clip.width as i32) as usize;
+                column(x)..column(end.max(x))
+            };
             let fill = |pixels: &mut [u32], x: i32, end: i32, color: u32| {
-                let left = (x - scroll).clamp(0, clip.width as i32);
-                let right = (end - scroll).clamp(0, clip.width as i32);
-                if left >= right {
+                let range = columns(x, end);
+                if range.is_empty() {
                     return;
                 }
-                let inset = (3. * scale).round() as u32;
+                let inset = if high { 0 } else { (3. * scale).round() as u32 };
                 for y in clip.y + inset..clip.y + clip.height - inset {
                     let at = y as usize * stride + clip.x as usize;
-                    pixels[at + left as usize..at + right as usize].fill(color);
+                    pixels[at + range.start..at + range.end].fill(color);
                 }
             };
+            reverse.clear();
             if selected.start < row.next && selected.end > row.start {
+                if high {
+                    reverse.resize(clip.width as usize, false);
+                }
+                let mut select = |left: i32, right: i32| {
+                    fill(pixels, left, right, highlight);
+                    if high {
+                        reverse[columns(left, right)].fill(true);
+                    }
+                };
                 for c in &shaped.clusters {
                     if row.start + c.bytes.start < selected.end
                         && row.start + c.bytes.end > selected.start
                     {
-                        fill(
-                            pixels,
-                            c.left.round() as i32,
-                            c.right.round() as i32,
-                            0xffffcb9f,
-                        );
+                        select(c.left.round() as i32, c.right.round() as i32);
                     }
                 }
                 if row.next > row.end && selected.end > row.end {
@@ -425,7 +437,7 @@ impl Text {
                             trailing: true,
                         })
                         .round() as i32;
-                    fill(pixels, end, end + width * 3, 0xffffcb9f);
+                    select(end, end + width * 3);
                 }
             }
             let ink = if shaped.summary {
@@ -442,8 +454,20 @@ impl Text {
             self.draw_buffer(
                 &shaped.buffer,
                 clip,
-                scroll,
-                |i| colored.get(i).copied().unwrap_or(Color(ink)),
+                RowStyle {
+                    scroll,
+                    reverse: &reverse,
+                },
+                |i| {
+                    let normal = colored.get(i).copied().unwrap_or(Color(ink));
+                    if !high {
+                        normal
+                    } else if shaped.summary {
+                        Color(0xff790e00)
+                    } else {
+                        syntax::high_contrast(normal)
+                    }
+                },
                 stride,
                 pixels,
             );
@@ -456,7 +480,16 @@ impl Text {
                     height: clip.height,
                 };
                 if let Some(mark) = ui.composition().filter(|m| !m.text().is_empty()) {
-                    area.x = self.draw_mark(mark, clip, area, view, pixels);
+                    area.x = self.draw_mark(mark, clip, area, view, high, pixels);
+                } else if high {
+                    // A reverse selection may start directly under the caret.
+                    let on_selection = reverse.get((area.x - clip.x) as usize) == Some(&true);
+                    fill(
+                        pixels,
+                        x,
+                        x + width,
+                        if on_selection { 0xffffffff } else { 0xff000000 },
+                    );
                 } else {
                     fill(pixels, x, x + width, 0xff09675f);
                 }
@@ -475,6 +508,7 @@ impl Text {
         clip: Rect,
         caret: Rect,
         view: Viewport,
+        high: bool,
         pixels: &mut [u32],
     ) -> u32 {
         let scale = view.scale() as f32;
@@ -510,25 +544,37 @@ impl Text {
         let start = cursor - offset;
         let end = edge(b).saturating_sub(offset).min(width);
         let stride = view.physical_size().0 as usize;
-        let line = (scale.round() as u32).max(1);
+        let line = ((if high { 2. } else { 1. }) * scale).round() as u32;
+        let ink = if high { 0xff000000 } else { 0xff182e33 };
         for dy in 0..area.height {
             let i = (area.y + dy) as usize * stride + area.x as usize;
             let row = &mut pixels[i..i + width as usize];
             if dy >= area.height.saturating_sub(line) {
-                row.fill(0xff087765);
+                row.fill(if high { ink } else { 0xff087765 });
             } else {
-                row.fill(0xfff6f1da);
-                row[start.min(end) as usize..start.max(end) as usize].fill(0xffb8e3da);
+                row.fill(if high { 0xffffed92 } else { 0xfff6f1da });
+                row[start.min(end) as usize..start.max(end) as usize].fill(if high {
+                    0xff80dcff
+                } else {
+                    0xffb8e3da
+                });
                 if mark.cursor().is_some() && a == b {
-                    row[start as usize..(start + caret.width) as usize].fill(0xff09675f);
+                    row[start as usize..(start + caret.width) as usize].fill(if high {
+                        ink
+                    } else {
+                        0xff09675f
+                    });
                 }
             }
         }
         self.draw_buffer(
             &shaped.buffer,
             area,
-            offset as i32,
-            |_| Color(0xff182e33),
+            RowStyle {
+                scroll: offset as i32,
+                ..RowStyle::default()
+            },
+            |_| Color(ink),
             stride,
             pixels,
         );

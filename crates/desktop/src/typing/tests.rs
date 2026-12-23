@@ -256,7 +256,11 @@ fn japanese_preedit_tracks_the_caret_and_only_commit_reaches_the_worker() {
         );
         pixels
     };
-    for scale in [1., 1.25, 1.5, 2., 3.] {
+    for (scale, high) in [1., 1.25, 1.5, 2., 3.]
+        .into_iter()
+        .flat_map(|s| [(s, false), (s, true)])
+    {
+        ui.set_high_contrast(high);
         let w = (680. * scale) as u32;
         ui.resize_scaled(w, (360. * scale) as u32, scale).unwrap();
         let clean = paint(&mut ui, &mut text);
@@ -277,10 +281,15 @@ fn japanese_preedit_tracks_the_caret_and_only_commit_reaches_the_worker() {
         assert!(ui.dispatch(waiting).is_err());
         assert!(ui.capture_source_selection(0, 0, &mut text).is_err());
         assert_eq!(ui.composition().unwrap().text(), "にほ");
+        assert!(!controls::Controls::default().view_key(&mut ui, &Key::Named(NamedKey::F8), false));
         let after = text.candidate.unwrap();
         assert!(after.x > at.x && after.y == at.y);
         let line = ((at.y + at.height - 1) * w + at.x) as usize;
-        assert_eq!(pixels[line], 0x087765);
+        assert_eq!(pixels[line], if high { 0 } else { 0x087765 });
+        if high {
+            assert_eq!(pixels[line - w as usize], 0);
+            assert!(pixels.contains(&0xffed92));
+        }
         let stream = host.stream.as_mut().unwrap();
         for _ in 0..2 {
             stream.tick(stream.next().unwrap()).unwrap();

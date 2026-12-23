@@ -1,31 +1,17 @@
 use super::*;
+use crate::workbench::theme::{INK, PEACH, Swatch};
 use crate::workbench::{Font, Frame, Item, PaneLayout, Rect, tabs::shorten};
 
-const INK: u32 = 0x182e33;
-const GREEN: u32 = 0x07685f;
-const PAPER: u32 = 0xfafbf8;
-const DIM: u32 = 0x4a6464;
-const LINE: u32 = 0xd1deda;
-const MINT: u32 = 0xd3ede3;
-const RUST: u32 = 0xa23f25;
-const WHITE: u32 = 0xffffff;
+const GREEN: Swatch = Swatch(0x07685f, 0x001c52);
+const PAPER: Swatch = Swatch(0xfafbf8, 0xffffff);
+const DIM: Swatch = Swatch(0x4a6464, 0x000000);
+const LINE: Swatch = Swatch(0xd1deda, 0x364257);
+const MINT: Swatch = Swatch(0xd3ede3, 0xffed92);
+const RUST: Swatch = Swatch(0xa23f25, 0x790e00);
+const WHITE: Swatch = Swatch(0xffffff, 0xffffff);
 
 fn control(f: &mut Frame, b: Rect, id: RecoveryControl, name: String, selected: bool) {
     let target = Target::Recovery(id);
-    if f.focus == Some(target) {
-        // Two-tone inset remains distinct on both light and dark surfaces.
-        for (n, color) in [(0, WHITE), (1, 0xd05120)] {
-            let r = b.inset(n);
-            for (x, y, w, h) in [
-                (r.x, r.y, r.width, 1),
-                (r.x, r.y + r.height - 1, r.width, 1),
-                (r.x, r.y, 1, r.height),
-                (r.x + r.width - 1, r.y, 1, r.height),
-            ] {
-                f.fill(Rect::new(x, y, w, h), 0, color);
-            }
-        }
-    }
     f.items.push(Item {
         target,
         bounds: b,
@@ -34,7 +20,7 @@ fn control(f: &mut Frame, b: Rect, id: RecoveryControl, name: String, selected: 
     });
 }
 
-fn button(f: &mut Frame, b: Rect, id: RecoveryControl, text: &str, bg: u32, fg: u32) {
+fn button(f: &mut Frame, b: Rect, id: RecoveryControl, text: &str, bg: Swatch, fg: Swatch) {
     f.fill(b, 6, bg);
     f.label(
         Rect::new(b.x + 12, b.y, b.width - 16, b.height),
@@ -74,7 +60,7 @@ impl Center {
         f.fill(Rect::new(0, 0, w, h), 0, PAPER);
         f.fill(Rect::new(0, 0, w, 56), 0, INK);
         for (i, height) in [22, 15, 9].into_iter().enumerate() {
-            f.fill(Rect::new(20 + i as u32 * 7, 17, 5, height), 2, 0xffac7e);
+            f.fill(Rect::new(20 + i as u32 * 7, 17, 5, height), 2, PEACH);
         }
         f.label(
             Rect::new(56, 0, 215, 56),
@@ -86,7 +72,7 @@ impl Center {
             f.label(
                 Rect::new(269, 0, w - 470, 56),
                 Font::Body,
-                0xb5cec6,
+                Swatch(0xb5cec6, 0xffffff),
                 "Private workspace",
             );
         }
@@ -95,14 +81,14 @@ impl Center {
             Rect::new(w - 199, 10, 90, 36),
             Refresh,
             "Refresh",
-            0x2e5054,
+            Swatch(0x2e5054, 0x14213b),
             WHITE,
         );
         button(f, Rect::new(w - 98, 10, 82, 36), Close, "Close", MINT, INK);
 
         let pane = self.viewport((w, h));
         let split = pane.bounds().width;
-        f.fill(pane.bounds(), 0, 0xecf1ef);
+        f.fill(pane.bounds(), 0, Swatch(0xecf1ef, 0xf1f4fa));
         f.fill(Rect::new(split, 56, 1, h - 90), 0, LINE);
         let visible = pane.visible();
         let count = if self.rows.len() == 1 {
@@ -162,7 +148,7 @@ impl Center {
             );
         }
         if let Some(thumb) = pane.thumb() {
-            f.fill(thumb, 2, 0x759891);
+            f.fill(thumb, 2, Swatch(0x759891, 0x364257));
         }
         if let Some(entry) = self.rows.get(self.selected) {
             entry.details(f, split);
@@ -180,7 +166,7 @@ impl Center {
                 "Live work stays in the editor.",
             );
         }
-        f.fill(Rect::new(0, h - 34, w, 34), 0, 0xdfe9e5);
+        f.fill(Rect::new(0, h - 34, w, 34), 0, Swatch(0xdfe9e5, 0xe5ecf8));
         let text = if self.status.is_empty() {
             "↑ ↓  Select     ·     Tab  Actions     ·     Esc  Close"
         } else {
@@ -408,9 +394,12 @@ impl Entry {
         {
             let step = if roomy { 84 } else { 48 };
             let first = y + if roomy { 108 } else { 82 };
-            for (i, (label, bg, ink)) in [("Saved", 0xf3ebe5, RUST), ("Draft", 0xe1efe9, GREEN)]
-                .into_iter()
-                .enumerate()
+            for (i, (label, bg, ink)) in [
+                ("Saved", Swatch(0xf3ebe5, 0xffdaca), RUST),
+                ("Draft", Swatch(0xe1efe9, 0xc1f6df), GREEN),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let at = first + i as u32 * step;
                 f.fill(Rect::new(x, at, span, step - 4), 6, bg);
@@ -465,7 +454,7 @@ impl Entry {
         for (i, &choice) in self.choices.iter().enumerate() {
             let b = Rect::new(x + (i as u32) * step, action, step - 8, 34);
             let (bg, fg) = if choice == Discard {
-                (0xf5e5df, RUST)
+                (Swatch(0xf5e5df, 0xffdaca), RUST)
             } else {
                 (GREEN, WHITE)
             };
@@ -487,7 +476,11 @@ fn rescue_summary(f: &mut Frame, entry: &Entry, destination: &str) {
     let left = x + pad;
     let span = width - 2 * pad;
     f.fill(Rect::new(0, 0, w, h), 0, INK);
-    f.fill(Rect::new(x, y + 5, width, height), 12, 0x102326);
+    f.fill(
+        Rect::new(x, y + 5, width, height),
+        12,
+        Swatch(0x102326, 0x000000),
+    );
     f.fill(Rect::new(x, y, width, height), 12, PAPER);
     let head = y + if roomy { 16 } else { 4 };
     f.label(
@@ -524,7 +517,7 @@ fn rescue_summary(f: &mut Frame, entry: &Entry, destination: &str) {
         (
             if indent == 84 { "Draft" } else { "From" },
             entry.name.as_str(),
-            0xe8eeec,
+            Swatch(0xe8eeec, 0xe5ecf8),
             DIM,
         ),
         (

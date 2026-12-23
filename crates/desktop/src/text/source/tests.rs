@@ -27,6 +27,48 @@ fn paint(ui: &mut Workbench<'_>, text: &mut Text) -> Vec<u32> {
 }
 
 #[test]
+fn contrast_reverses_selected_ink_including_long_rows_without_moving_the_caret() {
+    let mut text = Text::load().unwrap();
+    for value in ["MMM".to_owned(), "x".repeat(MAX_LINE_BYTES + 1)] {
+        let mut ui = page(&value);
+        ui.navigate_source(End, true, &mut text).unwrap();
+        for scale in [1., 1.25, 1.5, 2.] {
+            let w = (680. * scale) as u32;
+            ui.resize_scaled(w, (360. * scale) as u32, scale).unwrap();
+            let normal = paint(&mut ui, &mut text);
+            let caret = text.candidate.unwrap();
+            ui.set_high_contrast(true);
+            let high = paint(&mut ui, &mut text);
+            assert_eq!(ui.source_position().unwrap().selection(), 0..value.len());
+            assert_eq!(text.candidate, Some(caret));
+            let clip = ui
+                .frame()
+                .viewport()
+                .physical_rect(ui.source_bounds(0).unwrap());
+            assert!(caret.x > clip.x);
+            let mut ink = 0;
+            let mut paper = 0;
+            for y in clip.y..clip.y + clip.height {
+                let row = &high[(y * w) as usize..];
+                assert_eq!(row[caret.x as usize], 0);
+                let selection = &row[clip.x as usize..caret.x as usize];
+                paper += selection.iter().filter(|&&p| p == 0x00347c).count();
+                ink += selection
+                    .iter()
+                    .filter(|&&p| p & 0xff > 230 && p >> 16 > 200)
+                    .count();
+            }
+            assert!(
+                ink > 4 && paper > 4,
+                "scale {scale}, ink {ink}, paper {paper}"
+            );
+            ui.set_high_contrast(false);
+            assert!(normal == paint(&mut ui, &mut text));
+        }
+    }
+}
+
+#[test]
 fn graphemes_and_crlf_are_atomic_in_both_directions() {
     let mut text = Text::load().unwrap();
     for parts in [

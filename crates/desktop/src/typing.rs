@@ -342,7 +342,9 @@ impl Host {
                     || event.state != ElementState::Pressed
                     || *is_synthetic
                     || !ui.is_typing_view()
-                    || (ui.frame().focus().is_none() && !self.files.saving)
+                    || (ui.frame().focus().is_none()
+                        && !self.files.saving
+                        && !controls.reveal_key(ui, &event.logical_key))
                 {
                     return true;
                 }

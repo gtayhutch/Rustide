@@ -14,6 +14,7 @@ pub use recovery::{RecoveryControl, RecoveryDecision};
 mod source;
 mod surface;
 mod tabs;
+mod theme;
 #[cfg(feature = "local-files")]
 pub use crate::transaction::typing::KeyTime;
 pub use divider::Divider;
@@ -420,6 +421,11 @@ impl<'a> Workbench<'a> {
     }
 
     fn refresh(&mut self) {
+        self.draw_content();
+        self.draw_focus();
+    }
+
+    fn draw_content(&mut self) {
         if let Some(center) = &self.center {
             self.frame
                 .reset((self.active && !self.suspended).then_some(center.focus_target()));
@@ -427,7 +433,8 @@ impl<'a> Workbench<'a> {
             return;
         }
         if let Some(palette) = &self.palette {
-            self.frame.reset(Some(palette.focus()));
+            self.frame
+                .reset((self.active && !self.suspended).then_some(palette.focus()));
             palette.draw(&mut self.frame);
             return;
         }
