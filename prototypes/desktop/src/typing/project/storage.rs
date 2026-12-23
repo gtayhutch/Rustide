@@ -1,205 +1,282 @@
-//! Development-only host for New-SyntheticProject.ps1 fixtures.
-//! The installed runtime and checkout must be trusted and stable.
+//! Native Windows host for explicitly selected disposable fixtures.
+//! Require trusted, stable directories and an ordinary non-impersonating process.
+mod policy;
+#[cfg(test)]
+mod tests;
+use policy::Policy;
 use rustide_editor::workspace::{FileError, FileHost};
+use seaworthy_fsguard::windows::{SecurityDescriptor, create_directory, process_user};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        process::CommandExt,
-    },
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+};
+use windows_namespace_request_sys::{
+    FileInformationClass, QueryFileInformation, QueryFileInformationByHandle,
 };
 
-const SHELL: &str = r"C:\Program Files\PowerShell\7";
-const TOOLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/");
 const MARK: &[u8] = b"Rustide synthetic project v1";
-const LIMIT: u64 = 2048;
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+const READ_CONTROL: u32 = 0x20000;
+const READ_ATTRIBUTES: u32 = 0x80;
+const UNAVAILABLE: u32 = 0x1400; // Reparse point or offline.
+const ORDINARY_FILE: u32 = 0x20a6; // Normal, hidden, system, archive, not content indexed.
 
 pub(super) struct Storage {
     root: PathBuf,
     _lock: File,
 }
 
-fn plain(path: &Path, directory: bool) -> io::Result<()> {
-    let m = path.symlink_metadata()?;
-    if m.file_attributes() & 0x1400 != 0 || !(if directory { m.is_dir() } else { m.is_file() }) {
-        return Err(io::ErrorKind::InvalidInput.into());
+fn refused() -> io::Error {
+    io::ErrorKind::PermissionDenied.into()
+}
+fn ensure(ok: bool) -> io::Result<()> {
+    if ok { Ok(()) } else { Err(refused()) }
+}
+
+fn valid_part(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let numbered = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|tail| tail.chars().count() == 1 && "0123456789¹²³".contains(tail));
+    let alias = stem
+        .rsplit_once('~')
+        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    !part.is_empty()
+        && !part.ends_with(['.', ' '])
+        && !part.contains(|c: char| c < ' ' || r#"/\:*?"<>|"#.contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !numbered
+        && !alias
+}
+
+fn local(path: &Path) -> io::Result<()> {
+    let name = path.to_str().ok_or_else(refused)?;
+    let root = name.get(..3).ok_or_else(refused)?;
+    ensure(
+        root.as_bytes()[0].is_ascii_alphabetic()
+            && root.ends_with(":\\")
+            && name.encode_utf16().count() < 32767
+            && name[3..].split('\\').all(valid_part),
+    )?;
+    ensure(winsafe::GetDriveType(Some(root)) == winsafe::co::DRIVE::FIXED)?;
+    let mut filesystem = String::new();
+    winsafe::GetVolumeInformation(Some(root), None, None, None, None, Some(&mut filesystem))
+        .map_err(|_| refused())?;
+    ensure(filesystem == "NTFS")
+}
+
+// Open the last component itself. The caller walks from the root down.
+fn inspect(path: &Path, directory: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(READ_CONTROL | READ_ATTRIBUTES)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .open(path)?;
+    let m = file.metadata()?;
+    ensure(m.file_attributes() & UNAVAILABLE == 0)?;
+    if directory {
+        ensure(m.is_dir())?;
+    } else {
+        ensure(m.is_file() && m.file_attributes() & !ORDINARY_FILE == 0)?;
+        ordinary(&file)?;
+    }
+    Ok(file)
+}
+
+fn ordinary(file: &File) -> io::Result<()> {
+    let info = QueryFileInformationByHandle::new(file.try_clone()?)
+        .perform()
+        .map_err(|_| refused())?;
+    ensure(info.nNumberOfLinks == 1)?;
+    // FileStreamInfo (7). A single default stream fits in 40 bytes.
+    // Refuse overflow, unknown records and any second entry without retrying.
+    let streams = QueryFileInformation::new(file.try_clone()?, FileInformationClass::from_raw(7))
+        .with_capacity(64)
+        .perform()
+        .map_err(|_| refused())?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    ensure(default_stream(streams.as_slice(), size))
+}
+
+fn default_stream(data: &[u8], size: u64) -> bool {
+    data.len() >= 38
+        && data[..4] == [0; 4]
+        && data[4..8] == 14u32.to_le_bytes()
+        && data[8..16] == size.to_le_bytes()
+        && data[15] < 128
+        && data[23] < 128
+        && &data[24..38] == b":\0:\0$\0D\0A\0T\0A\0"
+}
+
+fn directories(path: &Path, user: Option<&str>) -> io::Result<()> {
+    local(path)?;
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if !current.is_absolute() {
+            continue;
+        }
+        let entry = inspect(&current, true)?;
+        if let Some(user) = user {
+            Policy::read(&entry)?.trusted_parent(user, current.parent().is_none())?;
+        }
     }
     Ok(())
 }
 
-fn exact(mut stream: impl Read, expected: &[u8]) -> io::Result<()> {
-    let mut bytes = vec![0; expected.len()];
-    stream.read_exact(&mut bytes)?;
-    if bytes != expected || stream.read(&mut [0])? != 0 {
-        return Err(io::ErrorKind::InvalidData.into());
+fn nonce(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn private(path: &Path, user: &str, root: bool, directory: bool) -> io::Result<()> {
+    Policy::read(&inspect(path, directory)?)?.private(user, root, directory)
+}
+
+fn recovery(parent: &Path) -> io::Result<PathBuf> {
+    let user = process_user().map_err(|_| refused())?.ok_or_else(refused)?;
+    ensure(
+        user.starts_with("S-1-")
+            && user.len() <= 184
+            && user[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-'),
+    )?;
+    directories(parent, Some(&user))?;
+    let home = parent.join("Rustide-Recovery-v1");
+    match home.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Supply the protected ACL at creation, never tighten an existing tree.
+            let sd = SecurityDescriptor::from_sddl(&format!("O:{user}D:P(A;OICI;FA;;;{user})"))?;
+            create_directory(&home, &sd)?;
+        }
+        result => {
+            result?;
+        }
     }
-    Ok(())
+    private(&home, &user, true, true)?;
+    for (i, store) in fs::read_dir(&home)?.enumerate() {
+        let store = store?;
+        ensure(
+            i < 256
+                && store
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("workspace-"))
+                    .is_some_and(nonce),
+        )?;
+        let dir = store.path();
+        private(&dir, &user, false, true)?;
+        for (j, entry) in fs::read_dir(dir)?.enumerate() {
+            let entry = entry?;
+            ensure(
+                j < 13
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some(
+                            "journal"
+                                | "attempts"
+                                | "outcomes"
+                                | "plan-a"
+                                | "plan-b"
+                                | "0a"
+                                | "0b"
+                                | "1a"
+                                | "1b"
+                                | "2a"
+                                | "2b"
+                                | "3a"
+                                | "3b"
+                        )
+                    ),
+            )?;
+            private(&entry.path(), &user, false, false)?;
+        }
+    }
+    Ok(home)
+}
+
+fn replacement(path: &Path) -> io::Result<()> {
+    local(path)?;
+    let parent = path.parent().ok_or_else(refused)?;
+    directories(parent, None)?;
+    let file = inspect(path, false)?;
+    let original = Policy::read(&file)?;
+    original.inherited()?;
+    // A move can preserve old inherited permissions. Compare the actual
+    // owner, group and ACL with inheritance in this directory today.
+    let sibling = parent.join(format!(".rustide-check-{:032x}", super::worker::nonce()?));
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(DELETE_ON_CLOSE | OPEN_REPARSE_POINT)
+        .open(&sibling)?;
+    let fresh = Policy::read(&probe)?;
+    drop(probe);
+    ensure(!sibling.try_exists()? && original == fresh)
 }
 
 impl Storage {
     pub(super) fn open(folder: &Path) -> io::Result<Self> {
-        let invalid = io::ErrorKind::InvalidInput;
-        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(invalid)?);
-        let name = folder
-            .parent()
-            .and_then(Path::file_name)
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(refused)?);
+        let root = folder.parent().ok_or_else(refused)?;
+        let name = root
+            .file_name()
             .and_then(|s| s.to_str())
-            .ok_or(invalid)?;
-        let nonce = name.strip_prefix("rustide-b6-").ok_or(invalid)?;
-        let root = base.join(name);
-        if !base.is_absolute()
-            || nonce.len() != 32
-            || !nonce
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            || folder.as_os_str() != root.join("project").as_os_str()
-        {
-            return Err(invalid.into());
-        }
-        for dir in folder.ancestors() {
-            plain(dir, true)?;
-        }
-        let mark = root.join("fixture");
-        plain(&mark, false)?;
-        let lock = OpenOptions::new().read(true).share_mode(0).open(&mark)?;
-        exact(&lock, MARK)?;
-        Ok(Self { root, _lock: lock })
+            .ok_or_else(refused)?;
+        ensure(
+            name.strip_prefix("rustide-b6-").is_some_and(nonce)
+                && folder.as_os_str() == base.join(name).join("project").as_os_str(),
+        )?;
+        directories(folder, None)?;
+        let mut lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(root.join("fixture"))?;
+        ensure(lock.metadata()?.file_attributes() & !ORDINARY_FILE == 0)?;
+        ordinary(&lock)?;
+        let mut bytes = [0u8; MARK.len()];
+        lock.read_exact(&mut bytes)?;
+        ensure(bytes == MARK && lock.read(&mut [0])? == 0)?;
+        Ok(Self {
+            root: root.to_owned(),
+            _lock: lock,
+        })
     }
 }
 
 impl FileHost for Storage {
     fn private_home(&self) -> Result<PathBuf, FileError> {
-        let home = self.root.join("Rustide-Recovery-v1");
-        let path = home.to_str().ok_or(FileError::InvalidRecoveryHome)?;
-        let expected = format!("{path}\r\n");
-        check(
-            "Initialize-RecoveryHome.ps1",
-            include_bytes!("../../../../../tools/Initialize-RecoveryHome.ps1"),
-            "-Parent",
-            &self.root,
-            expected.as_bytes(),
-        )
-        .map_err(|_| FileError::InvalidRecoveryHome)?;
-        Ok(home)
+        recovery(&self.root).map_err(|_| FileError::InvalidRecoveryHome)
     }
     fn check_replacement(&self, path: &Path) -> Result<(), FileError> {
         let root = self.root.join("project");
-        if ![super::NAME, "src/main.rs", "config/demo.yaml", "demo.toml"]
-            .iter()
-            .any(|name| {
-                path.as_os_str()
-                    == root
-                        .join(name.replace('/', std::path::MAIN_SEPARATOR_STR))
-                        .as_os_str()
-            })
+        if ![
+            super::NAME,
+            r"src\main.rs",
+            r"config\demo.yaml",
+            "demo.toml",
+        ]
+        .iter()
+        .any(|name| path.as_os_str() == root.join(name).as_os_str())
         {
             return Err(FileError::OutsideWorkspace);
         }
-        check(
-            "Assert-ReplacementFile.ps1",
-            include_bytes!("../../../../../tools/Assert-ReplacementFile.ps1"),
-            "-Path",
-            path,
-            b"",
-        )
-        .map_err(|_| FileError::UnsupportedMetadata)
+        replacement(path).map_err(|_| FileError::UnsupportedMetadata)
     }
-}
-
-fn check(
-    name: &str,
-    bytes: &[u8],
-    parameter: &str,
-    value: &Path,
-    expected: &[u8],
-) -> io::Result<()> {
-    let shell = Path::new(SHELL);
-    let exe = shell.join("pwsh.exe");
-    let script = Path::new(TOOLS).join(name);
-    plain(&exe, false)?;
-    plain(&script, false)?;
-    // Hold the reviewed script read-only through process completion.
-    let file = OpenOptions::new().read(true).share_mode(1).open(&script)?;
-    exact(&file, bytes)?;
-    let mut cmd = Command::new(exe);
-    cmd.env_clear()
-        .current_dir(shell)
-        .creation_flags(0x0800_0000)
-        .env("PATH", shell)
-        .env("PSModulePath", shell.join("Modules"))
-        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
-        .env("POWERSHELL_UPDATECHECK", "Off");
-    for key in [
-        "SystemRoot",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "TEMP",
-        "TMP",
-        "ProgramFiles",
-        "ProgramData",
-    ] {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
-        .arg(script)
-        .arg(parameter)
-        .arg(value)
-        .arg("-Isolated")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    run(&mut cmd, expected, Duration::from_secs(15))
-}
-
-fn run(cmd: &mut Command, expected: &[u8], timeout: Duration) -> io::Result<()> {
-    if expected.len() as u64 >= LIMIT {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let start = Instant::now();
-    let mut child = cmd.spawn()?;
-    // These fixed scripts spawn no children. An overfull pipe stalls the
-    // writer until the deadline. Never drain arbitrary diagnostic output.
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() && start.elapsed() < timeout => break,
-            Ok(Some(_)) => return Err(io::ErrorKind::PermissionDenied.into()),
-            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(10)),
-            _ => {
-                child.kill()?;
-                child.wait()?;
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-        }
-    }
-    exact(child.stderr.take().ok_or(io::ErrorKind::BrokenPipe)?, b"")?;
-    exact(
-        child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?,
-        expected,
-    )
-}
-
-#[test]
-fn preflight_rejects_unknown_output_failure_and_timeout() {
-    assert!(exact(&b"home\r\nextra"[..], b"home\r\n").is_err());
-    assert!(exact(&b""[..], b"home\r\n").is_err());
-    let test = std::env::current_exe().unwrap();
-    let child = || {
-        let mut cmd = Command::new(&test);
-        cmd.args(["--exact", "no_such_test"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
-    };
-    assert!(run(&mut child(), b"", Duration::from_secs(5)).is_err());
-    assert!(run(child().arg("--invalid-option"), b"", Duration::from_secs(5)).is_err());
-    assert!(run(&mut child(), b"", Duration::ZERO).is_err());
-    assert!(run(&mut child(), &[0; 2048], Duration::from_secs(5)).is_err());
 }

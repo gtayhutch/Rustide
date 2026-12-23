@@ -1,11 +1,11 @@
 {
   "scope": "Local Windows prototype with a fixed set of installed fonts, synthetic samples, caret navigation and disposable typing, Unicode clipboard, save and recovery tests. No deployment or distribution.",
-  "reviewed": "2026-12-22",
+  "reviewed": "2026-12-23",
   "target": "x86_64-pc-windows-msvc",
-  "rust": "1.97.1",
-  "lockfile_sha256": "0b7226059db2420bb4cfcad635ff597bd18af46f929bf5043f35b410e6fbef79",
+  "rust": "1.100.0",
+  "lockfile_sha256": "4bc43513ef18d0ca8237e080e5675241f64fe7e3fc6df68e37111da4b3d83826",
   "conditions": [
-    "Only explicitly selected, isolated synthetic projects may persist across runs. Use the two reviewed storage checks from a trusted checkout with a fixed local PowerShell 7 installation for development only. Require a reviewed native FileHost before shipping.",
+    "Only isolated, explicitly selected synthetic projects may persist across runs. Use native storage checks in a trusted local profile on fixed NTFS. Require stable directories and a non-impersonating process.",
     "Synthetic data only. Limit file access to the fixed installed fonts and isolated, newly created practice files and recovery storage. No real projects, credentials, network activity or external services.",
     "Create the window as the first COM user on a fresh main thread. Disable drag and drop to avoid the OLE path.",
     "Recheck admission before changing the target, dependencies, features, build inputs or scope.",
@@ -25,7 +25,13 @@
       "no_std",
       "swash"
     ],
-    "clipboard-win": []
+    "clipboard-win": [],
+    "seaworthy-fsguard": [],
+    "win-authorization-sys": [],
+    "windows-namespace-request-sys": [],
+    "winsafe": [
+      "kernel"
+    ]
   },
   "default_features_on_direct_dependencies": false,
   "measurement": {
@@ -37,9 +43,9 @@
     "review": "Read b312 win32/src/win32apimodule.cpp PyOpenProcess and win32/src/win32process.i PyGetGuiResources. Compared the wheel digest with PyPI and the three pinned binaries with RECORD. No installer, post-install script or additional package. Limit to local profiling. Recheck source, hashes and scope on change."
   },
   "checks": [
-    "The Windows Unicode clipboard adds clipboard-win 5.5.0 and error-code 3.4.0 with no features. The 62 active registry packages still use six dependency scripts and three derive macros.",
-    "Verified all 62 registry archives against Cargo.lock and compared their unpacked source files with the archives.",
-    "cargo audit --no-fetch at c5d0516f4 found one unmaintained package and no known vulnerability in this lockfile."
+    "The Windows storage check adds 12 active packages, one build script and one derive macro. The 74 active registry packages use seven dependency scripts and four procedural macros.",
+    "Compared all active registry archives to Cargo.lock and unpacked sources to archive contents.",
+    "Cached cargo audit reported the ttf-parser maintenance warning. Frozen vet lacks deployment evidence for 71 active packages."
   ],
   "build_scripts_read": {
     "rustide-desktop": "build.rs checks the target and emits MSVC linker flags for ../gpui/windows.manifest.",
@@ -48,14 +54,16 @@
     "libm 0.2.16": "build.rs and configure.rs inspect Cargo feature, target and optimization settings and emit compiler settings.",
     "proc-macro2 1.0.107": "build.rs checks rustc version and compiles three bundled Span probes with rustc for metadata only. Creates and removes OUT_DIR/probe. No compiler wrapper or bootstrap override configured.",
     "quote 1.0.47": "build.rs invokes Cargo rustc --version for diagnostic configuration.",
-    "slotmap 1.1.1": "build.rs uses version_check 0.9.5 to query rustc --verbose --version and emit compiler configuration."
+    "slotmap 1.1.1": "build.rs uses version_check 0.9.5 to query rustc --verbose --version and emit compiler configuration.",
+    "thiserror 2.0.21": "Writes private.rs under OUT_DIR and emits compiler configuration. Invokes the compiler for a version check and a metadata-only probe of build/probe.rs inside OUT_DIR/probe. No compiler wrappers or bootstrap."
   },
   "release_blockers": [
     "winit Windows taskbar code ignores CoInitializeEx failure and later calls CoUninitialize. Initializing first is a precondition, not proof of success. Taskbar object ownership needs review.",
     "softbuffer Win32 bitmap selection, deletion on resize and unchecked presentation failures need native resource tests and resolution.",
     "RUSTSEC-2026-0192: ttf-parser 0.25.1 via fontdb 0.23.0 is unmaintained. Only the fixed installed font set is in scope. Recheck cosmic-text for migration to a maintained parser before release.",
-    "Deployment review remains incomplete for 59 of 62 active packages according to frozen cargo vet. Only winapi-util 0.1.11, windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted. Review transitive unsafe code, generated trait invariants, provenance, resource bounds and licenses before release.",
-    "Clipboard close does not expose token impersonation or restoration failures. Global unlock and free failures are hidden. Reassess cleanup, delayed rendering, clipboard retention and trust before release."
+    "Deployment review remains incomplete for 71 of 74 active packages according to frozen cargo vet. Only winapi-util 0.1.11, windows-link 0.2.1 and windows-sys 0.61.2 met that check. No exemptions granted. Review transitive unsafe code, generated trait invariants, provenance, resource bounds and licenses before release.",
+    "Clipboard close does not expose token impersonation or restoration failures. Global unlock and free failures are hidden. Reassess cleanup, delayed rendering, clipboard retention and trust before release.",
+    "File verification requires a trusted, stable, unsynced local tree. No support for opaque metadata, custom audit policy, impersonation or concurrent permission changes. Reassess ownership, ACLs and native dependencies before any wider use."
   ],
   "registry_packages": [
     {
@@ -161,6 +169,11 @@
       "license": "MIT OR Apache-2.0"
     },
     {
+      "name": "io-buffers",
+      "version": "0.1.0",
+      "license": "MIT"
+    },
+    {
       "name": "libm",
       "version": "0.2.16",
       "license": "MIT",
@@ -245,6 +258,11 @@
       "name": "rustc-hash",
       "version": "2.1.5",
       "license": "Apache-2.0 OR MIT"
+    },
+    {
+      "name": "seaworthy-fsguard",
+      "version": "1.0.0",
+      "license": "MIT OR Apache-2.0"
     },
     {
       "name": "self_cell",
@@ -344,6 +362,20 @@
       ]
     },
     {
+      "name": "thiserror",
+      "version": "2.0.21",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "std"
+      ]
+    },
+    {
+      "name": "thiserror-impl",
+      "version": "2.0.21",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
       "name": "tinyvec",
       "version": "1.13.3",
       "license": "Zlib OR Apache-2.0 OR MIT",
@@ -409,14 +441,58 @@
       "license": "MIT/Apache-2.0"
     },
     {
+      "name": "win-authorization-sys",
+      "version": "0.1.0",
+      "license": "MIT"
+    },
+    {
+      "name": "win-error-codes",
+      "version": "0.0.2",
+      "license": "MIT"
+    },
+    {
+      "name": "win-shared-os-owned-handle",
+      "version": "0.1.0",
+      "license": "MIT"
+    },
+    {
       "name": "winapi-util",
       "version": "0.1.11",
       "license": "Unlicense OR MIT"
     },
     {
       "name": "windows-link",
+      "version": "0.101.0",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "windows-link",
       "version": "0.2.1",
       "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "windows-namespace-request-sys",
+      "version": "0.5.4",
+      "license": "MIT"
+    },
+    {
+      "name": "windows-sys",
+      "version": "0.101.0",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "Win32",
+        "Win32_Foundation",
+        "Win32_Security",
+        "Win32_Security_Authorization",
+        "Win32_Storage",
+        "Win32_Storage_FileSystem",
+        "Win32_System",
+        "Win32_System_Com",
+        "Win32_System_Threading",
+        "Win32_UI",
+        "Win32_UI_Shell",
+        "default"
+      ]
     },
     {
       "name": "windows-sys",
@@ -466,11 +542,15 @@
         "Win32_Foundation",
         "Win32_Graphics",
         "Win32_Graphics_Gdi",
+        "Win32_Security",
+        "Win32_Security_Authorization",
         "Win32_Storage",
         "Win32_Storage_FileSystem",
         "Win32_System",
         "Win32_System_Console",
+        "Win32_System_Environment",
         "Win32_System_SystemInformation",
+        "Win32_System_Threading",
         "Win32_UI",
         "Win32_UI_Shell",
         "Win32_UI_WindowsAndMessaging",
@@ -493,6 +573,23 @@
       "license": "Apache-2.0",
       "features": [
         "rwh_06"
+      ]
+    },
+    {
+      "name": "winsafe",
+      "version": "0.0.29",
+      "license": "MIT",
+      "features": [
+        "kernel"
+      ]
+    },
+    {
+      "name": "wtf-string",
+      "version": "0.1.0",
+      "license": "MIT",
+      "features": [
+        "default",
+        "std"
       ]
     },
     {
@@ -543,7 +640,8 @@
   "macros_reviewed": {
     "bytemuck_derive 1.12.1": "Token expansion for third-party layout traits, including unsafe implementations and bit-pattern checks.",
     "yoke-derive 0.8.4": "Yokeable can generate unsafe lifetime conversions for third-party borrowed data.",
-    "zerofrom-derive 0.1.8": "Generates value conversions from borrowed input. No filesystem, process or network use identified in these derive entry points."
+    "zerofrom-derive 0.1.8": "Generates value conversions from borrowed input. No filesystem, process or network use identified in these derive entry points.",
+    "thiserror-impl 2.0.21": "Error derive on the file guard error type formats an internal message. No external commands or file inputs. Do not surface private diagnostics."
   },
   "font_boundary": [
     "Read consola.ttf and segoeui.ttf from C:\\Windows\\Fonts. Optional files there are segoeuib.ttf, YuGothR.ttc and seguiemj.ttf. Do not redistribute fonts.",
@@ -555,5 +653,10 @@
   "clipboard_boundary": {
     "clipboard-win 5.5.0": "Reviewed src/lib.rs, raw.rs, sys.rs and utils.rs for CF_UNICODETEXT. Limit to open_for, get into a fixed byte slice, empty, set_without_clear and close. No monitoring, conversion helpers or arbitrary formats.",
     "error-code 3.4.0": "System error capture only. No formatting or logging of platform errors."
-  }
+  },
+  "storage_boundary": [
+    "seaworthy-fsguard 1.0.0 for the process user SID and directory creation with an owner-only protected security descriptor. No privilege adjustment, ACL repair, recursive audit or ownership changes.",
+    "winsafe 0.0.29 kernel only for drive and volume queries. win-authorization-sys 0.1.0 for owner, group and DACL reads on open handles. Check self-relative descriptor bytes using bounded safe indexing.",
+    "windows-namespace-request-sys 0.5.4 for handle metadata and a fixed-capacity FileStreamInfo query. Require one unnamed data stream. Reject all uncertain results."
+  ]
 }

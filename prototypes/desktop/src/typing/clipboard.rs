@@ -129,21 +129,19 @@ fn encode(text: &str) -> Result<Vec<u8>> {
 fn decode(bytes: &[u8]) -> Result<String> {
     // GlobalSize includes allocator padding. Stop at the first aligned NUL
     // and never substitute a replacement character for an invalid surrogate.
-    let end =
-        bytes
-            .chunks_exact(2)
-            .position(|b| b == [0, 0])
-            .ok_or(if bytes.len() >= CAPACITY {
-                LARGE
-            } else {
-                FAILED
-            })?;
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let end = pairs
+        .iter()
+        .position(|b| *b == [0, 0])
+        .ok_or(if bytes.len() >= CAPACITY {
+            LARGE
+        } else {
+            FAILED
+        })?;
     if end == 0 {
         return Err(FAILED);
     }
-    let units = bytes[..2 * end]
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let units = pairs[..end].iter().copied().map(u16::from_le_bytes);
     let mut text = String::with_capacity(LIMIT);
     for ch in char::decode_utf16(units) {
         let ch = ch.map_err(|_| FAILED)?;

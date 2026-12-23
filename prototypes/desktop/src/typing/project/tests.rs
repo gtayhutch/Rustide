@@ -1,4 +1,5 @@
 use super::*;
+mod verification;
 mod workspace;
 
 #[test]
@@ -466,9 +467,9 @@ fn keep_recovery_dismiss_and_explicit_restore() {
 
 const BEFORE: &str = "first\r\nsecond\r\n";
 const EDIT: &str = "café 日本 👨‍👩‍👧‍👦 ";
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let n = worker::nonce().unwrap();
         let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
             .join(format!("rustide-b6-{n:032x}"));

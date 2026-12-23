@@ -21,3 +21,8 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] 
 softbuffer = { version = "=0.4.8", default-features = false }
 cosmic-text = { version = "=0.19.0", default-features = false, features = ["no_std", "swash"] }
 clipboard-win = { version = "=5.5.0", default-features = false }
+
+win-authorization-sys = { version = "=0.1.0", default-features = false }
+windows-namespace-request-sys = { version = "=0.5.4", default-features = false }
+winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
+seaworthy-fsguard = { version = "=1.0.0", default-features = false }
