@@ -2,7 +2,8 @@
 # Explicit host check before a replacement in a stable, trusted directory.
 # The editor never invokes this on open. Keep Rust's identity and byte checks.
 [CmdletBinding()]
-param([string] $Path)
+param([string] $Path, [switch] $Isolated)
+if ($Isolated) { $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules') }
 $ErrorActionPreference = 'Stop'
 
 function Test-PlainReplacement {

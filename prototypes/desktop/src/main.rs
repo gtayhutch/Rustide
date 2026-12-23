@@ -48,7 +48,17 @@ fn main() -> Result<(), &'static str> {
     }
     let mut job = None;
     if let Some(profile) = typing::profile(option) {
-        let (host, thread) = typing::Host::start(profile, event_loop.create_proxy())?;
+        let folder = if profile == typing::Profile::Project {
+            let mut args = std::env::args_os().skip(2);
+            let path = args
+                .next()
+                .filter(|_| args.next().is_none())
+                .ok_or("expected one disposable project folder")?;
+            Some(std::path::PathBuf::from(path))
+        } else {
+            None
+        };
+        let (host, thread) = typing::Host::start(profile, folder, event_loop.create_proxy())?;
         app.typing = Some(host);
         job = Some(thread);
     }
@@ -130,7 +140,14 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
         }
         let measuring = self.typing.as_ref().is_some_and(typing::Host::measuring);
         match Client::open(event_loop, &mut self.workbench, &mut self.text, !measuring) {
-            Ok(client) => self.client = Some(client),
+            Ok(client) => {
+                if self.typing.as_ref().is_some_and(typing::Host::project) {
+                    client.window.set_title(
+                        "Rustide · Synthetic project · Only completed checkpoints survive shutdown",
+                    );
+                }
+                self.client = Some(client);
+            }
             Err(error) => {
                 self.failure = Some(error);
                 self.shutdown(event_loop);
@@ -150,6 +167,7 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
                 && !host.measuring()
                 && host.begin_close(&mut self.workbench)
             {
+                client.window.request_redraw();
                 return;
             }
             if matches!(
@@ -167,7 +185,14 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
                 &mut self.workbench,
                 &mut self.text,
             ) {
-                if (!host.waiting() || matches!(event, WindowEvent::Ime(_))) && !host.measuring() {
+                if host.project() && !host.waiting() {
+                    if let Err(e) = client.paint(&mut self.workbench, &mut self.text) {
+                        self.failure = Some(e);
+                        self.shutdown(event_loop);
+                    }
+                } else if (!host.waiting() || matches!(event, WindowEvent::Ime(_)))
+                    && !host.measuring()
+                {
                     client.window.request_redraw();
                 }
                 return;
@@ -176,7 +201,9 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
                 return;
             }
         }
-        if self.workbench.source_caret().is_some() {
+        if self.workbench.source_caret().is_some()
+            || self.typing.as_ref().is_some_and(typing::Host::project)
+        {
             let changed = self
                 .controls
                 .input(&event, &mut self.workbench, &mut self.text);

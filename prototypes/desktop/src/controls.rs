@@ -44,6 +44,11 @@ fn close(a: Point, b: Point, scale: f64) -> bool {
 }
 
 impl Controls {
+    pub(super) fn point(&self, ui: &Workbench<'_>) -> Option<(u32, u32)> {
+        let p = self.pointer?;
+        ui.frame().viewport().logical_point(p.x, p.y)
+    }
+
     fn switch(&mut self, ui: &mut Workbench<'_>, tab: usize) -> bool {
         if ui.is_typing_view() {
             return false;

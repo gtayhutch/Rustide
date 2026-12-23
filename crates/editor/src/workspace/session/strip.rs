@@ -70,6 +70,10 @@ impl Session {
     /// Consume a single action. Even an inactive tab can be replaced without
     /// rotating the active command epoch. Recheck order and revisions too.
     pub fn apply_tab_request(&mut self, request: TabRequest) -> Result<(), FileError> {
+        self.apply_checked(request, false)
+    }
+
+    fn apply_checked(&mut self, request: TabRequest, protect_save: bool) -> Result<(), FileError> {
         self.check_strip(&request)?;
         let binding = request.binding.ok_or(FileError::StaleView)?;
         match request.action {
@@ -120,6 +124,9 @@ impl Session {
                 }
                 let pos = request.position.ok_or(FileError::StaleView)?;
                 if matches!(request.action, TabAction::Save(_)) {
+                    if protect_save {
+                        self.protect_dirty(i)?;
+                    }
                     return self.save(id);
                 }
                 self.open[i].file.check_disk()?;
@@ -141,6 +148,9 @@ impl Session {
                     .ok_or(FileError::StaleView)?;
                 if row.has_recovery() != self.journal.owned_slot(row.id()).is_some() {
                     return Err(FileError::StaleClose);
+                }
+                if protect_save && decision == TabDecision::Save {
+                    self.protect_dirty(i)?;
                 }
                 let choice = match decision {
                     TabDecision::Cancel => CloseChoice::Cancel,
@@ -201,6 +211,23 @@ impl Session {
         &mut self,
         request: TabRequest,
     ) -> (Result<(), FileError>, SourceInput) {
+        self.source_action(request, false)
+    }
+
+    /// Write and read back the current draft before either route to a
+    /// replacement, even when the idle checkpoint hasn't fallen due.
+    pub fn apply_editor_request(
+        &mut self,
+        request: TabRequest,
+    ) -> (Result<(), FileError>, SourceInput) {
+        self.source_action(request, true)
+    }
+
+    fn source_action(
+        &mut self,
+        request: TabRequest,
+        protect_save: bool,
+    ) -> (Result<(), FileError>, SourceInput) {
         use SourceNotice::*;
         let action = request.action();
         if matches!(
@@ -219,7 +246,7 @@ impl Session {
             TabAction::Compare(_) | TabAction::PrepareCopy(_) => {
                 self.file_view(request, None).map(|v| extra = Some(v))
             }
-            _ => self.apply_tab_request(request),
+            _ => self.apply_checked(request, protect_save),
         };
         let mut update = self.source_input();
         update.extra = extra;

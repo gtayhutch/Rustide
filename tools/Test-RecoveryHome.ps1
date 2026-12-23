@@ -8,6 +8,25 @@ $preflight = Join-Path $PSScriptRoot 'Initialize-RecoveryHome.ps1'
 # directory the host uses, never in the account's actual recovery directory.
 $base = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
 if (!$base) { throw 'Local application data is unavailable.' }
+$sample = & (Join-Path $PSScriptRoot 'New-SyntheticProject.ps1')
+if ($sample -isnot [string] -or [IO.Path]::GetFileName($sample) -cne 'project') {
+    throw 'Expected one synthetic project.'
+}
+$ownerFolder = [IO.Directory]::GetParent($sample)
+if ($ownerFolder.Parent.FullName -cne $base -or $ownerFolder.Name -cnotmatch '^rustide-b6-[0-9a-f]{32}\z') {
+    throw 'Unexpected synthetic project location.'
+}
+$marker = [IO.Path]::Combine($ownerFolder.FullName, 'fixture')
+$document = [IO.Path]::Combine($sample, 'practice.txt')
+if ([IO.File]::ReadAllText($marker) -cne 'Rustide synthetic project v1' -or
+    [IO.File]::ReadAllText($document) -cne "Synthetic document`r`nSecond line`r`n") {
+    throw 'The practice document or its marker is incorrect.'
+}
+[IO.File]::Delete($document)
+[IO.File]::Delete($marker)
+[IO.Directory]::Delete($sample)
+$ownerFolder.Delete()
+
 $fixture = [IO.DirectoryInfo]::new([IO.Path]::Combine($base, 'rustide-test-' + [guid]::NewGuid().ToString('N')))
 $parent = [IO.DirectoryInfo]::new([IO.Path]::Combine($fixture.FullName, 'parent'))
 $homePath = Join-Path $parent.FullName 'Rustide-Recovery-v1'

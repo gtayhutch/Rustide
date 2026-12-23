@@ -177,7 +177,9 @@ fn failed_or_cancelled_cut_never_deletes_and_only_successful_paste_reaches_worke
         let result = transfer(&fake, data.as_deref());
         host.receive(Reply::Clipboard(result), &mut ui, &mut text)
             .unwrap();
-        let req = rx.try_recv().unwrap();
+        let crate::typing::Request::Type(req) = rx.try_recv().unwrap() else {
+            panic!("expected typing")
+        };
         assert!(rx.try_recv().is_err());
         let page = worker::resolve(&worker, &req, false).ok().unwrap();
         host.receive(Reply::Page(Box::new(page)), &mut ui, &mut text)

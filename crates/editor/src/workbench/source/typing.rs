@@ -26,8 +26,13 @@ pub struct ClipboardTarget {
 #[derive(Debug, PartialEq)]
 pub enum Typing {
     Insert(String),
+    /// A host command ordered with edits. Never turn it into a text edit.
+    Save,
     Clipboard(ClipboardCommand),
-    Delete { forward: bool, word: bool },
+    Delete {
+        forward: bool,
+        word: bool,
+    },
     Newline,
     Tab,
     Outdent,
@@ -109,6 +114,7 @@ pub struct TypingInput {
 pub enum TypingStatus {
     Ready,
     Pending,
+    Saving,
     Limit,
     Refused,
     Full,
@@ -131,6 +137,10 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    pub(super) fn saving(&self) -> bool {
+        matches!(self.status, TypingStatus::Saving)
+    }
+
     pub(super) fn blocked(&self) -> bool {
         matches!(
             self.status,
@@ -142,6 +152,7 @@ impl Binding {
             TypingStatus::Ready if dirty => "Unsaved",
             TypingStatus::Ready => "Ready",
             TypingStatus::Pending => "Applying…",
+            TypingStatus::Saving => "Saving…",
             TypingStatus::Limit => "Edit too large",
             TypingStatus::Refused => "Edit refused",
             TypingStatus::Full => "Input full",
@@ -155,7 +166,36 @@ impl Binding {
     }
 }
 
+impl SourceInput {
+    /// Bind the caret to the same immutable session snapshot as the file
+    /// controls. An empty recovery center has no typing target.
+    pub fn prepare_editor(self) -> Result<SourcePage, Error> {
+        let Some((snapshot, _)) = &self.file else {
+            return self.prepare();
+        };
+        let binding = self.strip.binding.as_ref().ok_or(Error::InvalidTabs)?;
+        let row = binding
+            .rows
+            .get(self.strip.active().ok_or(Error::InvalidTabs)?)
+            .filter(|row| row.id() == snapshot.id())
+            .ok_or(Error::InvalidTabs)?;
+        TypingInput {
+            generation: row.generation.clone(),
+            command: binding.command.clone(),
+            page: self,
+            update: None,
+        }
+        .prepare_editor()
+    }
+}
+
 impl TypingInput {
+    pub fn prepare_editor(self) -> Result<SourcePage, Error> {
+        let mut page = self.prepare()?;
+        page.pane.as_mut().ok_or(Error::InvalidTabs)?.file_controls = true;
+        Ok(page)
+    }
+
     /// Prepare on the host's background thread. No workbench or renderer
     /// objects need to cross the window thread boundary.
     pub fn prepare(self) -> Result<SourcePage, Error> {
@@ -175,6 +215,7 @@ impl TypingInput {
         })?;
         let pane = page.pane.as_mut().ok_or(Error::InvalidTabs)?;
         pane.caret = Some(State::default());
+        pane.file_controls = false;
         pane.typing = Some(binding);
         Ok(page)
     }
@@ -513,7 +554,11 @@ impl SourcePane {
                     r.keys.run = Some(Run::Insert);
                 }
             }
-            Typing::Move(..) | Typing::Undo | Typing::Redo | Typing::Clipboard(_) => {
+            Typing::Move(..)
+            | Typing::Undo
+            | Typing::Redo
+            | Typing::Save
+            | Typing::Clipboard(_) => {
                 return Err(Error::InvalidSelection);
             }
             Typing::Newline => {

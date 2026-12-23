@@ -312,6 +312,43 @@ fn unverified_approval_preserves_history_and_expires_preexisting_close_decisions
 }
 
 #[test]
+fn both_editor_save_routes_refuse_an_unverified_checkpoint() {
+    use crate::workbench::{Input, Key, TabDecision, Target, Workbench};
+    use crate::workspace::recovery::probe::{SyncFault, fail_next_sync};
+    use std::fs;
+    for (label, closing, fault) in [
+        ("save-sync", false, SyncFault::LostReply),
+        ("close-sync", true, SyncFault::Truncated),
+    ] {
+        let (root, project, home) = workspace_fixture(label);
+        fs::write(project.join("file"), "base").unwrap();
+        let mut s = Session::new(&project, &home).unwrap();
+        let id = s.open_tab("file").unwrap();
+        s.replace(id, 0..0, "older ").unwrap();
+        s.service(s.due().unwrap());
+        s.replace(id, 0..0, "latest ").unwrap();
+        let mut ui =
+            Workbench::from_source(s.source_input().prepare_editor().unwrap(), 680, 360).unwrap();
+        let input = if closing {
+            ui.request_editor_close().unwrap();
+            Input::Activate(Target::Decision(TabDecision::Save))
+        } else {
+            Input::Key(Key::Save)
+        };
+        ui.dispatch(ui.capture(input).unwrap()).unwrap();
+        fail_next_sync(fault);
+        let (result, page) = s.apply_editor_request(ui.take_tab_request().unwrap());
+        assert!(result.is_err());
+        assert_eq!(fs::read(project.join("file")).unwrap(), b"base");
+        assert_eq!(s.active_tab(), Some(id));
+        ui.set_source(page.prepare_editor().unwrap());
+        assert_eq!(ui.source_row(0).unwrap().text, Some("latest older base"));
+        drop(s);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn checkpoint_arriving_during_a_graphical_close_requires_a_new_decision() {
     use crate::workbench::{Input, Key, TabDecision, Target, Workbench};
     use std::fs;

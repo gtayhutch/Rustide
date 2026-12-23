@@ -214,6 +214,15 @@ fn card(f: &mut Frame, item: Item, title: &str, caption: &str, accent: u32) {
 pub(super) fn draw(ui: &mut Workbench<'_>) {
     let dragging = ui.is_dragging();
     let f = &mut ui.frame;
+    // A slow save must not replace the document with a blank waiting page.
+    // No old approval targets remain actionable during the transaction.
+    if let Some(source) = &ui.source
+        && source.saving()
+    {
+        source.draw(f, &ui.tabs);
+        f.items.clear();
+        return;
+    }
     if ui.tabs.foreground(f) {
         return;
     }

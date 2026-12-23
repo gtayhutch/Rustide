@@ -1,6 +1,6 @@
 //! One coordinator waits for workspace replies and prepares the view.
 //! The window thread only enqueues input and receives completed pages.
-use super::{Profile, Reply};
+use super::{Profile, Reply, Request, project};
 use rustide_editor::{
     workbench::{SourcePage, TypingRequest},
     workspace::{CloseChoice, FileError, MAX_FILE_BYTES, RecoveryWorker},
@@ -9,26 +9,39 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::PathBuf,
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
+    },
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
 use winit::event_loop::EventLoopProxy;
 
 pub(super) type Job = JoinHandle<Result<(), &'static str>>;
-const NAME: &str = "practice.txt";
+pub(super) const NAME: &str = "practice.txt";
+
+// Concurrent fixtures can observe the same Windows clock tick. Still
+// require exclusive creation, including across process restarts.
+pub(super) fn nonce() -> io::Result<u128> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let clock = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let serial = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    Ok((clock << 64) | (u128::from(std::process::id()) << 32) | u128::from(serial))
+}
 
 // No command-line paths. Refuse collisions, never reuse another session's
 // files, and discard only this synthetic exercise after orderly shutdown.
 pub(super) struct PracticeFiles(pub(super) PathBuf);
 impl PracticeFiles {
     pub(super) fn create(profile: Profile) -> io::Result<Self> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("rustide-practice-{}-{nonce}", std::process::id()));
+        if profile == Profile::Project {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let dir = std::env::temp_dir().join(format!("rustide-practice-{:032x}", nonce()?));
         fs::create_dir(&dir)?;
         let files = Self(dir);
         let project = files.0.join("project");
@@ -43,7 +56,7 @@ impl PracticeFiles {
             )
             .to_owned(),
             Profile::Small => "\nShort sample.\n".to_owned(),
-            Profile::Burst => String::new(),
+            Profile::Burst | Profile::Project => String::new(),
             Profile::Lines => "\n".to_owned() + &"fn sample() {}\n".repeat(99_998),
             Profile::Large => {
                 "\n".to_owned() + &format!("{}\n", "x".repeat(255)).repeat(MAX_FILE_BYTES / 256 - 8)
@@ -70,6 +83,15 @@ pub(super) fn resolve(
     request: &TypingRequest,
     measure: bool,
 ) -> Result<SourcePage, Reply> {
+    prepare(worker, request, measure, false)
+}
+
+pub(super) fn prepare(
+    worker: &RecoveryWorker,
+    request: &TypingRequest,
+    measure: bool,
+    project: bool,
+) -> Result<SourcePage, Reply> {
     let sent = std::time::Instant::now();
     loop {
         let current = request.clone();
@@ -80,7 +102,12 @@ pub(super) fn resolve(
                     .map_err(|_| Reply::Stopped)?
                     .map_err(|_| Reply::Refused)?;
                 let received = std::time::Instant::now();
-                let page = input.prepare().map_err(|_| Reply::Stopped)?;
+                let page = if project {
+                    input.prepare_editor()
+                } else {
+                    input.prepare()
+                }
+                .map_err(|_| Reply::Stopped)?;
                 if measure {
                     println!(
                         "stages {} {}",
@@ -100,13 +127,18 @@ pub(super) fn resolve(
 
 pub(super) fn start(
     profile: Profile,
+    folder: Option<PathBuf>,
     proxy: EventLoopProxy<Reply>,
-) -> Result<(SyncSender<TypingRequest>, Job), &'static str> {
+) -> Result<(SyncSender<Request>, Job), &'static str> {
     let (send, requests) = mpsc::sync_channel(1);
     let job = thread::Builder::new()
         .name("rustide-prepare".into())
         .spawn(move || {
-            let result = serve(profile, &proxy, requests);
+            let result = match (profile, folder) {
+                (Profile::Project, Some(folder)) => project::serve(&folder, &proxy, requests),
+                (Profile::Project, None) | (_, Some(_)) => Err("invalid project selection"),
+                (_, None) => serve(profile, &proxy, requests),
+            };
             if result.is_err() {
                 let _ = proxy.send_event(Reply::Stopped);
             }
@@ -119,7 +151,7 @@ pub(super) fn start(
 fn serve(
     profile: Profile,
     proxy: &EventLoopProxy<Reply>,
-    requests: mpsc::Receiver<TypingRequest>,
+    requests: mpsc::Receiver<Request>,
 ) -> Result<(), &'static str> {
     let files = PracticeFiles::create(profile).map_err(|_| "practice setup failed")?;
     let mut worker = RecoveryWorker::start(files.0.join("project"), files.0.join("home"))
@@ -136,6 +168,9 @@ fn serve(
     let initial = input.prepare().map_err(|_| "practice layout failed")?;
     if proxy.send_event(Reply::Page(Box::new(initial))).is_ok() {
         for request in requests {
+            let Request::Type(request) = request else {
+                return Err("files disabled for practice");
+            };
             let event = match resolve(
                 &worker,
                 &request,

@@ -1,0 +1,477 @@
+use super::*;
+
+#[test]
+fn file_shortcuts_do_not_consume_altgr_or_repeats() {
+    let ctrl = ModifiersState::CONTROL;
+    let s = Logical::Character("s".into());
+    assert_eq!(shortcut(&s, ctrl, false), Some(Key::Save));
+    assert_eq!(
+        shortcut(&s, ctrl | ModifiersState::SHIFT, false),
+        Some(Key::SaveCopy)
+    );
+    assert_eq!(shortcut(&s, ctrl, true), None);
+    assert_eq!(shortcut(&s, ctrl | ModifiersState::ALT, false), None);
+    assert_eq!(modal(&Logical::Named(NamedKey::Enter), false, true), None);
+}
+
+use crate::{
+    Text, preview,
+    typing::{Profile, worker::PracticeFiles},
+};
+use rustide_editor::{
+    workbench::{FileControl, RecoveryDecision, TabDecision, Typing},
+    workspace::FileHost,
+};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+struct View {
+    ui: Workbench<'static>,
+    text: Text,
+    worker: RecoveryWorker,
+    commands: Commands,
+}
+
+impl View {
+    fn new(worker: RecoveryWorker) -> Self {
+        let Reply::Page(page) = open(&worker, true).unwrap() else {
+            panic!()
+        };
+        let mut view = Self {
+            ui: Workbench::from_source(*page, 1040, 610).unwrap(),
+            text: Text::load().unwrap(),
+            worker,
+            commands: Commands::default(),
+        };
+        view.paint();
+        view
+    }
+    fn paint(&mut self) {
+        let pixels = vec![0; 1040 * 610];
+        assert!(
+            preview::paint(&mut self.ui, &mut self.text, pixels, |_| Ok((
+                crate::INITIAL,
+                1.
+            )))
+            .unwrap()
+        );
+    }
+    fn shows(&self, message: &str) -> bool {
+        self.ui
+            .frame()
+            .labels()
+            .iter()
+            .any(|label| label.text.contains(message))
+    }
+    fn send(&mut self, request: Request) -> bool {
+        match resolve(&self.worker, request).unwrap() {
+            Reply::Page(page) => self.ui.set_source(*page),
+            Reply::Closed => {
+                self.worker.shutdown().unwrap();
+                return true;
+            }
+            _ => panic!("worker refused request"),
+        }
+        self.commands.received();
+        self.paint();
+        false
+    }
+    fn insert(&mut self, text: &str) {
+        let request = self
+            .ui
+            .typing_request(&Typing::Insert(text.into()), Duration::ZERO, &mut self.text)
+            .unwrap();
+        assert!(!self.send(Request::Type(Box::new(request))));
+    }
+    fn dispatch(&mut self, input: Input) -> bool {
+        self.commands.dispatch(&mut self.ui, input).unwrap();
+        self.complete()
+    }
+    fn complete(&mut self) -> bool {
+        if let Some(request) = self.commands.request.take() {
+            return self.send(request);
+        }
+        self.paint();
+        false
+    }
+    fn key(&mut self, key: Key) {
+        assert!(!self.dispatch(Input::Key(key)))
+    }
+    fn choose(&mut self, decision: RecoveryDecision) {
+        let id = Target::Recovery(RecoveryControl::Choose(decision));
+        assert!(!self.dispatch(Input::Activate(id)));
+    }
+    fn restore(&mut self) {
+        self.choose(RecoveryDecision::Restore);
+        for c in NAME.chars() {
+            assert!(!self.dispatch(Input::Text(c)));
+        }
+        self.key(Key::BackTab);
+        assert_eq!(
+            self.ui.frame().focus(),
+            Some(Target::Recovery(RecoveryControl::Confirm))
+        );
+        self.key(Key::Enter);
+        assert!(self.ui.is_typing_view());
+    }
+    fn close(&mut self) {
+        self.ui.request_editor_close().unwrap();
+        self.commands.collect(&mut self.ui);
+        assert!(!self.complete());
+        assert_eq!(
+            self.ui.frame().focus(),
+            Some(Target::Decision(TabDecision::Cancel))
+        );
+    }
+    fn discard(&mut self) {
+        self.close();
+        self.key(Key::Up);
+        assert_eq!(
+            self.ui.frame().focus(),
+            Some(Target::Decision(TabDecision::Discard))
+        );
+        assert!(self.dispatch(Input::Key(Key::Enter)));
+    }
+}
+
+#[test]
+fn changed_file_is_compared_and_copied_without_overwrite() {
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let project = files.0.join("project");
+    let disk = project.join(NAME);
+    let mut view = View::new(RecoveryWorker::start(&project, files.0.join("home")).unwrap());
+    view.insert("local café");
+    fs::write(&disk, "external").unwrap();
+    view.key(Key::Save);
+    assert!(view.shows("Save conflict"));
+    view.key(Key::Compare);
+    assert!(view.shows("external") && view.shows("local café"));
+    view.key(Key::SaveCopy);
+    assert_eq!(
+        view.ui.frame().focus(),
+        Some(Target::File(FileControl::Cancel))
+    );
+    let copy = project.join("practice.txt.copy");
+    assert!(!copy.exists());
+    fs::write(&copy, "taken").unwrap();
+    view.key(Key::Tab);
+    view.key(Key::Enter);
+    assert_eq!(fs::read(&copy).unwrap(), b"taken");
+    assert!(view.shows("Name already in use"));
+    view.key(Key::SaveCopy);
+    view.key(Key::Tab);
+    view.key(Key::Enter);
+    assert!(view.shows("Copy created"));
+    assert_eq!(
+        fs::read(project.join("practice.txt.copy-2")).unwrap(),
+        "local café".as_bytes()
+    );
+    view.close();
+    view.key(Key::Down);
+    // A repeated window close cannot approve a selected save.
+    view.close();
+    view.key(Key::Escape);
+    assert!(view.ui.is_typing_view());
+    view.close();
+    view.key(Key::Down);
+    view.key(Key::Enter);
+    assert!(view.shows("Save conflict"));
+    assert_eq!(view.ui.source_row(0).unwrap().text, Some("local café"));
+    view.discard();
+    assert_eq!(fs::read(&disk).unwrap(), b"external");
+}
+
+#[test]
+fn keep_recovery_dismiss_and_explicit_restore() {
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let project = files.0.join("project");
+    let open = || View::new(RecoveryWorker::start(&project, files.0.join("home")).unwrap());
+    let mut view = open();
+    view.insert("keep me");
+    view.close();
+    view.key(Key::Down);
+    view.key(Key::Down);
+    assert!(view.dispatch(Input::Key(Key::Enter)));
+    drop(view);
+    let mut view = open();
+    assert!(view.ui.source_position().is_none());
+    view.key(Key::Escape);
+    assert_eq!(view.ui.source_row(0).unwrap().text, Some(""));
+    assert!(view.dispatch(Input::Key(Key::CloseTab)));
+    drop(view);
+    let mut view = open();
+    view.choose(RecoveryDecision::Restore);
+    view.key(Key::Tab);
+    view.key(Key::Enter); // Cancel before entering a path.
+    assert!(view.ui.source_position().is_none());
+    view.restore();
+    assert_eq!(view.ui.source_row(0).unwrap().text, Some("keep me"));
+    assert_eq!(fs::read(project.join(NAME)).unwrap(), b"");
+    view.discard();
+}
+
+const BEFORE: &str = "first\r\nsecond\r\n";
+const EDIT: &str = "café 日本 👨‍👩‍👧‍👦 ";
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let n = worker::nonce().unwrap();
+        let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join(format!("rustide-b6-{n:032x}"));
+        fs::create_dir(&root).unwrap();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join(NAME), BEFORE).unwrap();
+        fs::write(root.join("fixture"), "Rustide synthetic project v1").unwrap();
+        Self(project)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let root = self.0.parent().unwrap();
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .canonicalize()
+            .unwrap();
+        let target = root.canonicalize().unwrap();
+        assert_eq!(target.parent(), Some(local.as_path()));
+        assert_eq!(target.file_name(), root.file_name());
+        fs::remove_dir_all(target).unwrap();
+    }
+}
+
+#[test]
+fn ordinary_folders_aliases_and_duplicate_instances_are_rejected() {
+    let Fixture(ref folder) = Fixture::new();
+    assert!(storage::Storage::open(Path::new(".")).is_err());
+    assert!(storage::Storage::open(&folder.join(".")).is_err());
+    assert!(storage::Storage::open(&folder.join("..").join("project")).is_err());
+    let one = storage::Storage::open(folder).unwrap();
+    assert!(storage::Storage::open(folder).is_err());
+    assert!(one.check_replacement(&folder.join("another.txt")).is_err());
+    drop(one);
+    fs::write(folder.parent().unwrap().join("fixture"), "wrong").unwrap();
+    assert!(storage::Storage::open(folder).is_err());
+}
+
+struct Pause {
+    host: storage::Storage,
+    checks: std::sync::atomic::AtomicUsize,
+}
+impl FileHost for Pause {
+    fn private_home(&self) -> Result<PathBuf, FileError> {
+        self.host.private_home()
+    }
+    fn check_replacement(&self, path: &Path) -> Result<(), FileError> {
+        self.host.check_replacement(path)?;
+        if self
+            .checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
+            fs::File::create_new(path.with_file_name("staged")).unwrap();
+            std::thread::sleep(Duration::from_secs(45));
+            return Err(FileError::UnsupportedMetadata);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn native_interruption_and_verified_save() {
+    if std::env::var("RUSTIDE_TEST_PREFLIGHT").as_deref() != Ok("1") {
+        return;
+    }
+    if let Some(path) = std::env::var_os("RUSTIDE_SYNTHETIC_CHILD") {
+        let path = PathBuf::from(path);
+        let host = Pause {
+            host: storage::Storage::open(&path).unwrap(),
+            checks: Default::default(),
+        };
+        let mut view = View::new(RecoveryWorker::start_with_host(&path, host).unwrap());
+        view.insert(EDIT);
+        view.key(Key::Save);
+        panic!("did not interrupt a staged save");
+    }
+    let fixture = Fixture::new();
+    let folder = &fixture.0;
+    let disk = folder.join(NAME);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "typing::project::tests::native_interruption_and_verified_save",
+            "--nocapture",
+        ])
+        .env("RUSTIDE_SYNTHETIC_CHILD", folder)
+        .spawn()
+        .unwrap();
+    let start_time = Instant::now();
+    while !folder.join("staged").is_file() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child exited before staging"
+        );
+        if start_time.elapsed() > Duration::from_secs(50) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("staging deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(fs::read(&disk).unwrap(), BEFORE.as_bytes());
+    let mut view = View::new(start(folder).unwrap());
+    assert!(view.shows("completed checkpoints"));
+    assert!(view.ui.source_position().is_none());
+    view.restore();
+    let expected = format!("{EDIT}{BEFORE}");
+    let text = view
+        .worker
+        .submit(|s| {
+            s.file(s.active_tab().unwrap())
+                .unwrap()
+                .document()
+                .text()
+                .to_owned()
+        })
+        .unwrap()
+        .recv()
+        .unwrap();
+    assert_eq!(text, expected);
+    let before = Instant::now();
+    view.key(Key::Save);
+    println!("verified save {:?}", before.elapsed());
+    assert!(view.shows("File saved"));
+    assert_eq!(fs::read(&disk).unwrap(), expected.as_bytes());
+    view.insert("new ");
+    view.close();
+    view.key(Key::Down);
+    assert!(view.dispatch(Input::Key(Key::Enter)));
+    assert_eq!(
+        fs::read(&disk).unwrap(),
+        format!("new {expected}").as_bytes()
+    );
+    drop(view);
+    let mut view = View::new(start(folder).unwrap());
+    assert!(view.ui.is_typing_view());
+    assert!(view.dispatch(Input::Key(Key::CloseTab)));
+}
+
+fn rescue(folder: &Path, worker: RecoveryWorker, expected: &str) {
+    let mut view = View::new(worker);
+    assert!(view.shows("completed checkpoints"));
+    let destination = folder.join("rescue.txt");
+    let disk = fs::read(folder.join(NAME)).unwrap();
+    view.choose(RecoveryDecision::Rescue);
+    for c in "rescue.txt".chars() {
+        assert!(!view.dispatch(Input::Text(c)));
+    }
+    view.key(Key::BackTab);
+    assert_eq!(
+        view.ui.frame().focus(),
+        Some(Target::Recovery(RecoveryControl::ReviewPath))
+    );
+    view.key(Key::Enter);
+    assert!(!destination.exists());
+    assert_eq!(
+        view.ui.frame().focus(),
+        Some(Target::Recovery(RecoveryControl::Cancel))
+    );
+    view.key(Key::Tab);
+    view.key(Key::Enter);
+    assert_eq!(fs::read(destination).unwrap(), expected.as_bytes());
+    assert_eq!(fs::read(folder.join(NAME)).unwrap(), disk);
+    assert!(
+        view.worker
+            .submit(|s| s.inspect(0).unwrap().is_some())
+            .unwrap()
+            .recv()
+            .unwrap()
+    );
+    assert!(view.send(Request::Finish));
+}
+
+#[test]
+fn changed_original_allows_explicit_rescue_and_keeps_journal() {
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let folder = files.0.join("project");
+    let open = || RecoveryWorker::start(&folder, files.0.join("home")).unwrap();
+    let mut view = View::new(open());
+    view.insert(EDIT);
+    view.close();
+    view.key(Key::Down);
+    view.key(Key::Down);
+    assert!(view.dispatch(Input::Key(Key::Enter)));
+    drop(view);
+    fs::write(folder.join(NAME), "changed").unwrap();
+    rescue(&folder, open(), EDIT);
+}
+
+#[test]
+fn save_in_the_input_queue_only_commits_earlier_keys() {
+    let files = PracticeFiles::create(Profile::Burst).unwrap();
+    let folder = files.0.join("project");
+    let mut view = View::new(RecoveryWorker::start(&folder, files.0.join("home")).unwrap());
+    view.insert("before");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut host = Host::new(Profile::Project, tx, None);
+    host.busy = false;
+    for cmd in [Typing::Save, Typing::Insert("after".into())] {
+        host.queue.push(cmd, Duration::ZERO).unwrap();
+    }
+    view.ui.set_active(false);
+    assert!(!host.drive_save(&mut view.ui).unwrap());
+    assert!(!host.busy && rx.try_recv().is_err());
+    view.ui.set_active(true);
+    view.paint();
+    assert!(host.drive_save(&mut view.ui).unwrap());
+    view.paint();
+    assert!(host.busy && host.files.saving);
+    assert!(view.shows("Saving…"));
+    assert!(view.ui.frame().items().is_empty());
+    assert_eq!(view.ui.source_row(0).unwrap().text, Some("before"));
+    assert!(host.begin_close(&mut view.ui));
+    let answer = resolve(&view.worker, rx.try_recv().unwrap()).unwrap();
+    host.receive(answer, &mut view.ui, &mut view.text).unwrap();
+    view.paint();
+    let Some(Typing::Insert(next)) = host.queue.pop() else {
+        panic!("lost later key")
+    };
+    view.insert(&next);
+    assert_eq!(fs::read(folder.join(NAME)).unwrap(), b"before");
+    assert_eq!(view.ui.source_row(0).unwrap().text, Some("beforeafter"));
+    assert!(host.drive_files(&mut view.ui).unwrap());
+    view.paint();
+    assert_eq!(
+        view.ui.frame().focus(),
+        Some(Target::Decision(TabDecision::Cancel))
+    );
+    view.key(Key::Escape);
+    view.discard();
+}
+
+#[test]
+fn native_extra_stream_refuses_save_and_retains_recovery() {
+    if std::env::var("RUSTIDE_TEST_PREFLIGHT").as_deref() != Ok("1") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let folder = &fixture.0;
+    let mut view = View::new(start(folder).unwrap());
+    view.insert(EDIT);
+    let stream = folder.join("practice.txt:metadata");
+    fs::write(&stream, "private stream").unwrap();
+    view.key(Key::Save);
+    assert!(view.shows("Operation incomplete"));
+    assert_eq!(fs::read(&stream).unwrap(), b"private stream");
+    assert_eq!(fs::read(folder.join(NAME)).unwrap(), BEFORE.as_bytes());
+    view.close();
+    view.key(Key::Down);
+    view.key(Key::Down);
+    assert!(view.dispatch(Input::Key(Key::Enter)));
+    drop(view);
+    rescue(folder, start(folder).unwrap(), &format!("{EDIT}{BEFORE}"));
+}

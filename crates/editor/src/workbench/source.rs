@@ -125,6 +125,7 @@ impl SourceInput {
                 extra: self.extra.map(|v| v.prepare(&self.strip)).transpose()?,
                 wheel_units: 0,
                 caret: None,
+                file_controls: true,
                 #[cfg(feature = "local-files")]
                 typing: None,
                 path: path.to_owned(),
@@ -204,6 +205,22 @@ impl Workbench<'_> {
         Some(self.source.as_ref()?.position)
     }
 
+    /// A host exit cancels other prompts. Never interpret a highlighted
+    /// choice as approval. The session must still confirm the last close.
+    #[cfg(feature = "local-files")]
+    pub fn request_editor_close(&mut self) -> Result<(), Error> {
+        let pending = self.capture(super::Input::Key(Key::CloseTab))?;
+        let pane = self.source.as_mut().ok_or(Error::InvalidTabs)?;
+        if !pane.file_controls || pane.typing.is_none() {
+            return Err(Error::InvalidTabs);
+        }
+        pane.extra = None;
+        self.center = None;
+        self.palette = None;
+        self.tabs.dismiss();
+        self.dispatch(pending).map(|_| ())
+    }
+
     /// Zero-based physical lines. A trailing terminator adds an empty line.
     pub fn source_lines(&self) -> Option<Range<usize>> {
         Some(self.source.as_ref()?.viewport(self.frame.size()).visible())
@@ -218,6 +235,7 @@ pub(super) struct SourcePane {
     #[cfg(feature = "local-files")]
     typing: Option<typing::Binding>,
     caret: Option<caret::State>,
+    file_controls: bool,
     pub(super) active: usize,
     extra: Option<versions::FileView>,
     wheel_units: i32,
@@ -230,6 +248,14 @@ pub(super) struct SourcePane {
 }
 
 impl SourcePane {
+    pub(super) fn saving(&self) -> bool {
+        #[cfg(feature = "local-files")]
+        if let Some(binding) = &self.typing {
+            return binding.saving();
+        }
+        false
+    }
+
     fn typing_blocked(&self) -> bool {
         #[cfg(feature = "local-files")]
         if let Some(binding) = &self.typing {
@@ -336,6 +362,10 @@ impl SourcePane {
     /// navigation. If the location is hidden, reveal it first.
     pub(super) fn key(&mut self, key: Key, size: (u32, u32)) -> bool {
         if self.caret.is_some() {
+            if key == Key::Escape {
+                self.notice = None;
+                self.fit(size);
+            }
             return false;
         }
         let at = self.selected();

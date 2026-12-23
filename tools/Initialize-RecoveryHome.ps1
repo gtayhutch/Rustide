@@ -3,8 +3,10 @@
 # Pass the returned path to RecoveryWorker::start only after successful verification.
 [CmdletBinding()]
 param(
-    [string] $Parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    [string] $Parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData),
+    [switch] $Isolated
 )
+if ($Isolated) { $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules') }
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
 if (!$IsWindows -or $Parent.Length -gt 32767 -or $Parent -cnotmatch '^[A-Za-z]:\\') {

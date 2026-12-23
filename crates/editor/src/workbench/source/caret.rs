@@ -73,7 +73,9 @@ impl SourceInput {
         snapshot: crate::Snapshot,
     ) -> Result<SourcePage, Error> {
         let mut page = Self::example(files, active, snapshot, 0..0, None)?.prepare()?;
-        page.pane.as_mut().ok_or(Error::InvalidTabs)?.caret = Some(State::default());
+        let pane = page.pane.as_mut().ok_or(Error::InvalidTabs)?;
+        pane.caret = Some(State::default());
+        pane.file_controls = false;
         Ok(page)
     }
 }

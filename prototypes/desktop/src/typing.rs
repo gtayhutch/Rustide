@@ -1,5 +1,6 @@
 //! Ordered practice input. Only an acknowledged page can replace the frame.
 mod clipboard;
+mod project;
 mod simulation;
 #[cfg(test)]
 mod tests;
@@ -22,13 +23,23 @@ use winit::{
 
 pub(super) enum Reply {
     Page(Box<SourcePage>),
+    ReviewClose(Box<SourcePage>),
+    Closed,
     Clipboard(Result<Option<String>, TypingStatus>),
     Refused,
     Stopped,
 }
 
+enum Request {
+    Type(Box<TypingRequest>),
+    File(Box<rustide_editor::workbench::TabRequest>),
+    OpenDisk,
+    Finish,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Profile {
+    Project,
     Practice,
     Compose,
     Burst,
@@ -39,6 +50,7 @@ pub(super) enum Profile {
 
 pub(super) fn profile(option: Option<&str>) -> Option<Profile> {
     Some(match option? {
+        "--project" => Profile::Project,
         "--type" => Profile::Practice,
         "--compose" => Profile::Compose,
         "--typing-stress" => Profile::Burst,
@@ -127,7 +139,8 @@ fn key(
 pub(super) struct Host {
     stream: Option<simulation::Stream>,
     started: Instant,
-    tx: SyncSender<TypingRequest>,
+    tx: SyncSender<Request>,
+    files: project::Commands,
     proxy: Option<EventLoopProxy<Reply>>,
     clipboard: Option<ClipboardTarget>,
     draining_clipboard: bool,
@@ -145,26 +158,24 @@ pub(super) struct Host {
 impl Host {
     pub fn start(
         profile: Profile,
+        folder: Option<std::path::PathBuf>,
         proxy: EventLoopProxy<Reply>,
     ) -> Result<(Self, worker::Job), &'static str> {
         let stream = (profile == Profile::Compose)
             .then(simulation::Stream::new)
             .transpose()?;
-        let (tx, job) = worker::start(profile, proxy.clone())?;
+        let (tx, job) = worker::start(profile, folder, proxy.clone())?;
         let mut host = Self::new(profile, tx, stream);
         host.proxy = Some(proxy);
         Ok((host, job))
     }
 
-    fn new(
-        profile: Profile,
-        tx: SyncSender<TypingRequest>,
-        stream: Option<simulation::Stream>,
-    ) -> Self {
+    fn new(profile: Profile, tx: SyncSender<Request>, stream: Option<simulation::Stream>) -> Self {
         Self {
             stream,
             started: Instant::now(),
             tx,
+            files: project::Commands::default(),
             proxy: None,
             clipboard: None,
             draining_clipboard: false,
@@ -180,7 +191,14 @@ impl Host {
     }
 
     pub fn measuring(&self) -> bool {
-        !matches!(self.profile, Profile::Practice | Profile::Compose)
+        !matches!(
+            self.profile,
+            Profile::Practice | Profile::Compose | Profile::Project
+        )
+    }
+
+    pub fn project(&self) -> bool {
+        self.profile == Profile::Project
     }
 
     pub fn stream(&mut self, el: &winit::event_loop::ActiveEventLoop, client: &Client) {
@@ -216,6 +234,13 @@ impl Host {
 
     pub fn begin_close(&mut self, ui: &mut Workbench<'_>) -> bool {
         self.cancel_clipboard(ui);
+        if self.project() {
+            ui.cancel_composition();
+            if self.blocked.is_none() && self.deferred.is_none() {
+                self.closing = true;
+            }
+            return true;
+        }
         self.closing = true;
         self.waiting() || self.draining_clipboard
     }
@@ -223,6 +248,7 @@ impl Host {
     fn ime(&mut self, event: &Ime, ui: &mut Workbench<'_>, text: &mut Text) {
         if self.measuring()
             || self.closing
+            || self.files.locked()
             || self.blocked.is_some()
             || self.deferred.is_some()
             || !ui.accepts_composition()
@@ -253,7 +279,9 @@ impl Host {
             _ if ui.composition().is_none() => return,
             Ime::Preedit(value, cursor) => ui.update_composition(value, *cursor),
             Ime::Commit(value) => ui.commit_composition(value, text).and_then(|request| {
-                self.tx.try_send(request).map_err(|_| Error::Stale)?;
+                self.tx
+                    .try_send(Request::Type(Box::new(request)))
+                    .map_err(|_| Error::Stale)?;
                 self.busy = true;
                 ui.typing_status(TypingStatus::Pending);
                 Ok(())
@@ -278,6 +306,9 @@ impl Host {
         ui: &mut Workbench<'_>,
         text: &mut Text,
     ) -> bool {
+        if self.project() && self.file_input(event, controls, ui) {
+            return true;
+        }
         match event {
             WindowEvent::Ime(event) => {
                 controls.cancel_gesture();
@@ -300,7 +331,7 @@ impl Host {
                     || event.state != ElementState::Pressed
                     || *is_synthetic
                     || !ui.is_typing_view()
-                    || ui.frame().focus().is_none()
+                    || (ui.frame().focus().is_none() && !self.files.saving)
                 {
                     return true;
                 }
@@ -368,7 +399,7 @@ impl Host {
             .map_err(clipboard_error)?;
         if let Some(request) = request {
             self.tx
-                .try_send(request)
+                .try_send(Request::Type(Box::new(request)))
                 .map_err(|_| TypingStatus::ClipboardFailed)?;
             self.busy = true;
             Ok(TypingStatus::Pending)
@@ -391,7 +422,9 @@ impl Host {
             return Err("unexpected practice reply");
         }
         self.busy = false;
+        self.files.received();
         match reply {
+            Reply::Closed => self.files.closed = true,
             Reply::Clipboard(result) => {
                 let status = self
                     .complete_clipboard(result, ui, text)
@@ -399,6 +432,10 @@ impl Host {
                 ui.typing_status(status);
             }
             Reply::Page(page) => ui.set_source(*page),
+            Reply::ReviewClose(page) => {
+                ui.set_source(*page);
+                self.closing = true;
+            }
             Reply::Refused => self.blocked = Some(TypingStatus::Refused),
             Reply::Stopped => return Err("practice worker stopped"),
         }
@@ -413,13 +450,24 @@ impl Host {
         text: &mut Text,
         client: &mut Client,
     ) -> Result<bool, &'static str> {
+        if self.files.closed {
+            return Ok(!self.draining_clipboard);
+        }
         if self.busy || (self.closing && self.draining_clipboard) {
+            return Ok(false);
+        }
+        if self.files.ready() {
+            self.drive_files(ui)?;
             return Ok(false);
         }
         if self.blocked.is_none() && self.queue.front().is_none() {
             self.blocked = self.deferred.take();
         }
         if let Some(status) = self.blocked {
+            self.files.pending = None;
+            if self.project() {
+                self.closing = false;
+            }
             if self.measuring() {
                 return Err("latency input refused");
             }
@@ -481,8 +529,22 @@ impl Host {
                 .map_err(|_| "benchmark overflow")?;
         }
         let Some((input, time)) = self.queue.front() else {
+            if self.project() {
+                if self.drive_files(ui)? {
+                    client.paint(ui, text)?;
+                    client.window.request_redraw();
+                }
+                return Ok(false);
+            }
             return Ok(self.closing);
         };
+        if *input == Typing::Save && self.project() {
+            if self.drive_save(ui)? {
+                client.paint(ui, text)?;
+                client.window.request_redraw();
+            }
+            return Ok(false);
+        }
         if let Typing::Clipboard(command) = *input {
             let status = match ui.begin_clipboard(command, text) {
                 Ok(_) if self.draining_clipboard => TypingStatus::ClipboardFailed,
@@ -516,15 +578,16 @@ impl Host {
         let result = if let Typing::Move(cmd, extend) = input {
             ui.navigate_source(*cmd, *extend, text)
         } else {
-            ui.typing_request(input, time, text)
-                .and_then(|req| match self.tx.try_send(req) {
+            ui.typing_request(input, time, text).and_then(|req| {
+                match self.tx.try_send(Request::Type(Box::new(req))) {
                     Ok(()) => {
                         self.busy = true;
                         Ok(())
                     }
                     Err(TrySendError::Full(_)) => Err(Error::Unpresented),
                     Err(TrySendError::Disconnected(_)) => Err(Error::Stale),
-                })
+                }
+            })
         };
         match result {
             Ok(()) => {
@@ -534,7 +597,7 @@ impl Host {
                     client.window.request_redraw();
                 } else if self.busy {
                     ui.typing_status(TypingStatus::Pending);
-                } else if self.waiting() || self.closing {
+                } else if self.waiting() || self.closing || self.files.pending.is_some() {
                     client.window.request_redraw();
                 }
             }
@@ -542,7 +605,7 @@ impl Host {
                 client.window.request_redraw();
                 return Ok(false);
             }
-            Err(Error::Inactive) => return Ok(self.closing),
+            Err(Error::Inactive) => return Ok(self.closing && !self.project()),
             Err(e) => {
                 if self.measuring() {
                     return Err("invalid benchmark command");

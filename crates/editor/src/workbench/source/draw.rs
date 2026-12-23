@@ -17,7 +17,17 @@ impl SourcePane {
         }
         let (w, h) = f.size();
         f.fill(Rect::new(0, 0, w, h), 0, PAPER);
-        tabs.draw_header(f, self.caret.is_none());
+        if self.saving() {
+            f.fill(Rect::new(0, 0, w, 56), 0, INK);
+            f.label(
+                Rect::new(18, 0, w - 36, 56),
+                Font::Body,
+                PAPER,
+                "Saving…   Further typing will apply after the save.",
+            );
+        } else {
+            tabs.draw_header(f, self.file_controls);
+        }
         self.heading(f);
         let pane = self.viewport(f.size());
         let top = pane.bounds().y;
@@ -48,7 +58,9 @@ impl SourcePane {
                 Rect::new(240, y, w - 604, 36),
                 Font::Caption,
                 PAPER,
-                if self.input_label().is_some() {
+                if self.file_controls && self.input_label().is_some() {
+                    "Ctrl+S  Save    ·    Ctrl+R  Recovery    ·    Ctrl+Q  Quit"
+                } else if self.input_label().is_some() {
                     "Ctrl+C  Copy    ·    Ctrl+X  Cut    ·    Ctrl+V  Paste"
                 } else if self.caret.is_some() {
                     "Shift  Select    ·    Ctrl + ← →  Word    ·    PgUp / PgDn  Page"
@@ -103,7 +115,10 @@ impl SourcePane {
             INK,
             shorten(&self.path, ((w - 354 - x) / 10) as usize),
         );
-        if self.caret.is_some() {
+        if self.saving() {
+            return;
+        }
+        if !self.file_controls || self.typing_blocked() {
             f.label(
                 Rect::new(w - 300, 56, 284, 52),
                 Font::Caption,

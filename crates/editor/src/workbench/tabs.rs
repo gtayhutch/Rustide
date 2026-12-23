@@ -115,7 +115,7 @@ pub struct TabStrip {
     entries: Vec<Entry>,
     active: Option<usize>,
     #[cfg(feature = "local-files")]
-    binding: Option<StripBinding>,
+    pub(super) binding: Option<StripBinding>,
 }
 
 impl TabStrip {

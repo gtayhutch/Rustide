@@ -79,7 +79,7 @@ impl State {
 /// A decision applies only to the exact document and save binding reviewed.
 pub struct CloseRequest {
     id: DocumentId,
-    generation: Arc<()>,
+    pub(crate) generation: Arc<()>,
     dirty: bool,
     has_recovery: bool,
 }
@@ -405,6 +405,21 @@ impl Session {
         }
     }
 
+    fn protect_dirty(&mut self, i: usize) -> Result<(), FileError> {
+        let item = &mut self.open[i];
+        if item.file.document().is_dirty() {
+            if !matches!(item.state, State::Protected) {
+                self.journal.checkpoint(&item.file)?;
+            }
+            if let Err(error) = self.journal.verify_checkpoint(&item.file) {
+                item.state = State::Failed(FileError::InvalidJournal);
+                return Err(error);
+            }
+            item.state = State::Protected;
+        }
+        Ok(())
+    }
+
     /// Returns false on cancellation. On any failure the live buffer stays open.
     /// A successful project save is still authoritative if journal cleanup fails.
     pub fn close(&mut self, request: CloseRequest, choice: CloseChoice) -> Result<bool, FileError> {
@@ -416,16 +431,7 @@ impl Session {
             return Err(FileError::StaleClose);
         }
         if choice == CloseChoice::KeepRecovery {
-            let item = &mut self.open[i];
-            if item.file.document().is_dirty() {
-                if !matches!(item.state, State::Protected) {
-                    self.journal.checkpoint(&item.file)?;
-                }
-                if let Err(error) = self.journal.verify_checkpoint(&item.file) {
-                    item.state = State::Failed(FileError::InvalidJournal);
-                    return Err(error);
-                }
-            }
+            self.protect_dirty(i)?;
         } else {
             if choice == CloseChoice::SaveAndDiscardRecovery {
                 self.save(request.id)?;

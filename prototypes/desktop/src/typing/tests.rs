@@ -323,7 +323,9 @@ fn japanese_preedit_tracks_the_caret_and_only_commit_reaches_the_worker() {
     ] {
         ime(event, &mut host, &mut ui, &mut text);
     }
-    let request = rx.try_recv().unwrap();
+    let Request::Type(request) = rx.try_recv().unwrap() else {
+        panic!("expected typing")
+    };
     assert!(rx.try_recv().is_err());
     let page = worker::resolve(&worker, &request, false).ok().unwrap();
     host.receive(Reply::Page(Box::new(page)), &mut ui, &mut text)

@@ -33,6 +33,17 @@ impl Session {
         self.capture_center("")
     }
 
+    /// Offer explicit review before opening any file named in a draft.
+    pub fn restart_input(&mut self) -> Option<SourceInput> {
+        (0..RECOVERY_SLOTS)
+            .any(|slot| !matches!(self.inspect(slot), Ok(None)))
+            .then(|| {
+                self.capture_center(
+                    "After shutdown, only completed checkpoints survive. Review before restoring.",
+                )
+            })
+    }
+
     fn capture_center(&mut self, status: &'static str) -> SourceInput {
         let mut entries = Vec::new();
         for slot in 0..RECOVERY_SLOTS {
