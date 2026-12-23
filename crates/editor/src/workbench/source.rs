@@ -130,10 +130,12 @@ impl SourceInput {
             }
             let (path, dirty) = self.strip.active_file().ok_or(Error::InvalidTabs)?;
             let document = snapshot.id();
+            let revision = snapshot.revision();
             let index = index(snapshot);
             let first = index.locate(position.top_byte).row;
             Some(SourcePane {
                 document,
+                revision,
                 active: self.strip.active().ok_or(Error::InvalidTabs)?,
                 extra: self.extra.map(|v| v.prepare(&self.strip)).transpose()?,
                 wheel_units: 0,
@@ -283,10 +285,18 @@ impl Workbench<'_> {
     pub fn source_notice(&self) -> Option<SourceNotice> {
         self.source.as_ref()?.notice
     }
+
+    /// Identity of the displayed snapshot, also while a modal covers the pane.
+    /// This describes the view and cannot authorize a change.
+    pub fn source_identity(&self) -> Option<(crate::DocumentId, u64)> {
+        let pane = self.source.as_ref()?;
+        Some((pane.document, pane.revision))
+    }
 }
 
 pub(super) struct SourcePane {
     document: crate::DocumentId,
+    revision: u64,
     #[cfg(feature = "local-files")]
     typing: Option<typing::Binding>,
     caret: Option<caret::State>,

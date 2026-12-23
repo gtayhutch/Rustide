@@ -184,6 +184,16 @@ pub enum State {
     Failed(Failure),
 }
 
+/// A host observation without provider text, proposed edits or approval handles.
+/// The revision identifies the input, even after an accepted edit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RunStatus {
+    pub id: RunId,
+    pub document: crate::DocumentId,
+    pub revision: u64,
+    pub state: State,
+}
+
 /// Metadata only. Read accumulated display text separately with [Run::text].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -321,6 +331,15 @@ impl<P: Provider, C: Fn() -> Duration> Run<P, C> {
 
     pub fn id(&self) -> RunId {
         self.id
+    }
+
+    pub fn status(&self) -> RunStatus {
+        RunStatus {
+            id: self.id,
+            document: self.base.id(),
+            revision: self.base.revision(),
+            state: self.state,
+        }
     }
 
     #[cfg(feature = "local-files")]

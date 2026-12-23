@@ -6,6 +6,8 @@ use rustide_editor::{
 };
 use std::collections::HashSet;
 
+mod announcements;
+
 fn sample(s: &str) -> Workbench<'static> {
     Workbench::from_source(
         SourceInput::caret_example(&[("sample", false)], 0, Document::new(s).snapshot()).unwrap(),
@@ -94,6 +96,9 @@ impl Projection {
                 }
             }
         }
+        // A delta can refer to the persistent status node from the prior tree.
+        assert!(self.node(ROOT).children().contains(&STATUS));
+        ids.insert(STATUS);
         assert_eq!(ids, children);
         assert!(ids.contains(&self.update.focus));
     }
@@ -105,10 +110,10 @@ fn presented_frame_and_scaled_controls_share_focus_and_geometry() {
     let mut ui = preview::workbench(&facts, INITIAL).unwrap();
     let mut text = Text::load().unwrap();
     let mut model = Model::default();
-    assert!(model.project(&ui, &mut text, false).is_err());
+    assert!(model.project(&ui, &mut text).is_err());
     check(&mut ui, &mut text).unwrap();
     assert!(matches!(
-        model.project(&ui, &mut text, false),
+        model.project(&ui, &mut text),
         Err(Error::Unpresented)
     ));
     let mut last = None;
@@ -119,7 +124,7 @@ fn presented_frame_and_scaled_controls_share_focus_and_geometry() {
         assert!(
             preview::paint(&mut ui, &mut text, &mut pixels[..], |_| Ok((size, scale))).unwrap()
         );
-        let tree = model.project(&ui, &mut text, false).unwrap();
+        let tree = model.project(&ui, &mut text).unwrap();
         tree.verify();
         assert_eq!(tree.update.focus, tree.editor_id());
         let keys = (
@@ -154,7 +159,7 @@ fn reverse_selection_round_trips_clusters_breaks_and_empty_lines() {
     let mut ui = sample("e\u{301} 👨‍👩‍👧‍👦\r\n日本\n");
     let mut text = Text::load().unwrap();
     let mut model = Model::default();
-    let tree = model.project(&ui, &mut text, false).unwrap();
+    let tree = model.project(&ui, &mut text).unwrap();
     tree.verify();
     let ids = tree.runs();
     assert_eq!(ids.len(), 3);
@@ -168,7 +173,7 @@ fn reverse_selection_round_trips_clusters_breaks_and_empty_lines() {
     ui.dispatch(pending).unwrap();
     let pos = ui.source_position().unwrap();
     assert_eq!((pos.anchor, pos.cursor), (34, 29));
-    let after = model.project(&ui, &mut text, false).unwrap();
+    let after = model.project(&ui, &mut text).unwrap();
     assert_eq!(
         after.node(after.editor_id()).text_selection(),
         Some(&TextSelection { anchor, focus })
@@ -188,7 +193,7 @@ fn stale_selection_is_rejected_before_capture_and_after_enqueue() {
     let mut ui = Workbench::from_source(preview::source(0).unwrap(), 1040, 610).unwrap();
     let mut text = Text::load().unwrap();
     let mut model = Model::default();
-    let old = model.project(&ui, &mut text, false).unwrap();
+    let old = model.project(&ui, &mut text).unwrap();
     let p = position(old.runs()[0], 1);
     let queued = old.capture(&ui, &mut text, old.select(p, p)).unwrap();
     let click = action(old.control(Target::Tab(1)), Action::Click);
@@ -199,7 +204,7 @@ fn stale_selection_is_rejected_before_capture_and_after_enqueue() {
         TabAction::Select(1)
     );
     ui.set_source(preview::source(1).unwrap());
-    let fresh = model.project(&ui, &mut text, false).unwrap();
+    let fresh = model.project(&ui, &mut text).unwrap();
     assert_ne!(old.editor_id(), fresh.editor_id());
     assert!(matches!(
         old.capture(&ui, &mut text, old.select(p, p)),
@@ -217,7 +222,7 @@ fn stale_selection_is_rejected_before_capture_and_after_enqueue() {
 fn malformed_and_unadvertised_actions_leave_the_selection_alone() {
     let mut ui = sample("e\u{301}👨‍👩‍👧‍👦\r\nz");
     let mut text = Text::load().unwrap();
-    let tree = Model::default().project(&ui, &mut text, false).unwrap();
+    let tree = Model::default().project(&ui, &mut text).unwrap();
     for byte in [1, 2, 7, 29, usize::MAX] {
         assert!(ui.capture_source_selection(0, byte, &mut text).is_err());
     }
@@ -252,7 +257,7 @@ fn scrolling_retains_overlapping_runs_and_reveals_margin_selections() {
     let mut ui = sample(&"one two\n".repeat(1000));
     let mut text = Text::load().unwrap();
     let mut model = Model::default();
-    let before = model.project(&ui, &mut text, false).unwrap();
+    let before = model.project(&ui, &mut text).unwrap();
     let n = ui.source_lines().unwrap().len();
     assert_eq!(before.runs().len(), n + 1);
     assert!(before.node(before.runs()[n]).bounds().is_none());
@@ -263,7 +268,7 @@ fn scrolling_retains_overlapping_runs_and_reveals_margin_selections() {
     let request = action(before.editor_id(), Action::ScrollDown);
     ui.dispatch(before.capture(&ui, &mut text, request).unwrap())
         .unwrap();
-    let next = model.project(&ui, &mut text, false).unwrap();
+    let next = model.project(&ui, &mut text).unwrap();
     assert_eq!(next.runs().len(), n + 2);
     assert_eq!(&next.runs()[..2], &before.runs()[n - 1..]);
     assert_eq!(next.update.focus, before.editor_id());
@@ -273,7 +278,7 @@ fn scrolling_retains_overlapping_runs_and_reveals_margin_selections() {
         .unwrap();
     assert!(ui.source_lines().unwrap().contains(&(2 * n)));
     assert_eq!(ui.source_position().unwrap().cursor, 2 * n * 8 + 4);
-    let tree = model.project(&ui, &mut text, false).unwrap();
+    let tree = model.project(&ui, &mut text).unwrap();
     let request = action(tree.editor_id(), Action::ScrollUp);
     ui.dispatch(tree.capture(&ui, &mut text, request).unwrap())
         .unwrap();
@@ -284,7 +289,7 @@ fn scrolling_retains_overlapping_runs_and_reveals_margin_selections() {
 fn words_and_mixed_direction_runs_use_the_displayed_layout() {
     let ui = sample("  one two\tthree\rhello مرحبا world\u{202e}");
     let mut text = Text::load().unwrap();
-    let tree = Model::default().project(&ui, &mut text, false).unwrap();
+    let tree = Model::default().project(&ui, &mut text).unwrap();
     tree.verify();
     let runs = tree.runs();
     assert_eq!(tree.node(runs[0]).word_starts(), &[0, 2, 6, 10]);
@@ -303,7 +308,7 @@ fn words_and_mixed_direction_runs_use_the_displayed_layout() {
 fn long_words_split_without_inventing_a_word_or_splitting_a_grapheme() {
     let mut ui = sample(&format!("{}e\u{301} b\r\n", "a".repeat(255)));
     let mut text = Text::load().unwrap();
-    let tree = Model::default().project(&ui, &mut text, false).unwrap();
+    let tree = Model::default().project(&ui, &mut text).unwrap();
     tree.verify();
     let ids = tree.runs();
     assert_eq!(tree.node(ids[0]).next_on_line(), Some(ids[1]));
@@ -322,7 +327,7 @@ fn unrepresentable_rows_are_explicit_and_cannot_be_selected_or_bridged() {
     for s in [oversized, "a".repeat(1025)] {
         let ui = sample(&format!("ok\n{s}\nend"));
         let mut text = Text::load().unwrap();
-        let tree = Model::default().project(&ui, &mut text, false).unwrap();
+        let tree = Model::default().project(&ui, &mut text).unwrap();
         tree.verify();
         let ids = tree.runs();
         assert_eq!(tree.node(ids[1]).value(), Some("Line unavailable\n"));
@@ -344,7 +349,7 @@ fn contrast_change_retires_prior_approvals_and_preserves_stable_focus() {
         .unwrap();
     ui.dispatch(ui.capture(Input::Key(workbench::Key::Tab)).unwrap())
         .unwrap();
-    let old = model.project(&ui, &mut text, false).unwrap();
+    let old = model.project(&ui, &mut text).unwrap();
     let save = old.control(Target::Decision(TabDecision::Save));
     assert_eq!(old.update.focus, save);
     let pending = old
@@ -356,7 +361,7 @@ fn contrast_change_retires_prior_approvals_and_preserves_stable_focus() {
         old.capture(&ui, &mut text, action(save, Action::Click))
             .is_err()
     );
-    let current = model.project(&ui, &mut text, false).unwrap();
+    let current = model.project(&ui, &mut text).unwrap();
     assert_eq!(current.update.focus, save);
     assert_eq!(current.node(save).bounds(), old.node(save).bounds());
     assert!(ui.take_tab_request().is_none());
@@ -372,14 +377,14 @@ fn dirty_close_exposes_only_the_prompt_and_defaults_to_cancel() {
     let mut ui = Workbench::from_tabs(strip, 1040, 610).unwrap();
     let mut text = Text::load().unwrap();
     let mut model = Model::default();
-    let open = model.project(&ui, &mut text, false).unwrap();
+    let open = model.project(&ui, &mut text).unwrap();
     let close = open.control(Target::CloseTab(0));
     ui.dispatch(
         open.capture(&ui, &mut text, action(close, Action::Click))
             .unwrap(),
     )
     .unwrap();
-    let prompt = model.project(&ui, &mut text, false).unwrap();
+    let prompt = model.project(&ui, &mut text).unwrap();
     let cancel = prompt.control(Target::Decision(TabDecision::Cancel));
     assert_eq!(prompt.update.focus, cancel);
     assert!(
@@ -394,7 +399,7 @@ fn dirty_close_exposes_only_the_prompt_and_defaults_to_cancel() {
     )
     .unwrap();
     assert!(ui.take_tab_request().is_none());
-    let after = model.project(&ui, &mut text, false).unwrap();
+    let after = model.project(&ui, &mut text).unwrap();
     assert_eq!(after.control(Target::CloseTab(0)), close);
 }
 
@@ -404,16 +409,16 @@ fn palette_filter_keeps_its_identity_while_the_editor_is_hidden() {
     let mut ui = Workbench::new(&facts, 1040, 610).unwrap();
     let mut text = Text::load().unwrap();
     let mut model = Model::default();
-    let tree = model.project(&ui, &mut text, false).unwrap();
+    let tree = model.project(&ui, &mut text).unwrap();
     tree.verify();
     let open = action(tree.control(Target::Palette), Action::Click);
     ui.dispatch(tree.capture(&ui, &mut text, open).unwrap())
         .unwrap();
-    let palette = model.project(&ui, &mut text, false).unwrap();
+    let palette = model.project(&ui, &mut text).unwrap();
     palette.verify();
     let filter = palette.control(Target::Filter);
     ui.dispatch(ui.capture(Input::Text('s')).unwrap()).unwrap();
-    let filtered = model.project(&ui, &mut text, false).unwrap();
+    let filtered = model.project(&ui, &mut text).unwrap();
     assert_eq!(filtered.control(Target::Filter), filter);
     assert_ne!(filtered.node(filter).label(), palette.node(filter).label());
     assert!(
@@ -430,40 +435,21 @@ fn oversized_view_refuses_a_partial_tree_and_recovers_on_resize() {
     let mut model = Model::default();
     ui.resize(680, 9000).unwrap();
     assert!(matches!(
-        model.project(&ui, &mut text, false),
+        model.project(&ui, &mut text),
         Err(Error::SourceLimit)
     ));
     ui.resize(680, 360).unwrap();
-    model.project(&ui, &mut text, false).unwrap().verify();
+    model.project(&ui, &mut text).unwrap().verify();
 }
 
 #[test]
-fn status_changes_only_on_discrete_events_and_prioritizes_conflicts() {
-    let mut ui = sample("");
+fn repaint_without_a_new_announcement_keeps_the_status_child_but_omits_its_update() {
+    let ui = sample("sample");
     let mut text = Text::load().unwrap();
     let mut model = Model::default();
-    let mut labels: Vec<String> = Vec::new();
-    for ready in [false, false, true, true, false] {
-        let tree = model.project(&ui, &mut text, ready).unwrap();
-        let node = tree.node(STATUS);
-        assert_eq!(node.live(), Some(Live::Polite));
-        if labels.last().map(String::as_str) != node.label() {
-            labels.push(node.label().unwrap().to_owned());
-        }
-    }
-    assert_eq!(labels, ["", "Proposal ready", ""]);
-    let input = SourceInput::example(
-        &[("sample", true)],
-        0,
-        Document::new("").snapshot(),
-        0..0,
-        Some(SourceNotice::Conflict {
-            tab: 1,
-            missing: false,
-        }),
-    )
-    .unwrap();
-    ui.set_source(input.prepare().unwrap());
-    let tree = model.project(&ui, &mut text, true).unwrap();
-    assert_eq!(tree.node(STATUS).label(), Some("Save conflict"));
+    let first = model.project(&ui, &mut text).unwrap();
+    assert_eq!(first.node(STATUS).label(), Some(""));
+    let again = model.project(&ui, &mut text).unwrap();
+    assert!(again.node(ROOT).children().contains(&STATUS));
+    assert!(!again.update.nodes.iter().any(|(id, _)| *id == STATUS));
 }

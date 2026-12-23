@@ -1,4 +1,5 @@
 //! Offscreen Windows exercise only. No native provider owns this tree.
+mod announcements;
 mod document;
 #[cfg(test)]
 mod tests;
@@ -56,6 +57,7 @@ impl Key {
 struct Model {
     serial: u32,
     recent: VecDeque<(Key, NodeId)>,
+    announcements: announcements::Announcements,
 }
 
 impl Model {
@@ -73,12 +75,7 @@ impl Model {
         Ok(id)
     }
 
-    fn project(
-        &mut self,
-        ui: &Workbench<'_>,
-        text: &mut Text,
-        proposal_ready: bool,
-    ) -> Result<Projection, Error> {
+    fn project(&mut self, ui: &Workbench<'_>, text: &mut Text) -> Result<Projection, Error> {
         let frame = ui.frame();
         let stamp = frame.stamp()?;
         if frame.items().len() > MAX_CONTROLS {
@@ -144,21 +141,12 @@ impl Model {
             controls.push((id, item.target));
         }
 
-        // A persistent, atomic live region. Streaming text is deliberately
-        // absent from the input to this model.
-        let mut status = Node::new(Role::Status);
-        status.set_live(Live::Polite);
-        status.set_live_atomic();
-        let message = match ui.source_notice() {
-            Some(SourceNotice::Conflict { .. }) => "Save conflict",
-            Some(SourceNotice::Failed) => "Save failed",
-            _ if proposal_ready => "Proposal ready",
-            Some(SourceNotice::Saved) => "Saved",
-            _ => "",
-        };
-        status.set_label(message);
+        // Commit only after every fallible part of projection. The child stays
+        // attached even when this update leaves the previous node unchanged.
         root.push_child(STATUS);
-        nodes.push((STATUS, status));
+        if let Some(status) = self.announcements.update(ui) {
+            nodes.push((STATUS, status));
+        }
         nodes.push((ROOT, root));
         self.recent.truncate(controls.len() + 256);
         Ok(Projection {
@@ -254,7 +242,7 @@ pub(super) fn check(ui: &mut Workbench<'_>, text: &mut Text) -> Result<(), &'sta
     if !preview::paint(ui, text, &mut pixels[..], |_| Ok((INITIAL, 1.0)))? {
         return Err("sample frame was not presented");
     }
-    let tree = Model::default().project(ui, text, false).map_err(fail)?;
+    let tree = Model::default().project(ui, text).map_err(fail)?;
     let id = tree.editor.as_ref().ok_or("missing document")?.id;
     if tree.update.focus != id {
         return Err("missing document focus");
@@ -281,5 +269,5 @@ pub(super) fn check(ui: &mut Workbench<'_>, text: &mut Text) -> Result<(), &'sta
     {
         return Err("sample selection failed");
     }
-    Ok(())
+    announcements::exercise(text)
 }
