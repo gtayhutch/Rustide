@@ -1,4 +1,5 @@
 use super::*;
+mod keyboard;
 mod verification;
 mod workspace;
 
@@ -543,6 +544,7 @@ fn keep_recovery_dismiss_and_explicit_restore() {
 
 const BEFORE: &str = "first\r\nsecond\r\n";
 const EDIT: &str = "café 日本 👨‍👩‍👧‍👦 ";
+const SHARING_VIOLATION: i32 = 32;
 pub(super) struct Fixture(pub(super) PathBuf);
 impl Fixture {
     pub(super) fn new() -> Self {
@@ -556,18 +558,72 @@ impl Fixture {
         fs::write(root.join("fixture"), "Rustide synthetic project v1").unwrap();
         Self(project)
     }
+
+    fn cleanup(&self, deadline: Instant) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let refused = || Error::from(ErrorKind::PermissionDenied);
+        let root = self.0.parent().ok_or_else(refused)?;
+        let local =
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(refused)?).canonicalize()?;
+        let target = root.canonicalize()?;
+        if target.parent() != Some(local.as_path()) || target.file_name() != root.file_name() {
+            return Err(refused());
+        }
+        // On unwind the disconnected worker can still be draining checkpoints.
+        // Retire the exclusive marker first, before touching any project files.
+        let marker = target.join("fixture");
+        loop {
+            match fs::remove_file(&marker) {
+                Err(e)
+                    if e.raw_os_error() == Some(SHARING_VIOLATION) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => break result?,
+            }
+        }
+        fs::remove_dir_all(target)
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let root = self.0.parent().unwrap();
-        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-            .canonicalize()
-            .unwrap();
-        let target = root.canonicalize().unwrap();
-        assert_eq!(target.parent(), Some(local.as_path()));
-        assert_eq!(target.file_name(), root.file_name());
-        fs::remove_dir_all(target).unwrap();
+        if let Err(error) = self.cleanup(Instant::now() + Duration::from_secs(5)) {
+            if !std::thread::panicking() {
+                panic!("synthetic project cleanup failed: {error}");
+            }
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "synthetic project cleanup failed during unwind: {error}"
+            );
+        }
     }
+}
+
+#[test]
+fn dirty_close_unwind_releases_fixture_without_a_second_panic() {
+    let project = Fixture::new();
+    let root = project.0.parent().unwrap().to_owned();
+    let failure = std::panic::catch_unwind(move || {
+        let fixture = project;
+        let mut view = View::new(start(&fixture.0).unwrap());
+        view.insert(EDIT);
+        view.close();
+        assert_eq!(
+            view.ui.frame().focus(),
+            Some(Target::Decision(TabDecision::Cancel))
+        );
+        let locked = fixture.cleanup(Instant::now()).unwrap_err();
+        assert_eq!(locked.raw_os_error(), Some(SHARING_VIOLATION));
+        assert_eq!(fs::read(fixture.0.join(NAME)).unwrap(), BEFORE.as_bytes());
+        // Exercise the real test failure path without explicitly shutting down.
+        panic!("failed close assertion");
+    });
+    assert_eq!(
+        failure.unwrap_err().downcast_ref::<&str>(),
+        Some(&"failed close assertion")
+    );
+    assert!(!root.try_exists().unwrap());
 }
 
 #[test]

@@ -112,6 +112,35 @@ fn fragments_and_replayed_receipts_stay_quiet_until_the_host_enters_review() {
 }
 
 #[test]
+fn review_rejects_a_previous_attempt_on_the_same_snapshot() {
+    let base = Document::new("old").snapshot();
+    let ui = window(&base);
+    let mut model = Model::default();
+    let prepare = |model: &mut Model| {
+        let mut attempt = run(&base, script(&base));
+        model.announcements.follow(&ui, attempt.status());
+        while attempt.state() == State::Running {
+            attempt.advance(&base).unwrap();
+        }
+        assert!(model.announcements.observe(attempt.status()));
+        attempt
+    };
+    let first = prepare(&mut model);
+    let previous = first.preview().unwrap();
+    let old_focus = model.review(&ui, &previous).unwrap().tree().focus;
+    let current = prepare(&mut model);
+    assert!(matches!(model.review(&ui, &previous), Err(Error::Stale)));
+    let preview = current.preview().unwrap();
+    let mut panel = model.review(&ui, &preview).unwrap();
+    assert_ne!(panel.tree().focus, old_focus);
+    assert!(matches!(panel.ask(previous.id), Err(Error::Stale)));
+    assert_eq!(panel.decision(Command::Enter, false), None);
+    panel.ask(preview.id).unwrap();
+    assert_eq!(panel.decision(Command::Enter, false), Some(false));
+    assert_eq!(panel.decision(Command::Enter, false), None);
+}
+
+#[test]
 fn identical_cancellations_are_distinct_only_for_new_foreground_attempts() {
     let base = Document::new("old").snapshot();
     let ui = window(&base);

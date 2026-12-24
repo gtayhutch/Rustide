@@ -1,8 +1,11 @@
 //! Offscreen Windows exercise only. No native provider owns this tree.
 mod announcements;
 mod document;
+pub(crate) mod review;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod walkthrough;
 
 use super::{INITIAL, Text, preview};
 use accesskit::{
@@ -29,6 +32,7 @@ fn bounds(rect: workbench::Rect) -> Rect {
 
 #[derive(PartialEq, Eq)]
 enum Key {
+    Review(rustide_editor::agent::ProposalId),
     Tab(DocumentId, bool),
     SampleTab(usize, bool),
     Control(Target, String),

@@ -40,6 +40,15 @@ pub(super) struct Announcements {
 }
 
 impl Announcements {
+    pub(super) fn reviewing(&self, preview: &rustide_editor::agent::Preview<'_>) -> bool {
+        self.current.is_some_and(|run| {
+            run.state == State::Reviewing
+                && run.id == preview.id.run()
+                && run.document == preview.document
+                && run.revision == preview.revision
+        })
+    }
+
     // Only the host starting a foreground run can replace the binding.
     pub(super) fn follow(&mut self, ui: &Workbench<'_>, start: RunStatus) {
         if start.state == State::Running
@@ -179,7 +188,23 @@ pub(super) fn exercise(text: &mut Text) -> Result<(), &'static str> {
             check(&mut model, Some("Proposal ready"))?;
         }
     }
-    let proposal = run.preview().ok_or(ERROR)?.id;
+    let proposal = run.preview().ok_or(ERROR)?;
+    let mut panel = model.review(&ui, &proposal).map_err(|_| ERROR)?;
+    if panel
+        .tree()
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::Label)
+        .filter_map(|(_, n)| n.value())
+        .ne(["old", "new"])
+    {
+        return Err(ERROR);
+    }
+    let proposal = proposal.id;
+    panel.ask(proposal).map_err(|_| ERROR)?;
+    if panel.decision(rustide_editor::workbench::Key::Enter, false) != Some(false) {
+        return Err(ERROR);
+    }
     run.reject(proposal).map_err(|_| ERROR)?;
     model.announcements.observe(run.status());
     check(&mut model, Some("Proposal rejected"))?;

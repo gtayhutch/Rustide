@@ -59,6 +59,13 @@ pub struct TurnId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProposalId(RunId, usize);
 
+impl ProposalId {
+    /// The attempt that owns this immutable candidate.
+    pub fn run(self) -> RunId {
+        self.0
+    }
+}
+
 /// A completed call has exactly one result. Replays receive this same value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {

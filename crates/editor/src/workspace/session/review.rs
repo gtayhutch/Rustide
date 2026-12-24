@@ -289,6 +289,18 @@ impl Session {
             }))
     }
 
+    /// Poll the bound attempt without copying streamed text or proposal bytes.
+    /// Acceptance may already have advanced the document beyond this revision.
+    pub fn review_status(&self, id: ReviewId) -> Result<crate::agent::RunStatus, ReviewError> {
+        let run = self.open[self.index(id.document)?].run(id)?;
+        Ok(crate::agent::RunStatus {
+            id: run.id(),
+            document: id.document,
+            revision: run.base_revision(),
+            state: run.state(),
+        })
+    }
+
     pub fn review_panel(&self, id: ReviewId) -> Result<ReviewPanel, ReviewError> {
         let item = &self.open[self.index(id.document)?];
         let run = item.run(id)?;

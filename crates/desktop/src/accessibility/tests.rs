@@ -60,7 +60,7 @@ impl Projection {
         }
     }
 
-    fn verify(&self) {
+    pub(super) fn verify(&self) {
         let mut ids = HashSet::new();
         let mut children = HashSet::from([ROOT]);
         for (id, node) in &self.update.nodes {
