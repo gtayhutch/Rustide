@@ -2,7 +2,7 @@ use super::{CELL, CODE_X, SourceNotice, SourcePane};
 use crate::workbench::theme::{CHROME_BUTTON, GREEN, INK, MUTED, ON_DARK, PAPER, Swatch};
 use crate::workbench::{
     Font, Frame, Item, Key, Rect, Target,
-    tabs::{Tabs, shorten},
+    tabs::{COMPACT_MENUS, REVIEW_WIDTH, Tabs, shorten},
 };
 
 const ORANGE: Swatch = Swatch(0xa63c19, 0x790e00);
@@ -142,17 +142,28 @@ impl SourcePane {
             .max()
             .unwrap_or(0);
         let mut x = f.width - 10;
-        let commands = if x.saturating_sub(end) < 282 {
+        let room = x.saturating_sub(end);
+        let commands = if room < COMPACT_MENUS + REVIEW_WIDTH + (118 - 46) {
             ("F1", 46)
         } else {
             ("Commands  F1", 118)
         };
         for (key, label, width) in [
             (Key::ShowPalette, commands.0, commands.1),
+            (
+                Key::Agent(crate::workbench::review::Choice::Open),
+                "Review",
+                REVIEW_WIDTH,
+            ),
             (Key::FindMenu, "Find", 56),
             (Key::EditMenu, "Edit", 52),
             (Key::FileMenu, "File", 50),
         ] {
+            // Preserve the three menus when four narrow tabs leave room
+            // only for compact F1. Ctrl+Shift+R still opens the review.
+            if matches!(key, Key::Agent(_)) && room < COMPACT_MENUS + REVIEW_WIDTH {
+                continue;
+            }
             if x < end + width + 6 {
                 break;
             }
@@ -161,6 +172,8 @@ impl SourcePane {
             let palette = key == Key::ShowPalette;
             if palette {
                 f.fill(b, 6, CHROME_BUTTON);
+            } else if matches!(key, Key::Agent(_)) {
+                f.fill(Rect::new(x, 11, width - 5, 34), 6, GREEN);
             }
             f.label(
                 Rect::new(x + 11, 11, width - 12, 34),

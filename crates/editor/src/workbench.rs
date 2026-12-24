@@ -10,6 +10,7 @@ mod palette;
 mod pane;
 pub(crate) mod picker;
 pub(crate) mod recovery;
+pub mod review;
 pub use recovery::{RecoveryControl, RecoveryDecision};
 mod source;
 mod surface;
@@ -102,6 +103,7 @@ pub enum Target {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
+    Agent(review::Choice),
     /// F1 or Primary+Shift+P. Send only the initial press, as for Enter.
     ShowPalette,
     FileMenu,
@@ -220,6 +222,8 @@ impl Reveal {
 }
 
 pub struct Workbench<'a> {
+    agent: Option<Box<review::Screen>>,
+    agent_choice: Option<review::Choice>,
     palette: Option<palette::Palette>,
     center: Option<recovery::Center>,
     facts: Option<&'a Analysis>,
@@ -256,6 +260,8 @@ impl<'a> Workbench<'a> {
             return Err(Error::Empty);
         }
         let mut ui = Self {
+            agent: None,
+            agent_choice: None,
             palette: None,
             center: None,
             facts,
@@ -426,6 +432,12 @@ impl<'a> Workbench<'a> {
     }
 
     fn draw_content(&mut self) {
+        if let Some(screen) = &self.agent {
+            self.frame
+                .reset((self.active && !self.suspended).then(|| screen.focus()));
+            screen.draw(&mut self.frame);
+            return;
+        }
         if let Some(center) = &self.center {
             self.frame
                 .reset((self.active && !self.suspended).then_some(center.focus_target()));
@@ -477,6 +489,10 @@ impl<'a> Workbench<'a> {
             Event::Input(input) => input,
         };
         let held = self.pressed.take();
+        if self.agent.is_some() {
+            self.review_input(input, held);
+            return Ok(None);
+        }
         if !matches!(input, Input::SourceWheel { .. } | Input::Move { .. }) {
             self.reset_wheel();
         }
@@ -558,7 +574,8 @@ impl<'a> Workbench<'a> {
             Target::Recovery(_) => return self.key(Key::Recovery),
             Target::Palette => return self.key(Key::ShowPalette),
             Target::Command(
-                key @ (Key::FileMenu
+                key @ (Key::Agent(_)
+                | Key::FileMenu
                 | Key::EditMenu
                 | Key::FindMenu
                 | Key::Explorer
@@ -604,6 +621,15 @@ impl<'a> Workbench<'a> {
 
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
+        if let Agent(choice) = key {
+            if choice == review::Choice::Open
+                && self.frame.source_focused()
+                && self.source.as_ref().is_some_and(|s| s.editor())
+            {
+                self.agent_choice = Some(choice);
+            }
+            return None;
+        }
         if matches!(
             key,
             ShowPalette | FileMenu | EditMenu | FindMenu | Find | FindInFiles
@@ -657,11 +683,11 @@ impl<'a> Workbench<'a> {
         }
         let facts = self.facts?;
         match key {
-            Explorer | FindInFiles | Results | NextResult | PreviousResult | Entry(_)
-            | FileMenu | EditMenu | FindMenu | Find | FindNext | FindPrevious | ClearFind
-            | Recovery | ShowPalette | Backspace | Undo | Redo | SelectAll | NextTab
-            | PreviousTab | CloseTab | Save | Left | Right | Compare | SaveCopy | NextChange
-            | PreviousChange => {
+            Agent(_) | Explorer | FindInFiles | Results | NextResult | PreviousResult
+            | Entry(_) | FileMenu | EditMenu | FindMenu | Find | FindNext | FindPrevious
+            | ClearFind | Recovery | ShowPalette | Backspace | Undo | Redo | SelectAll
+            | NextTab | PreviousTab | CloseTab | Save | Left | Right | Compare | SaveCopy
+            | NextChange | PreviousChange => {
                 return None;
             }
             ResizeLeft | ResizeRight | ResetDivider => {

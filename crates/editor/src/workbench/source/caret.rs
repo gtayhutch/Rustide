@@ -364,6 +364,7 @@ impl Workbench<'_> {
             && pane.extra.is_none()
             && self.center.is_none()
             && self.palette.is_none()
+            && self.agent.is_none()
             && !self.tabs.has_prompt())
         .then_some(pane)
     }

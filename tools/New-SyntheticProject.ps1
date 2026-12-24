@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 # Explicit development fixture. Never run on opening a folder.
 [CmdletBinding()]
-param()
+param([switch] $Review)
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'This fixture requires Windows.' }
 $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
@@ -18,7 +18,10 @@ function Write-SyntheticFile([string] $Path, [string] $Text) {
         $file.Flush($true)
     } finally { $file.Dispose() }
 }
-Write-SyntheticFile ([IO.Path]::Combine($project.FullName, 'practice.txt')) "Synthetic document`r`nSecond line`r`n"
+$sample = if ($Review) {
+    "services:`r`n  web:`r`n    depends_on:`r`n      db:`r`n        condition: service_started`r`n  db:`r`n    image: postgres`r`n"
+} else { "Synthetic document`r`nSecond line`r`n" }
+Write-SyntheticFile ([IO.Path]::Combine($project.FullName, 'practice.txt')) $sample
 Write-SyntheticFile ([IO.Path]::Combine($root.FullName, 'fixture')) 'Rustide synthetic project v1'
 $source = New-Item -ItemType Directory -Path ([IO.Path]::Combine($project.FullName, 'src'))
 $config = New-Item -ItemType Directory -Path ([IO.Path]::Combine($project.FullName, 'config'))

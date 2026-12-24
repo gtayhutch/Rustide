@@ -8,6 +8,9 @@ use super::{Error, Key, Target, Workbench};
 use crate::workspace::CloseRequest;
 
 const LIMIT: usize = 4;
+// File, Edit, Find, compact F1 and six units of clearance.
+pub(super) const COMPACT_MENUS: u32 = 50 + 52 + 56 + 46 + 6;
+pub(super) const REVIEW_WIDTH: u32 = 78;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabDecision {

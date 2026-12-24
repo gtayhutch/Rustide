@@ -1,6 +1,7 @@
 //! Ordered practice input. Only an acknowledged page can replace the frame.
 mod clipboard;
 mod project;
+mod review;
 mod simulation;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ use winit::{
 };
 
 pub(super) enum Reply {
+    Agent(Box<review::Report>),
     Search(
         Box<SourcePage>,
         Option<rustide_editor::workspace::SearchTicket>,
@@ -35,6 +37,7 @@ pub(super) enum Reply {
 }
 
 enum Request {
+    Agent(Box<review::Op>),
     Search(
         Box<rustide_editor::workbench::TabRequest>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -211,6 +214,15 @@ impl Host {
 
     pub fn stream(&mut self, el: &winit::event_loop::ActiveEventLoop, client: &Client) {
         use winit::event_loop::ControlFlow;
+        if self.project() {
+            el.set_control_flow(
+                self.files
+                    .review
+                    .deadline()
+                    .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+            );
+            return;
+        }
         let Some(stream) = self.stream.as_mut() else {
             return;
         };
@@ -243,6 +255,7 @@ impl Host {
     pub fn begin_close(&mut self, ui: &mut Workbench<'_>) -> bool {
         self.cancel_clipboard(ui);
         if self.project() {
+            self.files.review.dismiss(ui);
             ui.cancel_composition();
             self.files.cancel_scan();
             self.files.pending = None;
@@ -317,6 +330,9 @@ impl Host {
         ui: &mut Workbench<'_>,
         text: &mut Text,
     ) -> bool {
+        if self.project() && self.review_input(event, controls, ui) {
+            return true;
+        }
         if self.project() && self.file_input(event, controls, ui) {
             return true;
         }
@@ -439,6 +455,7 @@ impl Host {
         let continue_quit = self.files.quit && self.files.retiring;
         self.files.received();
         match reply {
+            Reply::Agent(report) => self.files.review.receive(*report, ui, self.closing),
             Reply::Search(..) => return Err("unresolved search"),
             Reply::Closed => self.files.closed = true,
             Reply::Clipboard(result) => {

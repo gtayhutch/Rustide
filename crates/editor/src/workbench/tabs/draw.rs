@@ -1,4 +1,4 @@
-use super::{Entry, TabDecision, Tabs};
+use super::{COMPACT_MENUS, Entry, REVIEW_WIDTH, TabDecision, Tabs};
 use crate::workbench::theme::{GREEN, INK, PEACH, SELECTED, Swatch};
 use crate::workbench::{Font, Frame, Item, Rect, Target};
 
@@ -46,8 +46,11 @@ impl Tabs {
         // Leave room for File, Edit, Find and F1 when each tab can still
         // show a short name, its dirty marker and the entire close target.
         let available = w - start - 6;
-        let reserve = if menus && available >= n * 128 + 210 {
-            210
+        let room = available.saturating_sub(n * 128);
+        let reserve = if menus && room >= COMPACT_MENUS + REVIEW_WIDTH {
+            COMPACT_MENUS + REVIEW_WIDTH
+        } else if menus && room >= COMPACT_MENUS {
+            COMPACT_MENUS
         } else {
             0
         };

@@ -29,7 +29,10 @@ fn focus(tree: &TreeUpdate) -> &Node {
 }
 
 impl View {
-    fn session<T: Send + 'static>(&self, f: impl FnOnce(&mut Session) -> T + Send + 'static) -> T {
+    pub(super) fn session<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Session) -> T + Send + 'static,
+    ) -> T {
         self.worker
             .submit(f)
             .unwrap()

@@ -1,5 +1,6 @@
 use super::*;
 mod keyboard;
+mod review;
 mod verification;
 mod workspace;
 
@@ -118,6 +119,7 @@ impl View {
             .complete_search(resolve(&self.worker, request).unwrap());
         self.commands.received();
         match reply {
+            Reply::Agent(report) => self.commands.review.receive(*report, &mut self.ui, false),
             Reply::Page(page) => self.ui.set_source(*page),
             Reply::Closed => {
                 self.worker.shutdown().unwrap();
@@ -315,7 +317,12 @@ fn project_menus_fit_minimum_window_and_hold_no_authority_after_resize() {
     let project = files.0.join("project");
     let mut view = View::new(RecoveryWorker::start(&project, files.0.join("home")).unwrap());
     view.ui.resize(480, 320).unwrap();
-    for key in [Key::FileMenu, Key::EditMenu, Key::FindMenu] {
+    for key in [
+        Key::FileMenu,
+        Key::EditMenu,
+        Key::FindMenu,
+        Key::Agent(rustide_editor::workbench::review::Choice::Open),
+    ] {
         assert!(
             view.ui
                 .frame()

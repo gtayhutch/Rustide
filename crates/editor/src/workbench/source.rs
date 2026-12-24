@@ -219,6 +219,8 @@ impl Workbench<'_> {
     /// Publish serialized worker replies in order. Retire the old diagram,
     /// prompt, gestures and pending paint before accepting source input.
     pub fn set_source(&mut self, page: SourcePage) {
+        self.agent = None;
+        self.agent_choice = None;
         self.facts = None;
         #[cfg(feature = "local-files")]
         {

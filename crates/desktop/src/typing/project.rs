@@ -94,6 +94,7 @@ fn search(
 
 fn resolve(worker: &RecoveryWorker, request: Request) -> Result<Reply, &'static str> {
     match request {
+        Request::Agent(op) => super::review::resolve(worker, *op),
         Request::Search(req, cancel) => search(worker, *req, &cancel),
         Request::Type(req) => Ok(match worker::prepare(worker, &req, false, true) {
             Ok(page) => Reply::Page(Box::new(page)),
@@ -186,6 +187,7 @@ fn retain_drafts(worker: &RecoveryWorker) -> Result<(), &'static str> {
 
 #[derive(Default)]
 pub(super) struct Commands {
+    pub(super) review: super::review::Controller,
     pub(super) quit: bool,
     pub(super) retiring: bool,
     scan: Option<Arc<AtomicBool>>,
@@ -278,6 +280,10 @@ impl Commands {
     }
 
     fn collect(&mut self, ui: &mut Workbench<'_>) {
+        if let Some(choice) = ui.take_review_choice() {
+            self.review.choose(choice, ui);
+            return;
+        }
         if let Some(request) = ui.take_tab_request() {
             if matches!(request.action(), TabAction::Edit(_, Action::FindInFiles)) {
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -303,7 +309,7 @@ impl Commands {
         }
     }
 
-    fn dispatch(&mut self, ui: &mut Workbench<'_>, input: Input) -> Result<(), Error> {
+    pub(super) fn dispatch(&mut self, ui: &mut Workbench<'_>, input: Input) -> Result<(), Error> {
         let deciding = matches!(ui.frame().focus(), Some(Target::Decision(_)));
         let pending = ui.capture(input)?;
         ui.dispatch(pending)?;
@@ -346,6 +352,7 @@ fn shortcut(key: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
         return None;
     };
     match (c.as_str(), keys.shift_key()) {
+        ("r" | "R", true) => Some(Key::Agent(rustide_editor::workbench::review::Choice::Open)),
         ("p" | "P", true) => Some(Key::ShowPalette),
         ("f" | "F", false) => Some(Key::Find),
         ("f" | "F", true) => Some(Key::FindInFiles),
@@ -361,7 +368,7 @@ fn shortcut(key: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
     }
 }
 
-fn modal(key: &Logical, shift: bool, repeat: bool) -> Option<Key> {
+pub(super) fn modal(key: &Logical, shift: bool, repeat: bool) -> Option<Key> {
     use NamedKey as N;
     Some(match key {
         Logical::Named(N::Escape) if !repeat => Key::Escape,
@@ -537,6 +544,11 @@ impl Host {
     }
 
     pub(super) fn drive_files(&mut self, ui: &mut Workbench<'_>) -> Result<bool, &'static str> {
+        // begin_close discards review actions but may queue a focus release.
+        // Its refreshed source must arrive before we present a close prompt.
+        if self.files.request.is_none() {
+            self.files.request = self.files.review.poll(ui, std::time::Instant::now());
+        }
         if self.files.request.is_none() {
             let result = if let Some((key, text)) = &self.files.pending {
                 if matches!(key, Key::Find | Key::FindInFiles | Key::ShowPalette) {
@@ -562,6 +574,9 @@ impl Host {
             }
             if self.files.pending.take().is_none() {
                 self.closing = false;
+            }
+            if self.files.request.is_none() {
+                self.files.request = self.files.review.poll(ui, std::time::Instant::now());
             }
         }
         if let Some(request) = self.files.request.take() {

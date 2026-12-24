@@ -303,7 +303,12 @@ fn tab_limit_refuses_the_fifth_file_without_evicting_an_edit() {
     }
     v.ui.resize(1040, 610).unwrap();
     v.paint();
-    for key in [Key::FileMenu, Key::EditMenu, Key::FindMenu] {
+    for key in [
+        Key::FileMenu,
+        Key::EditMenu,
+        Key::FindMenu,
+        Key::Agent(rustide_editor::workbench::review::Choice::Open),
+    ] {
         assert!(
             v.ui.frame()
                 .items()
