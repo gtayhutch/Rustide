@@ -649,11 +649,12 @@ impl<'a> Workbench<'a> {
         use Key::*;
         #[cfg(feature = "local-files")]
         if let Board(choice) = key {
-            if choice == board::Control::Open
-                && self.frame.source_focused()
-                && self.is_typing_view()
-            {
-                self.board = Some(board::Screen::Load);
+            if self.frame.source_focused() && self.is_typing_view() {
+                match choice {
+                    board::Control::Open => self.board = Some(board::Screen::Load),
+                    board::Control::Diagram => self.open_diagram(),
+                    _ => {}
+                }
             }
             return None;
         }

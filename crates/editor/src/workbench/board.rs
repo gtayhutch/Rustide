@@ -1,5 +1,6 @@
 //! A detached planning view. Only an explicit board save hands the working
 //! copy to the host. Source edits and review approvals never enter this path.
+pub mod diagram;
 mod draw;
 mod form;
 mod map;
@@ -13,6 +14,12 @@ use draw::Grid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Control {
+    Diagram,
+    Pick(crate::workspace::diagram::DiagramItem),
+    Evidence,
+    ShowSource,
+    Refresh,
+    Reset,
     Open,
     Card(TaskId),
     Editor,
@@ -52,6 +59,7 @@ pub enum Request {
 }
 
 pub(super) enum Screen {
+    Diagram(Box<diagram::Screen>),
     Load,
     Publish(Box<Plan>, Resume),
     Waiting(Option<Resume>),
@@ -83,6 +91,7 @@ struct Drag {
 
 pub(super) struct Board {
     plan: Box<Plan>,
+    sample: bool,
     map: Option<map::View>,
     selected: TaskId,
     page: Page,
@@ -127,7 +136,7 @@ impl Workbench<'_> {
 
     /// The coordinator serializes one job at a time. On a refused publish
     /// it returns the working copy for inspection, never an automatic retry.
-    pub fn board_reply(&mut self, plan: Option<Box<Plan>>, failed: bool) {
+    pub fn board_reply(&mut self, plan: Option<Box<Plan>>, failed: bool, sample: bool) {
         let Some(Screen::Waiting(previous)) = self.board else {
             return;
         };
@@ -146,6 +155,7 @@ impl Workbench<'_> {
                     });
                 let mut b = Box::new(Board {
                     plan,
+                    sample,
                     map: None,
                     selected,
                     page: Page::Grid,
@@ -168,6 +178,10 @@ impl Workbench<'_> {
     }
 
     pub(super) fn cancel_board_action(&mut self) -> bool {
+        if let Some(Screen::Diagram(d)) = &mut self.board {
+            d.cancel();
+            return true;
+        }
         let Some(Screen::Active(board)) = &mut self.board else {
             return false;
         };
@@ -178,6 +192,12 @@ impl Workbench<'_> {
     /// Dirty planning state has its own decision before the editor can close.
     pub fn board_allows_close(&mut self) -> bool {
         match &mut self.board {
+            Some(Screen::Diagram(d)) => {
+                let ok = d.close();
+                self.pressed = None;
+                self.refresh();
+                return ok;
+            }
             Some(Screen::Active(board)) if matches!(board.page, Page::New(_)) => {
                 if let Page::New(draft) = &mut board.page {
                     draft.message = "Finish or cancel this form before closing.";
@@ -206,6 +226,16 @@ impl Workbench<'_> {
         if point.is_none() && self.board.is_some() {
             self.pressed = None;
         }
+        if let Some(Screen::Diagram(d)) = &mut self.board {
+            let changed = d.motion(
+                self.frame.size(),
+                point.filter(|_| self.frame.stamp().is_ok()),
+            );
+            if changed {
+                self.refresh();
+            }
+            return changed;
+        }
         let Some(Screen::Active(board)) = &mut self.board else {
             return false;
         };
@@ -226,6 +256,13 @@ impl Workbench<'_> {
     }
 
     pub(super) fn board_input(&mut self, input: Input, held: Option<Target>) {
+        if let Some(Screen::Diagram(d)) = &mut self.board {
+            self.pressed = d.input(&self.frame, input, held);
+            if self.pressed.is_none() {
+                self.refresh();
+            }
+            return;
+        }
         let action = match input {
             Input::Press { x, y } => {
                 let target = self.frame.hit(x, y);
@@ -545,7 +582,7 @@ impl Board {
             self.details();
         } else if !self.failed {
             if choice == Some(Save) || input == Input::Key(Key::Save) {
-                if self.dirty || self.plan.generation() == 0 {
+                if self.dirty || self.sample {
                     self.cancel();
                     return Effect::Save;
                 }

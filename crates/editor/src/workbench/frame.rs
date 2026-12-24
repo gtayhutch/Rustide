@@ -172,6 +172,10 @@ pub struct Frame {
     pub(super) panes: [PaneLayout; 2],
     pub(super) divider: Divider,
     pub(super) items: Vec<Item>,
+    // Pointer tolerance around diagram strokes is not a set of controls.
+    // The outline owns keyboard focus and the accessible relationship.
+    #[cfg(feature = "local-files")]
+    pub(super) routes: Vec<([Rect; 3], Target)>,
     tiles: Vec<Tile>,
     labels: Vec<Label>,
 }
@@ -213,6 +217,8 @@ impl Frame {
             panes: layout::panes(width, height, divider.position),
             divider,
             items: Vec::new(),
+            #[cfg(feature = "local-files")]
+            routes: Vec::new(),
             tiles: Vec::new(),
             labels: Vec::new(),
         })
@@ -251,6 +257,8 @@ impl Frame {
         }
         self.focus = focus;
         self.items.clear();
+        #[cfg(feature = "local-files")]
+        self.routes.clear();
         self.tiles.clear();
         self.labels.clear();
     }
@@ -306,11 +314,23 @@ impl Frame {
         if !self.display.ready() {
             return None;
         }
-        self.items
+        let target = self
+            .items
             .iter()
             .rev()
             .find(|r| r.bounds.contains(x, y))
-            .map(|r| r.target)
+            .map(|r| r.target)?;
+        #[cfg(feature = "local-files")]
+        if target == Target::Command(super::Key::Board(super::board::Control::Canvas))
+            && let Some((_, edge)) = self
+                .routes
+                .iter()
+                .rev()
+                .find(|(path, _)| path.iter().any(|r| r.contains(x, y)))
+        {
+            return Some(*edge);
+        }
+        Some(target)
     }
 
     pub(super) fn capture(&self, input: Input) -> Result<Pending, Error> {

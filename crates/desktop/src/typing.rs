@@ -1,6 +1,7 @@
 //! Ordered practice input. Only an acknowledged page can replace the frame.
 mod board;
 mod clipboard;
+mod diagram;
 mod project;
 mod review;
 mod simulation;
@@ -24,7 +25,8 @@ use winit::{
 };
 
 pub(super) enum Reply {
-    Board(Option<Box<rustide_editor::planning::Plan>>, bool),
+    Board(Option<Box<rustide_editor::planning::Plan>>, bool, bool),
+    Diagram(Option<Box<rustide_editor::workbench::board::diagram::Scene>>),
     Agent(Box<review::Report>),
     Search(
         Box<SourcePage>,
@@ -39,6 +41,7 @@ pub(super) enum Reply {
 }
 
 enum Request {
+    Diagram(rustide_editor::workbench::board::diagram::Job),
     Board(rustide_editor::workbench::board::Request),
     Agent(Box<review::Op>),
     Search(
@@ -259,6 +262,9 @@ impl Host {
         if self.project() && !ui.board_allows_close() {
             return true;
         }
+        if let Some(job) = ui.diagram_request() {
+            self.files.queue_diagram(job);
+        }
         self.cancel_clipboard(ui);
         if self.project() {
             self.files.review.dismiss(ui);
@@ -464,7 +470,8 @@ impl Host {
         let continue_quit = self.files.quit && self.files.retiring;
         self.files.received();
         match reply {
-            Reply::Board(plan, failed) => ui.board_reply(plan, failed),
+            Reply::Board(plan, failed, sample) => ui.board_reply(plan, failed, sample),
+            Reply::Diagram(scene) => ui.diagram_reply(scene),
             Reply::Agent(report) => self.files.review.receive(*report, ui, self.closing),
             Reply::Search(..) => return Err("unresolved search"),
             Reply::Closed => self.files.closed = true,

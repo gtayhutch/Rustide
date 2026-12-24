@@ -96,6 +96,7 @@ impl Screen {
         f.fill(Rect::new(0, 0, w, h), 0, PAPER);
         f.fill(Rect::new(0, 0, w, 60), 0, INK);
         match self {
+            Self::Diagram(d) => d.draw(f, active),
             Self::Active(b) => match b.page {
                 Page::Grid if b.map.is_some() => b.draw_map(f, active),
                 Page::Convert(id) => b.draw_convert(f, id),
@@ -152,7 +153,7 @@ impl Board {
             "Save failed"
         } else if self.dirty {
             "Unsaved"
-        } else if self.plan.generation() == 0 {
+        } else if self.sample {
             "Sample"
         } else {
             "Saved"
@@ -197,7 +198,7 @@ impl Board {
                 format!("{} cards   /   Ctrl+M   Mind map", self.plan.tasks().len()),
             );
         }
-        if !self.failed && (self.dirty || self.plan.generation() == 0) {
+        if !self.failed && (self.dirty || self.sample) {
             button(
                 f,
                 Rect::new(w - 222, 13, 112, 34),

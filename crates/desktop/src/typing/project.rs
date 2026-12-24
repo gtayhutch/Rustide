@@ -94,6 +94,7 @@ fn search(
 
 fn resolve(worker: &RecoveryWorker, request: Request) -> Result<Reply, &'static str> {
     match request {
+        Request::Diagram(job) => super::diagram::resolve(worker, job),
         Request::Board(job) => super::board::resolve(worker, job),
         Request::Agent(op) => super::review::resolve(worker, *op),
         Request::Search(req, cancel) => search(worker, *req, &cancel),
@@ -280,7 +281,15 @@ impl Commands {
         self.saving = false;
     }
 
+    pub(super) fn queue_diagram(&mut self, job: rustide_editor::workbench::board::diagram::Job) {
+        self.request = Some(Request::Diagram(job));
+    }
+
     fn collect(&mut self, ui: &mut Workbench<'_>) {
+        if let Some(job) = ui.diagram_request() {
+            self.queue_diagram(job);
+            return;
+        }
         if let Some(job) = ui.board_request() {
             self.request = Some(Request::Board(job));
             return;
@@ -358,6 +367,9 @@ fn shortcut(key: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
     };
     match (c.as_str(), keys.shift_key()) {
         ("b" | "B", true) => Some(Key::Board(rustide_editor::workbench::board::Control::Open)),
+        ("d" | "D", true) => Some(Key::Board(
+            rustide_editor::workbench::board::Control::Diagram,
+        )),
         ("r" | "R", true) => Some(Key::Agent(rustide_editor::workbench::review::Choice::Open)),
         ("p" | "P", true) => Some(Key::ShowPalette),
         ("f" | "F", false) => Some(Key::Find),

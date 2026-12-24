@@ -277,6 +277,18 @@ impl Session {
         Ok(())
     }
 
+    /// Publish only the working copy shown with this exact current graph.
+    /// An intervening focus change, edit or disk conflict retires the action.
+    pub fn save_diagram_plan(
+        &mut self,
+        view: &DiagramView,
+        plan: &mut Plan,
+    ) -> Result<(), PlanError> {
+        self.check_diagram_plan(view, plan)?;
+        self.file(view.tab.id())?.check_disk()?;
+        self.save_plan(plan)
+    }
+
     /// Save an explicit planning reference to the currently selected service.
     /// An edge or a candidate alone cannot create a link.
     pub fn link_diagram_service(

@@ -12,7 +12,7 @@ use winit::{
 
 // Only the explicit Board command can prepare this sample. No plan is
 // published on opening, and no sample task starts a review or opens a file.
-fn load(s: &mut Session) -> Result<Box<Plan>, PlanError> {
+fn load(s: &mut Session) -> Result<(Box<Plan>, bool), PlanError> {
     let mut p = s.plan()?;
     if p.has_interrupted_write() {
         return Err(PlanError::RecoveryRequired);
@@ -20,7 +20,9 @@ fn load(s: &mut Session) -> Result<Box<Plan>, PlanError> {
     if p.needs_migration() {
         return Err(PlanError::MigrationRequired);
     }
-    if p.generation() == 0 && p.tasks().is_empty() {
+    // A saved service annotation may predate the very first board visit.
+    let sample = p.tasks().is_empty();
+    if sample {
         for (stage, title, goal, check) in [
             (
                 Stage::Backlog,
@@ -81,16 +83,19 @@ fn load(s: &mut Session) -> Result<Box<Plan>, PlanError> {
             }
         }
     }
-    Ok(Box::new(p))
+    Ok((Box::new(p), sample))
 }
 
 pub(super) fn resolve(worker: &RecoveryWorker, job: Request) -> Result<Reply, &'static str> {
     worker
         .submit(move |s| match job {
-            Request::Load => Reply::Board(load(s).ok(), false),
+            Request::Load => match load(s) {
+                Ok((plan, sample)) => Reply::Board(Some(plan), false, sample),
+                Err(_) => Reply::Board(None, false, false),
+            },
             Request::Save(mut p) => {
                 let failed = s.save_plan(&mut p).is_err();
-                Reply::Board(Some(p), failed)
+                Reply::Board(Some(p), failed, false)
             }
         })
         .map_err(|_| "planning worker unavailable")?
@@ -103,6 +108,15 @@ fn key(logical: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
         return None;
     }
     use rustide_editor::workbench::board::Control as C;
+    if keys.is_empty() {
+        match logical {
+            Logical::Named(winit::keyboard::NamedKey::F5) => return Some(Key::Board(C::Refresh)),
+            Logical::Named(winit::keyboard::NamedKey::F12) => {
+                return Some(Key::Board(C::ShowSource));
+            }
+            _ => {}
+        }
+    }
     if keys == ModifiersState::CONTROL
         && let Logical::Character(c) = logical
     {
@@ -112,6 +126,7 @@ fn key(logical: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
             "t" | "T" => C::Convert,
             "p" | "P" => C::Place,
             "l" | "L" => C::Link,
+            "r" | "R" => C::Reset,
             "0" => C::Center,
             "=" | "+" => C::ZoomIn,
             "-" => C::ZoomOut,

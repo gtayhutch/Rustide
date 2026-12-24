@@ -53,9 +53,10 @@ impl SourcePane {
         }
         let y = h - 36;
         f.fill(Rect::new(0, y, w, 36), 0, INK);
-        let compact = w < 590;
+        let planning = cfg!(feature = "local-files") && self.editor() && !self.searching();
+        let compact = w < 590 || (planning && w < 650);
         f.label(
-            Rect::new(16, y, if compact { 153 } else { 224 }, 36),
+            Rect::new(16, y, if compact { 134 } else { 214 }, 36),
             Font::Caption,
             ON_DARK,
             if compact {
@@ -64,8 +65,6 @@ impl SourcePane {
                 format!("Line {}   ·   Byte {}", at.row + 1, at.at - at.start + 1)
             },
         );
-        let board_at_side =
-            cfg!(feature = "local-files") && self.editor() && !self.searching() && w < 1021;
         if self.editor() && !self.searching() {
             let mut button = |x, width, label: &str, key| {
                 let b = Rect::new(x, y + 4, width, 28);
@@ -90,10 +89,17 @@ impl SourcePane {
             }
             #[cfg(feature = "local-files")]
             button(
-                if board_at_side { w - 226 } else { 591 },
+                if w < 986 { w - 326 } else { 591 },
                 80,
                 "Board",
                 Key::Board(crate::workbench::board::Control::Open),
+            );
+            #[cfg(feature = "local-files")]
+            button(
+                if w < 986 { w - 238 } else { 679 },
+                92,
+                "Diagram",
+                Key::Board(crate::workbench::board::Control::Diagram),
             );
         } else if w >= 986 {
             f.label(
@@ -121,11 +127,14 @@ impl SourcePane {
         } else {
             f.launcher();
         }
+        if planning && w < 620 {
+            return;
+        }
         f.label(
-            if compact && board_at_side {
-                Rect::new(172, y, w - 402, 36)
-            } else if board_at_side {
-                Rect::new(w - 346, y, 116, 36)
+            if planning && w < 986 {
+                Rect::new(w - 406, y, 76, 36)
+            } else if planning {
+                Rect::new(w - 209, y, 70, 36)
             } else if compact {
                 Rect::new(172, y, w - 320, 36)
             } else {
@@ -133,7 +142,7 @@ impl SourcePane {
             },
             Font::Caption,
             PAPER,
-            if compact || board_at_side {
+            if compact || planning {
                 format!("{}–{}", pane.visible().start + 1, pane.visible().end)
             } else {
                 format!(

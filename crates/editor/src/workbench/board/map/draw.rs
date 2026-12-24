@@ -1,4 +1,5 @@
 use super::{Board, Control, NodeId, Plan, View, pane};
+use crate::workbench::canvas::{connector, intersects};
 use crate::workbench::{
     Font, Frame, Item, Rect,
     board::draw::{TRACK, button},
@@ -42,7 +43,7 @@ impl Board {
             "Save failed"
         } else if self.dirty {
             "Unsaved"
-        } else if p.generation() == 0 {
+        } else if self.sample {
             "Sample"
         } else {
             "Saved"
@@ -78,7 +79,7 @@ impl Board {
                     CHROME_BUTTON,
                 );
             }
-            if self.dirty || p.generation() == 0 {
+            if self.dirty || self.sample {
                 button(f, Rect::new(w - 162, 13, 67, 34), Save, "Save", GREEN);
             }
             if source.is_none() {
@@ -368,7 +369,7 @@ impl View {
                 if highlight(l) == highlighted
                     && let (Some(&a), Some(&b)) = (visible.get(&l.from()), visible.get(&l.to()))
                 {
-                    connector(f, a, b, if highlighted { ACCENT } else { LINE });
+                    let _ = connector(f, a, b, if highlighted { ACCENT } else { LINE }, &[]);
                 }
             }
         }
@@ -447,52 +448,6 @@ impl View {
                 ),
                 selected: active,
             });
-        }
-    }
-}
-
-fn intersects(a: Rect, b: Rect) -> bool {
-    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-}
-
-// Orthogonal segments terminate at the receiving box. All endpoints
-// are inside the pane, including at the minimum zoom and client size.
-fn connector(f: &mut Frame, a: Rect, b: Rect, color: Swatch) {
-    let (x, y) = (a.x + a.width / 2, a.y + a.height / 2);
-    let (u, v) = (b.x + b.width / 2, b.y + b.height / 2);
-    let horizontal = x.abs_diff(u) >= a.width;
-    let mut line = |x: u32, y: u32, u: u32, v: u32| {
-        f.fill(
-            Rect::new(x.min(u), y.min(v), x.abs_diff(u) + 2, y.abs_diff(v) + 2),
-            0,
-            color,
-        )
-    };
-    if horizontal {
-        let mid = (x + u) / 2;
-        line(x, y, mid, y);
-        line(mid, y, mid, v);
-        line(mid, v, u, v);
-        for i in 0..5 {
-            let tip = if x < u {
-                b.x - 2 - i
-            } else {
-                b.x + b.width + i
-            };
-            line(tip, v - i, tip, v + i);
-        }
-    } else {
-        let mid = (y + v) / 2;
-        line(x, y, x, mid);
-        line(x, mid, u, mid);
-        line(u, mid, u, v);
-        for i in 0..5 {
-            let tip = if y < v {
-                b.y - 2 - i
-            } else {
-                b.y + b.height + i
-            };
-            line(u - i, tip, u + i, tip);
         }
     }
 }

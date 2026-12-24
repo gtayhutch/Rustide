@@ -23,6 +23,12 @@ impl Workbench<'_> {
         if self.frame.stamp().is_err() {
             return;
         }
+        if let Some(Screen::Diagram(d)) = &mut self.board {
+            d.erase(selectable);
+            self.pressed = None;
+            self.refresh();
+            return;
+        }
         let Some(Screen::Active(b)) = &mut self.board else {
             return;
         };

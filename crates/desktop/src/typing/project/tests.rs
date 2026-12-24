@@ -1,5 +1,6 @@
 use super::*;
 mod board;
+mod diagram;
 mod keyboard;
 mod review;
 mod verification;
@@ -16,7 +17,14 @@ fn workspace_shortcuts_are_explicit_and_do_not_consume_altgr() {
         assert_eq!(shortcut(&key, ctrl, true), None);
     }
     let keys = ModifiersState::CONTROL | ModifiersState::SHIFT;
-    for (name, command) in [("e", Key::Explorer), ("f", Key::FindInFiles)] {
+    for (name, command) in [
+        ("e", Key::Explorer),
+        ("f", Key::FindInFiles),
+        (
+            "d",
+            Key::Board(rustide_editor::workbench::board::Control::Diagram),
+        ),
+    ] {
         let key = Logical::Character(name.into());
         assert_eq!(shortcut(&key, keys, false), Some(command));
         assert_eq!(shortcut(&key, keys | ModifiersState::ALT, false), None);
@@ -120,7 +128,8 @@ impl View {
             .complete_search(resolve(&self.worker, request).unwrap());
         self.commands.received();
         match reply {
-            Reply::Board(plan, failed) => self.ui.board_reply(plan, failed),
+            Reply::Board(plan, failed, sample) => self.ui.board_reply(plan, failed, sample),
+            Reply::Diagram(scene) => self.ui.diagram_reply(scene),
             Reply::Agent(report) => self.commands.review.receive(*report, &mut self.ui, false),
             Reply::Page(page) => self.ui.set_source(*page),
             Reply::Closed => {

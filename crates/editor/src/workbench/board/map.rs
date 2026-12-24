@@ -323,7 +323,7 @@ impl Board {
                     m.camera
                         .translate(m.camera.center, i32::from(dx) * 80, i32::from(dy) * 80)
             }
-            Some(Save) if !self.failed && (self.dirty || p.generation() == 0) => {
+            Some(Save) if !self.failed && (self.dirty || self.sample) => {
                 m.cancel(p);
                 return Effect::Save;
             }

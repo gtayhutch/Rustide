@@ -219,6 +219,10 @@ impl Workbench<'_> {
     /// Publish serialized worker replies in order. Retire the old diagram,
     /// prompt, gestures and pending paint before accepting source input.
     pub fn set_source(&mut self, page: SourcePage) {
+        #[cfg(feature = "local-files")]
+        if matches!(self.board, Some(super::board::Screen::Diagram(_))) {
+            self.board = None;
+        }
         self.agent = None;
         self.agent_choice = None;
         self.facts = None;
