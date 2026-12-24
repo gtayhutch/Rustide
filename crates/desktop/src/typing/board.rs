@@ -102,15 +102,39 @@ fn key(logical: &Logical, keys: ModifiersState, repeat: bool) -> Option<Key> {
     if repeat {
         return None;
     }
+    use rustide_editor::workbench::board::Control as C;
     if keys == ModifiersState::CONTROL
-        && matches!(logical,Logical::Character(c) if c.eq_ignore_ascii_case("n"))
+        && let Logical::Character(c) = logical
     {
-        return Some(Key::Board(rustide_editor::workbench::board::Control::New));
+        return Some(Key::Board(match c.as_str() {
+            "m" | "M" => C::Map,
+            "n" | "N" => C::New,
+            "t" | "T" => C::Convert,
+            "p" | "P" => C::Place,
+            "l" | "L" => C::Link,
+            "0" => C::Center,
+            "=" | "+" => C::ZoomIn,
+            "-" => C::ZoomOut,
+            "s" | "S" => return Some(Key::Save),
+            _ => return None,
+        }));
     }
-    if keys == ModifiersState::CONTROL
-        && matches!(logical,Logical::Character(c) if c.eq_ignore_ascii_case("s"))
-    {
-        return Some(Key::Save);
+    if keys == ModifiersState::SHIFT || keys == ModifiersState::CONTROL {
+        use winit::keyboard::NamedKey as N;
+        let delta = match logical {
+            Logical::Named(N::ArrowUp) => Some((0, -1)),
+            Logical::Named(N::ArrowDown) => Some((0, 1)),
+            Logical::Named(N::ArrowLeft) => Some((-1, 0)),
+            Logical::Named(N::ArrowRight) => Some((1, 0)),
+            _ => None,
+        };
+        if let Some((x, y)) = delta {
+            return Some(Key::Board(if keys.shift_key() {
+                C::Nudge(x, y)
+            } else {
+                C::Pan(x, y)
+            }));
+        }
     }
     if keys.is_empty()
         || keys == ModifiersState::SHIFT
@@ -174,4 +198,38 @@ impl Host {
         }
         true
     }
+}
+
+#[test]
+fn map_shortcuts_leave_altgr_and_repeated_actions_alone() {
+    use rustide_editor::workbench::board::Control;
+    use winit::keyboard::NamedKey;
+    let ctrl = ModifiersState::CONTROL;
+    for (letter, c) in [
+        ("m", Control::Map),
+        ("l", Control::Link),
+        ("t", Control::Convert),
+        ("p", Control::Place),
+        ("0", Control::Center),
+        ("=", Control::ZoomIn),
+        ("-", Control::ZoomOut),
+    ] {
+        let logical = Logical::Character(letter.into());
+        assert_eq!(key(&logical, ctrl, false), Some(Key::Board(c)));
+        assert_eq!(key(&logical, ctrl | ModifiersState::ALT, false), None);
+        assert_eq!(key(&logical, ctrl, true), None);
+    }
+    let right = Logical::Named(NamedKey::ArrowRight);
+    assert_eq!(
+        key(&right, ctrl, false),
+        Some(Key::Board(Control::Pan(1, 0)))
+    );
+    assert_eq!(
+        key(&right, ModifiersState::SHIFT, false),
+        Some(Key::Board(Control::Nudge(1, 0)))
+    );
+    assert_eq!(
+        key(&right, ModifiersState::empty(), false),
+        Some(Key::Right)
+    );
 }

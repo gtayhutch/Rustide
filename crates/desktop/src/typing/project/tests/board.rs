@@ -1,4 +1,5 @@
 use super::*;
+mod map;
 
 #[test]
 fn opening_the_board_is_an_explicit_non_repeating_command() {

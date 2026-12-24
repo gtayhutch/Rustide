@@ -13,6 +13,7 @@ const FIELDS: [&str; 4] = ["Title", "Goal", "Check 1", "Check 2"];
 #[derive(Default)]
 pub(super) struct Draft {
     text: [String; 4],
+    pub(super) link: bool,
     pub(super) message: &'static str,
 }
 
@@ -43,12 +44,17 @@ impl Workbench<'_> {
 }
 
 impl Board {
-    pub(super) fn form_input(&mut self, input: Input, choice: Option<Control>) {
+    pub(super) fn form_input(&mut self, input: Input, choice: Option<Control>, size: (u32, u32)) {
         use Control::*;
         let Page::New(draft) = &mut self.page else {
             return;
         };
-        let order = [Field(0), Field(1), Field(2), Field(3), Create, Back];
+        let fields = draft.labels(self.map.is_some());
+        let order: &[_] = match fields.len() {
+            1 => &[Field(0), Create, Back],
+            2 => &[Field(0), Field(1), Create, Back],
+            _ => &[Field(0), Field(1), Field(2), Field(3), Create, Back],
+        };
         if let Input::Text(c) = input {
             if let Field(i) = self.focus {
                 let value = &mut draft.text[i];
@@ -75,13 +81,38 @@ impl Board {
             return;
         }
         match choice {
-            Some(Back) => self.grid(),
-            Some(Field(i)) if i < FIELDS.len() => {
+            Some(Back) => {
+                self.cancel();
+                self.grid();
+            }
+            Some(Field(i)) if i < fields.len() => {
                 self.focus = if input == Input::Key(Key::Enter) {
                     order[i + 1]
                 } else {
                     Field(i)
                 };
+            }
+            Some(Create) if self.map.is_some() => {
+                let link = draft.link;
+                let [title, body, ..] = &draft.text;
+                if title.trim().is_empty() {
+                    draft.message = if link {
+                        "Enter a label."
+                    } else {
+                        "Enter a title."
+                    };
+                    self.focus = Field(0);
+                    return;
+                }
+                let Some(map) = &mut self.map else { return };
+                match map.create(&mut self.plan, link, title, body) {
+                    Ok(()) => {
+                        self.dirty = true;
+                        map.reveal(&self.plan, size);
+                        self.grid();
+                    }
+                    Err(msg) => draft.message = msg,
+                }
             }
             Some(Create) => {
                 let [title, goal, one, two] = &draft.text;
@@ -115,18 +146,49 @@ impl Board {
 }
 
 impl Draft {
-    pub(super) fn draw(&self, f: &mut Frame, focus: Control) {
+    pub(super) fn link() -> Self {
+        Self {
+            link: true,
+            ..Self::default()
+        }
+    }
+    fn labels(&self, map: bool) -> &'static [&'static str] {
+        if self.link {
+            &["Label"]
+        } else if map {
+            &["Title", "Body"]
+        } else {
+            &FIELDS
+        }
+    }
+
+    pub(super) fn draw(&self, f: &mut Frame, focus: Control, map: bool) {
+        let (heading, hint, action) = if self.link {
+            (
+                "Connect nodes",
+                "Enter a directed link label. Tab moves to Connect.",
+                "Connect",
+            )
+        } else if map {
+            (
+                "New note",
+                "Title required. The optional body becomes the task goal.",
+                "Add note",
+            )
+        } else {
+            (
+                "New card   /   Backlog",
+                "Title and goal required. Checks optional. Tab moves between fields.",
+                "Create card",
+            )
+        };
+        let fields = self.labels(map);
         let (w, h) = f.size();
         let width = (w - 32).min(850);
         let x = (w - width) / 2;
-        f.label(
-            Rect::new(x, 0, width, 60),
-            Font::Heading,
-            PAPER,
-            "New card   /   Backlog",
-        );
+        f.label(Rect::new(x, 0, width, 60), Font::Heading, PAPER, heading);
         let step = ((h - 148) / 4).min(62);
-        for (i, &label) in FIELDS.iter().enumerate() {
+        for (i, &label) in fields.iter().enumerate() {
             let y = 67 + i as u32 * step;
             let b = Rect::new(x + 83, y, width - 83, step - 5);
             let c = Control::Field(i);
@@ -162,13 +224,13 @@ impl Draft {
                 selected: focus == c,
             });
         }
-        let y = 67 + 4 * step;
+        let y = 67 + fields.len() as u32 * step;
         f.label(
             Rect::new(x, y, width, 25),
             Font::Caption,
             INK,
             if self.message.is_empty() {
-                "Title and goal required. Checks optional. Tab moves between fields."
+                hint
             } else {
                 self.message
             },
@@ -184,7 +246,7 @@ impl Draft {
             f,
             Rect::new(x + width - 126, y + 30, 126, 34),
             Control::Create,
-            "Create card",
+            action,
             GREEN,
         );
     }

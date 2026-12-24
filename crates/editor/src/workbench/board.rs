@@ -2,8 +2,10 @@
 //! copy to the host. Source edits and review approvals never enter this path.
 mod draw;
 mod form;
+mod map;
 
 use super::{Frame, Input, Key, Target, Workbench};
+use crate::planning::NodeId;
 use crate::planning::{
     CardFocus, CardMove, Completion, MoveKey, MoveResult, Plan, Position, STAGES, Stage, TaskId,
 };
@@ -16,6 +18,18 @@ pub enum Control {
     Editor,
     Save,
     New,
+    Map,
+    Node(NodeId),
+    Row(usize),
+    Canvas,
+    Link,
+    Convert,
+    Place,
+    Center,
+    ZoomIn,
+    ZoomOut,
+    Nudge(i8, i8),
+    Pan(i8, i8),
     Field(usize),
     Create,
     Back,
@@ -39,14 +53,21 @@ pub enum Request {
 
 pub(super) enum Screen {
     Load,
-    Publish(Box<Plan>, TaskId),
-    Waiting(Option<TaskId>),
+    Publish(Box<Plan>, Resume),
+    Waiting(Option<Resume>),
     Unavailable,
     Active(Box<Board>),
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Resume {
+    task: TaskId,
+    map: Option<Option<NodeId>>,
+}
+
 enum Page {
     Grid,
+    Convert(NodeId),
     New(form::Draft),
     Details,
     Complete(Completion),
@@ -62,6 +83,7 @@ struct Drag {
 
 pub(super) struct Board {
     plan: Box<Plan>,
+    map: Option<map::View>,
     selected: TaskId,
     page: Page,
     focus: Control,
@@ -112,6 +134,7 @@ impl Workbench<'_> {
         self.board = Some(match plan {
             Some(plan) if !plan.tasks().is_empty() => {
                 let selected = previous
+                    .map(|r| r.task)
                     .filter(|&id| plan.task(id).is_ok())
                     .unwrap_or_else(|| {
                         STAGES
@@ -121,8 +144,9 @@ impl Workbench<'_> {
                             .unwrap_or(&plan.tasks()[0])
                             .id()
                     });
-                Screen::Active(Box::new(Board {
+                let mut b = Box::new(Board {
                     plan,
+                    map: None,
                     selected,
                     page: Page::Grid,
                     focus: Control::Card(selected),
@@ -132,7 +156,11 @@ impl Workbench<'_> {
                     drag: None,
                     dirty: failed,
                     failed,
-                }))
+                });
+                if let Some(id) = previous.and_then(|r| r.map) {
+                    b.open_map(id, self.frame.size());
+                }
+                Screen::Active(b)
             }
             _ => Screen::Unavailable,
         });
@@ -152,7 +180,7 @@ impl Workbench<'_> {
         match &mut self.board {
             Some(Screen::Active(board)) if matches!(board.page, Page::New(_)) => {
                 if let Page::New(draft) = &mut board.page {
-                    draft.message = "Create the card or cancel this form before closing.";
+                    draft.message = "Finish or cancel this form before closing.";
                 }
                 self.pressed = None;
                 self.refresh();
@@ -181,11 +209,15 @@ impl Workbench<'_> {
         let Some(Screen::Active(board)) = &mut self.board else {
             return false;
         };
-        if board.drag.is_none() {
+        if board.drag.is_none() && !board.map_dragging() {
             return false;
         }
         if let Some(p) = point.filter(|_| self.frame.stamp().is_ok()) {
-            board.motion(self.frame.size(), p);
+            if board.map_dragging() {
+                board.map_motion(self.frame.size(), p);
+            } else {
+                board.motion(self.frame.size(), p);
+            }
         } else {
             board.cancel();
         }
@@ -198,9 +230,14 @@ impl Workbench<'_> {
             Input::Press { x, y } => {
                 let target = self.frame.hit(x, y);
                 if let Some(Screen::Active(board)) = &mut self.board
-                    && let Some(Target::Command(Key::Board(Control::Card(id)))) = target
+                    && let Some(Target::Command(Key::Board(c))) = target
+                    && matches!(c, Control::Card(_) | Control::Node(_) | Control::Canvas)
                 {
-                    board.press(id, (x, y));
+                    if let Control::Card(id) = c {
+                        board.press(id, (x, y));
+                    } else {
+                        board.map_press(c, (x, y));
+                    }
                     self.refresh();
                 } else if held.is_none() {
                     self.pressed = target;
@@ -209,9 +246,13 @@ impl Workbench<'_> {
             }
             Input::Release { x, y } => {
                 if let Some(Screen::Active(board)) = &mut self.board
-                    && board.drag.is_some()
+                    && (board.drag.is_some() || board.map_dragging())
                 {
-                    board.release(&self.frame, (x, y));
+                    if board.map_dragging() {
+                        board.map_release(self.frame.size(), (x, y));
+                    } else {
+                        board.release(&self.frame, (x, y));
+                    }
                     self.refresh();
                     return;
                 }
@@ -237,7 +278,11 @@ impl Workbench<'_> {
                 Effect::Exit => self.board = None,
                 Effect::Save => {
                     if let Some(Screen::Active(board)) = self.board.take() {
-                        self.board = Some(Screen::Publish(board.plan, board.selected));
+                        let resume = Resume {
+                            task: board.selected,
+                            map: board.map.as_ref().map(|m| m.selected(&board.plan)),
+                        };
+                        self.board = Some(Screen::Publish(board.plan, resume));
                     }
                 }
             },
@@ -255,9 +300,21 @@ impl Board {
     }
 
     fn cancel(&mut self) {
-        self.plan.cancel_board_action();
+        if let Some(map) = &mut self.map {
+            map.cancel(&mut self.plan);
+            if let Page::New(draft) = &mut self.page
+                && draft.link
+            {
+                draft.message = "Link cancelled. Cancel this form and select the source again.";
+            }
+        } else {
+            self.plan.cancel_board_action();
+        }
         self.drag = None;
-        if matches!(self.page, Page::Complete(_) | Page::Leave) {
+        if matches!(
+            self.page,
+            Page::Complete(_) | Page::Leave | Page::Convert(_)
+        ) {
             self.grid();
         }
     }
@@ -368,12 +425,26 @@ impl Board {
 
     fn input(&mut self, input: Input, choice: Option<Control>, size: (u32, u32)) -> Effect {
         use Control::*;
-        if self.drag.is_some() || input == Input::Cancel {
+        if self.drag.is_some() || self.map_dragging() || input == Input::Cancel {
             self.cancel();
             return Effect::Stay;
         }
         if matches!(self.page, Page::New(_)) {
-            self.form_input(input, choice);
+            self.form_input(input, choice, size);
+            return Effect::Stay;
+        }
+        if self.map.is_some() && matches!(self.page, Page::Grid | Page::Convert(_)) {
+            return self.map_input(input, choice, size);
+        }
+        if matches!(self.page, Page::Grid)
+            && (choice == Some(Map) || input == Input::Key(Key::Board(Map)))
+        {
+            let id = self
+                .plan
+                .nodes()
+                .find(|n| n.task == Some(self.selected))
+                .map(|n| n.id);
+            self.open_map(id, size);
             return Effect::Stay;
         }
         if matches!(self.page, Page::Grid)

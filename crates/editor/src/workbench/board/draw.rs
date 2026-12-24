@@ -11,7 +11,7 @@ const MIST: Swatch = Swatch(0xe5ede9, 0xe7edf8);
 const WHITE: Swatch = Swatch(0xffffff, 0xffffff);
 const RUST: Swatch = Swatch(0x983615, 0x770c00);
 const GOLD: Swatch = Swatch(0xffbc88, 0xffed92);
-const TRACK: [(&str, Swatch); 5] = [
+pub(super) const TRACK: [(&str, Swatch); 5] = [
     ("Backlog", MUTED),
     ("Ready", Swatch(0x345389, 0x002565)),
     ("In progress", Swatch(0x865208, 0x674000)),
@@ -97,8 +97,10 @@ impl Screen {
         f.fill(Rect::new(0, 0, w, 60), 0, INK);
         match self {
             Self::Active(b) => match b.page {
+                Page::Grid if b.map.is_some() => b.draw_map(f, active),
+                Page::Convert(id) => b.draw_convert(f, id),
                 Page::Grid => b.draw_grid(f),
-                Page::New(ref form) => form.draw(f, b.focus),
+                Page::New(ref form) => form.draw(f, b.focus, b.map.is_some()),
                 Page::Leave => b.draw_leave(f),
                 _ => b.draw_details(f),
             },
@@ -141,10 +143,10 @@ impl Board {
         let grid = Grid::new(self, (w, h));
         self.lane = grid.first;
         f.label(
-            Rect::new(18, 0, if w < 590 { 70 } else { 152 }, 60),
+            Rect::new(18, 0, if w < 660 { 70 } else { 152 }, 60),
             Font::Heading,
             PAPER,
-            if w < 590 { "Board" } else { "Project board" },
+            if w < 660 { "Board" } else { "Project board" },
         );
         let tag = if self.failed {
             "Save failed"
@@ -156,7 +158,7 @@ impl Board {
             "Saved"
         };
         f.label(
-            Rect::new(if w < 590 { 88 } else { 178 }, 0, 76, 60),
+            Rect::new(if w < 660 { 88 } else { 178 }, 0, 76, 60),
             Font::Caption,
             if self.dirty { GOLD } else { ON_DARK },
             tag,
@@ -170,15 +172,29 @@ impl Board {
                 CHROME_BUTTON,
             );
         }
+        if w >= 590 {
+            button(
+                f,
+                Rect::new(w - 431, 13, 103, 34),
+                Control::Map,
+                "Mind map",
+                CHROME_BUTTON,
+            );
+        } else {
+            button(
+                f,
+                Rect::new(10, h - 37, 64, 32),
+                Control::Map,
+                "Map",
+                CHROME_BUTTON,
+            );
+        }
         if w >= 940 && !self.failed {
             f.label(
-                Rect::new(273, 0, w - 600, 60),
+                Rect::new(265, 0, w - 704, 60),
                 Font::Caption,
                 ON_DARK,
-                format!(
-                    "{} cards    /    Ctrl+N   New card    /    Ctrl+S   Save board",
-                    self.plan.tasks().len()
-                ),
+                format!("{} cards   /   Ctrl+M   Mind map", self.plan.tasks().len()),
             );
         }
         if !self.failed && (self.dirty || self.plan.generation() == 0) {
@@ -265,8 +281,9 @@ impl Board {
         } else {
             "Tab   Select    Arrows   Move    Enter   Details    Esc   Editor"
         };
+        let left = if w < 590 { 82 } else { 18 };
         f.label(
-            Rect::new(18, h - 42, w - 36, 42),
+            Rect::new(left, h - 42, w - left - 105, 42),
             Font::Caption,
             PAPER,
             hint,
@@ -319,7 +336,7 @@ impl Board {
             if self.failed {
                 "Save failed. Check storage before opening another copy."
             } else {
-                "Go back and use Ctrl+S to save the board first."
+                "Go back and use Ctrl+S to save the board and map."
             },
         );
         f.label(

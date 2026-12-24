@@ -37,6 +37,10 @@ pub struct MapPosition {
 pub struct NodeDrag(Outline);
 
 impl NodeDrag {
+    pub(crate) fn outline(&self) -> &Outline {
+        &self.0
+    }
+
     pub fn drop_at(mut self, plan: &mut Plan, position: MapPosition) -> Result<(), PlanError> {
         self.0.move_node(plan, position)
     }

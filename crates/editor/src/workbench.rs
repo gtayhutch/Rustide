@@ -5,6 +5,8 @@
 
 #[cfg(feature = "local-files")]
 pub mod board;
+#[cfg(feature = "local-files")]
+mod canvas;
 mod divider;
 mod frame;
 mod layout;

@@ -60,6 +60,15 @@ impl Plan {
 }
 
 impl Outline {
+    /// The workbench checks the frame stamp before passing a visible row.
+    /// Keep the pending link source and the parent of an incoming link.
+    pub(crate) fn point(&mut self, plan: &Plan, row: usize) -> Result<(), PlanError> {
+        self.check(plan)?;
+        let entry = *self.entries(plan).get(row).ok_or(PlanError::Stale)?;
+        self.selected = Some(entry);
+        Ok(())
+    }
+
     fn check(&self, plan: &Plan) -> Result<(), PlanError> {
         if Arc::ptr_eq(&self.epoch, &plan.board_epoch) {
             Ok(())
