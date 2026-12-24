@@ -1,4 +1,5 @@
 //! Ordered practice input. Only an acknowledged page can replace the frame.
+mod board;
 mod clipboard;
 mod project;
 mod review;
@@ -23,6 +24,7 @@ use winit::{
 };
 
 pub(super) enum Reply {
+    Board(Option<Box<rustide_editor::planning::Plan>>, bool),
     Agent(Box<review::Report>),
     Search(
         Box<SourcePage>,
@@ -37,6 +39,7 @@ pub(super) enum Reply {
 }
 
 enum Request {
+    Board(rustide_editor::workbench::board::Request),
     Agent(Box<review::Op>),
     Search(
         Box<rustide_editor::workbench::TabRequest>,
@@ -253,6 +256,9 @@ impl Host {
     }
 
     pub fn begin_close(&mut self, ui: &mut Workbench<'_>) -> bool {
+        if self.project() && !ui.board_allows_close() {
+            return true;
+        }
         self.cancel_clipboard(ui);
         if self.project() {
             self.files.review.dismiss(ui);
@@ -330,6 +336,9 @@ impl Host {
         ui: &mut Workbench<'_>,
         text: &mut Text,
     ) -> bool {
+        if self.project() && ui.board_open() {
+            return self.board_input(event, controls, ui);
+        }
         if self.project() && self.review_input(event, controls, ui) {
             return true;
         }
@@ -455,6 +464,7 @@ impl Host {
         let continue_quit = self.files.quit && self.files.retiring;
         self.files.received();
         match reply {
+            Reply::Board(plan, failed) => ui.board_reply(plan, failed),
             Reply::Agent(report) => self.files.review.receive(*report, ui, self.closing),
             Reply::Search(..) => return Err("unresolved search"),
             Reply::Closed => self.files.closed = true,

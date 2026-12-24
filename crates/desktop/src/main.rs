@@ -151,7 +151,7 @@ impl ApplicationHandler<typing::Reply> for App<'_> {
             Ok(client) => {
                 if self.typing.as_ref().is_some_and(typing::Host::project) {
                     client.window.set_title(
-                        "Rustide · Synthetic project · Ctrl+Shift+R Review · F8 High contrast · Only completed checkpoints survive shutdown",
+                        "Rustide · Synthetic project · Ctrl+Shift+B Board · Ctrl+Shift+R Review · F8 High contrast · Only completed checkpoints survive shutdown",
                     );
                 }
                 self.client = Some(client);

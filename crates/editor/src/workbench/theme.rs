@@ -51,6 +51,8 @@ impl Workbench<'_> {
     /// As with any new frame, retire earlier pointer presses and captured actions.
     pub fn set_high_contrast(&mut self, high: bool) {
         if self.frame.high_contrast != high {
+            #[cfg(feature = "local-files")]
+            self.cancel_board_action();
             self.frame.high_contrast = high;
             self.pressed = None;
             self.cancel_drag();

@@ -1,4 +1,5 @@
 use super::*;
+mod board;
 mod keyboard;
 mod review;
 mod verification;
@@ -119,6 +120,7 @@ impl View {
             .complete_search(resolve(&self.worker, request).unwrap());
         self.commands.received();
         match reply {
+            Reply::Board(plan, failed) => self.ui.board_reply(plan, failed),
             Reply::Agent(report) => self.commands.review.receive(*report, &mut self.ui, false),
             Reply::Page(page) => self.ui.set_source(*page),
             Reply::Closed => {

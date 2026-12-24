@@ -3,6 +3,8 @@
 //! Recreate the workbench when the source or session binding changes.
 //! This module never opens a file, runs a command or applies an edit.
 
+#[cfg(feature = "local-files")]
+pub mod board;
 mod divider;
 mod frame;
 mod layout;
@@ -103,6 +105,8 @@ pub enum Target {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
+    #[cfg(feature = "local-files")]
+    Board(board::Control),
     Agent(review::Choice),
     /// F1 or Primary+Shift+P. Send only the initial press, as for Enter.
     ShowPalette,
@@ -222,6 +226,8 @@ impl Reveal {
 }
 
 pub struct Workbench<'a> {
+    #[cfg(feature = "local-files")]
+    board: Option<board::Screen>,
     agent: Option<Box<review::Screen>>,
     agent_choice: Option<review::Choice>,
     palette: Option<palette::Palette>,
@@ -260,6 +266,8 @@ impl<'a> Workbench<'a> {
             return Err(Error::Empty);
         }
         let mut ui = Self {
+            #[cfg(feature = "local-files")]
+            board: None,
             agent: None,
             agent_choice: None,
             palette: None,
@@ -349,6 +357,8 @@ impl<'a> Workbench<'a> {
 
     /// Update physical client dimensions and logical layout as one revision.
     pub fn resize_scaled(&mut self, width: u32, height: u32, scale: f64) -> Result<(), Error> {
+        #[cfg(feature = "local-files")]
+        self.cancel_board_action();
         self.cancel_resolution();
         self.palette = None;
         self.cancel_copy();
@@ -374,6 +384,8 @@ impl<'a> Workbench<'a> {
 
     /// Call on focus transitions even when the visible selection is unchanged.
     pub fn set_active(&mut self, active: bool) {
+        #[cfg(feature = "local-files")]
+        self.cancel_board_action();
         self.reset_wheel();
         self.cancel_drag();
         self.active = active;
@@ -432,6 +444,11 @@ impl<'a> Workbench<'a> {
     }
 
     fn draw_content(&mut self) {
+        #[cfg(feature = "local-files")]
+        if let Some(board) = &mut self.board {
+            board.draw(&mut self.frame, self.active && !self.suspended);
+            return;
+        }
         if let Some(screen) = &self.agent {
             self.frame
                 .reset((self.active && !self.suspended).then(|| screen.focus()));
@@ -489,6 +506,11 @@ impl<'a> Workbench<'a> {
             Event::Input(input) => input,
         };
         let held = self.pressed.take();
+        #[cfg(feature = "local-files")]
+        if self.board.is_some() {
+            self.board_input(input, held);
+            return Ok(None);
+        }
         if self.agent.is_some() {
             self.review_input(input, held);
             return Ok(None);
@@ -571,6 +593,8 @@ impl<'a> Workbench<'a> {
 
     fn activate(&mut self, id: Target) -> Option<Reveal> {
         let evidence = match id {
+            #[cfg(feature = "local-files")]
+            Target::Command(key @ Key::Board(_)) => return self.key(key),
             Target::Recovery(_) => return self.key(Key::Recovery),
             Target::Palette => return self.key(Key::ShowPalette),
             Target::Command(
@@ -621,6 +645,16 @@ impl<'a> Workbench<'a> {
 
     fn key(&mut self, key: Key) -> Option<Reveal> {
         use Key::*;
+        #[cfg(feature = "local-files")]
+        if let Board(choice) = key {
+            if choice == board::Control::Open
+                && self.frame.source_focused()
+                && self.is_typing_view()
+            {
+                self.board = Some(board::Screen::Load);
+            }
+            return None;
+        }
         if let Agent(choice) = key {
             if choice == review::Choice::Open
                 && self.frame.source_focused()
@@ -683,6 +717,8 @@ impl<'a> Workbench<'a> {
         }
         let facts = self.facts?;
         match key {
+            #[cfg(feature = "local-files")]
+            Board(_) => return None,
             Agent(_) | Explorer | FindInFiles | Results | NextResult | PreviousResult
             | Entry(_) | FileMenu | EditMenu | FindMenu | Find | FindNext | FindPrevious
             | ClearFind | Recovery | ShowPalette | Backspace | Undo | Redo | SelectAll

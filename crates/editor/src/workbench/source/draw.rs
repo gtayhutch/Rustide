@@ -64,12 +64,10 @@ impl SourcePane {
                 format!("Line {}   ·   Byte {}", at.row + 1, at.at - at.start + 1)
             },
         );
-        if self.editor() && !self.searching() && w >= 986 {
-            for (x, width, label, key) in [
-                (235, 106, "Explorer", Key::Explorer),
-                (349, 124, "Find in files", Key::FindInFiles),
-                (481, 102, "Results", Key::Results),
-            ] {
+        let board_at_side =
+            cfg!(feature = "local-files") && self.editor() && !self.searching() && w < 1021;
+        if self.editor() && !self.searching() {
+            let mut button = |x, width, label: &str, key| {
                 let b = Rect::new(x, y + 4, width, 28);
                 f.fill(b, 5, CHROME_BUTTON);
                 f.label(
@@ -84,7 +82,19 @@ impl SourcePane {
                     name: label.into(),
                     selected: false,
                 });
+            };
+            if w >= 986 {
+                button(235, 106, "Explorer", Key::Explorer);
+                button(349, 124, "Find in files", Key::FindInFiles);
+                button(481, 102, "Results", Key::Results);
             }
+            #[cfg(feature = "local-files")]
+            button(
+                if board_at_side { w - 226 } else { 591 },
+                80,
+                "Board",
+                Key::Board(crate::workbench::board::Control::Open),
+            );
         } else if w >= 986 {
             f.label(
                 Rect::new(240, y, w - 604, 36),
@@ -112,14 +122,18 @@ impl SourcePane {
             f.launcher();
         }
         f.label(
-            if compact {
+            if compact && board_at_side {
+                Rect::new(172, y, w - 402, 36)
+            } else if board_at_side {
+                Rect::new(w - 346, y, 116, 36)
+            } else if compact {
                 Rect::new(172, y, w - 320, 36)
             } else {
                 Rect::new(w - 346, y, 196, 36)
             },
             Font::Caption,
             PAPER,
-            if compact {
+            if compact || board_at_side {
                 format!("{}–{}", pane.visible().start + 1, pane.visible().end)
             } else {
                 format!(

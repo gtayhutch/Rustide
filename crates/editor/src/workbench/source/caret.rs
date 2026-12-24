@@ -359,6 +359,10 @@ impl Workbench<'_> {
     }
 
     pub(super) fn caret_pane(&self) -> Option<&SourcePane> {
+        #[cfg(feature = "local-files")]
+        if self.board.is_some() {
+            return None;
+        }
         let pane = self.source.as_ref()?;
         (pane.caret.is_some()
             && pane.extra.is_none()

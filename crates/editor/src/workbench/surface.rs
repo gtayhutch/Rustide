@@ -56,6 +56,8 @@ impl Workbench<'_> {
     /// enabling this check for subsequent frames. Call also on surface loss,
     /// uncertain paint order, failed input delivery or an unexpected repaint.
     pub fn invalidate_surface(&mut self) {
+        #[cfg(feature = "local-files")]
+        self.cancel_board_action();
         self.palette = None;
         self.cancel_resolution();
         self.cancel_copy();
@@ -81,6 +83,10 @@ impl Workbench<'_> {
     }
 
     fn paint_failed(&mut self) {
+        #[cfg(feature = "local-files")]
+        if self.cancel_board_action() {
+            self.refresh();
+        }
         self.reset_wheel();
         self.frame.display = Display::Failed;
         if self.cancel_resolution()
@@ -116,7 +122,7 @@ impl Workbench<'_> {
     }
 
     /// Explicitly start or retry after the host has drained any previous
-    /// transfer. Only a captured divider gesture may span redraws. Prefer
+    /// transfer. Captured divider and card gestures may span redraws. Prefer
     /// take_repaint for the normal loop, including delayed completions.
     pub fn begin_paint(&mut self, pixels: &mut [u32]) -> Result<PaintAttempt, Error> {
         self.pressed = None;

@@ -178,6 +178,7 @@ impl Controls {
                 self.pointer = None;
                 self.drag = None;
                 self.last = None;
+                return ui.board_motion(None);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -217,6 +218,9 @@ impl Controls {
             }
             WindowEvent::CursorMoved { position: p, .. } => {
                 self.pointer = Some(*p);
+                if ui.board_open() {
+                    return ui.board_motion(self.point(ui));
+                }
                 if let Some(origin) = self.drag
                     && (self.last.is_none() || !close(origin, *p, ui.frame().viewport().scale()))
                 {
